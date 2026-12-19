@@ -137,23 +137,25 @@ interface TelegramApiUpdate {
 }
 
 const PORT = Number(process.env.PORT) || 3000;
+const HOST = (process.env.HOST || '0.0.0.0').trim() || '0.0.0.0';
 const BOT_USERNAME = (process.env.TELEGRAM_BOT_USERNAME || 'CardsDF_bot').replace(/^@/, '');
-const ADMIN_USERNAME = 'epicyune';
-const DEFAULT_ADMIN_CODE_HASH = '36e9325498f3d0fd7b5fe0614e7b3dd02d24d989880b0b7a716c8867e85eca66';
+const ADMIN_USERNAME = (process.env.ADMIN_USERNAME || '').trim().toLowerCase();
 const SESSION_SECRET =
   (process.env.SESSION_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
 
 function getAdminUnlockCodeHash(): string {
   const envHash = (process.env.ADMIN_UNLOCK_CODE_HASH || '').trim().toLowerCase();
   if (/^[0-9a-f]{64}$/.test(envHash)) return envHash;
-  return DEFAULT_ADMIN_CODE_HASH;
+  return '';
 }
 
 function checkSecretAdminCode(rawCode: string): boolean {
   const normalized = rawCode.trim().toLowerCase();
   if (!normalized || normalized.length > 128) return false;
+  const expectedHash = getAdminUnlockCodeHash();
+  if (!expectedHash) return false;
   const candidateHash = crypto.createHash('sha256').update(normalized, 'utf8').digest('hex');
-  return verifyPasscodeConstantTime(candidateHash, getAdminUnlockCodeHash());
+  return verifyPasscodeConstantTime(candidateHash, expectedHash);
 }
 
 function signAdminToken(subject: string): string {
@@ -286,7 +288,7 @@ function resolveRequestAuth(
   let isAdmin = false;
   let adminReason: RequestAuthInfo['adminReason'] = null;
 
-  if (tgUser && tgUser.username.toLowerCase() === ADMIN_USERNAME) {
+  if (tgUser && ADMIN_USERNAME && tgUser.username.toLowerCase() === ADMIN_USERNAME) {
     isAdmin = true;
     adminReason = 'telegram';
   } else if (tgUser && users[tgUser.id]?.isAdminUnlocked === true) {
@@ -312,9 +314,7 @@ async function isAdminRequest(req: express.Request): Promise<{ auth: RequestAuth
 }
 
 function getBotToken(): string {
-  const envToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
-  if (envToken) return envToken;
-  return '8272785433:AAEnjO3SZN4PgwdQ_H_1SMwbQ5swx1h1_Yk';
+  return (process.env.TELEGRAM_BOT_TOKEN || '').trim();
 }
 
 interface BotRuntimeState {
@@ -2408,8 +2408,8 @@ async function createServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`DroneflamesBruh server listening on http://0.0.0.0:${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`DroneflamesBruh server listening on http://${HOST}:${PORT}`);
     void startTelegramBotPolling();
   });
 }
