@@ -1,0 +1,1474 @@
+import type { CardDefinition, MarketListing, PromoCodeRecord } from '../types/gacha.ts';
+import {
+  PITY_THRESHOLD,
+  PULL_COST_FIVE,
+  PULL_COST_SINGLE,
+  calculateTotalIncomePerSecond,
+  getCardIncomePerSecond,
+  isCardSoldOut,
+  performGachaPull,
+} from './gachaEngine.ts';
+import {
+  MIN_MARKET_STARS,
+  addSerial,
+  formatMarketListingLine,
+  formatSerialBadge,
+  nextShortCode,
+  removeOneSerial,
+  validateMarketListingInput,
+} from './marketEngine.ts';
+import { checkPromoEligibility, normalizePromoCode } from './promoEngine.ts';
+
+export interface BotUserRecord {
+  telegramId: string;
+  username: string;
+  firstName: string;
+  lastName: string;
+  startedAt: number;
+  lastActiveAt: number;
+  lastFarmClaimAt: number;
+  credits: number;
+  starsCurrency: number;
+  totalPulls: number;
+  pityCounter: number;
+  ownedCounts: Record<string, number>;
+  ownedSerials?: Record<string, number[]>;
+  battlesWon: number;
+  battlesPlayed: number;
+  commandCount: number;
+  lastCommand: string;
+  bonusClaimed?: boolean;
+  lastGroupPullAt?: number;
+  lastPullAt?: number;
+  nextPullAllowedAt?: number;
+  lastFarmCommandAt?: number;
+  isAdminUnlocked?: boolean;
+  rating?: number;
+  twentyOneWins?: number;
+  twentyOneLosses?: number;
+  twentyOneDraws?: number;
+  twentyOneStreak?: number;
+  twentyOneBestStreak?: number;
+}
+
+export interface TelegramIdentity {
+  telegramId: string;
+  username?: string;
+  firstName?: string;
+  lastName?: string;
+}
+
+export interface InlineKeyboardButton {
+  text: string;
+  callback_data: string;
+}
+
+export const SHOP_EPIK_CARD_ID = 'starter-epik-ss';
+export const SHOP_EPIK_COST_STARS = 10;
+export const SHOP_EPIK_COST_CREDITS = 85000;
+export const CARDSDF_COOLDOWN_MS = 1500;
+export const PULL5_COOLDOWN_MS = 2000;
+export const FARM_COOLDOWN_MS = 1500;
+
+export function getGroupWelcomeText(): string {
+  return (
+    `🤖 Привет! Бот DroneflamesBruh добавлен в чат.\n\n` +
+    `Доступные команды (общий профиль с ЛС бота):\n` +
+    `• /cardsdf — открыть 1 карту (${PULL_COST_SINGLE} кр., перезарядка 1.5 сек.)\n` +
+    `• /balance — твой баланс, звёзды, доход и гарант\n` +
+    `• /cards — список твоих открытых карт\n` +
+    `• /farm — собрать накопленный фарм с карт\n` +
+    `• /shop — магазин (Епик 5★ за 10 зв. или 85 000 кр.)\n` +
+    `• /market — рынок игроков (карты от 4★)\n` +
+    `• /sell — выставить карту 4★+ на рынок\n` +
+    `• /promo <код> — активировать промокод\n` +
+    `• /top — таблица лидеров\n` +
+    `• /bonus — единоразовый бонус +500 кр.\n` +
+    `• /help — справка по командам`
+  );
+}
+
+export interface BotReply {
+  text: string;
+  user: BotUserRecord;
+  isNewStart: boolean;
+  keyboard: string[][];
+  inlineKeyboard?: InlineKeyboardButton[][];
+  photoCard?: CardDefinition;
+  updatedLimitedMinted?: Record<string, number>;
+  updatedListings?: MarketListing[];
+  updatedPromoCodes?: PromoCodeRecord[];
+}
+
+export function getBotKeyboard(bonusClaimed: boolean): string[][] {
+  return [
+    ['🎴 Открыть 1 (100 кр.)', '📦 Открыть 5 (450 кр.)'],
+    ['🃏 Мои карты', '💰 Собрать фарм'],
+    bonusClaimed
+      ? ['🛍 Магазин', '🏪 Рынок', '❓ Помощь']
+      : ['🛍 Магазин', '🏪 Рынок', '🎁 Бонус +500'],
+  ];
+}
+
+export const BOT_KEYBOARD = getBotKeyboard(false);
+
+export function createNewBotUser(identity: TelegramIdentity, now: number = Date.now()): BotUserRecord {
+  return {
+    telegramId: String(identity.telegramId),
+    username: (identity.username ?? '').trim().slice(0, 64),
+    firstName: (identity.firstName ?? 'Игрок').trim().slice(0, 64) || 'Игрок',
+    lastName: (identity.lastName ?? '').trim().slice(0, 64),
+    startedAt: now,
+    lastActiveAt: now,
+    lastFarmClaimAt: now,
+    credits: 600,
+    starsCurrency: 0,
+    totalPulls: 0,
+    pityCounter: 0,
+    ownedCounts: {},
+    ownedSerials: {},
+    battlesWon: 0,
+    battlesPlayed: 0,
+    commandCount: 0,
+    lastCommand: '/start',
+    bonusClaimed: false,
+  };
+}
+
+export const MAX_OFFLINE_FARM_SECONDS = 60 * 60; // 1 hour max offline stash
+
+export function accrueBotUserIncome(
+  user: BotUserRecord,
+  allCards: CardDefinition[],
+  now: number = Date.now()
+): { updatedUser: BotUserRecord; farmedCredits: number; incomePerSecond: number } {
+  const incomePerSecond = calculateTotalIncomePerSecond(allCards, user.ownedCounts);
+  if (incomePerSecond <= 0) {
+    return {
+      updatedUser: {
+        ...user,
+        lastFarmClaimAt: now,
+      },
+      farmedCredits: 0,
+      incomePerSecond: 0,
+    };
+  }
+
+  const safeLastClaim =
+    typeof user.lastFarmClaimAt === 'number' &&
+    Number.isFinite(user.lastFarmClaimAt) &&
+    user.lastFarmClaimAt > 0
+      ? Math.min(user.lastFarmClaimAt, now)
+      : now;
+
+  const elapsedSec = Math.max(0, Math.floor((now - safeLastClaim) / 1000));
+  const cappedElapsedSec = Math.min(elapsedSec, MAX_OFFLINE_FARM_SECONDS);
+  const farmedCredits = Math.max(0, Math.floor(incomePerSecond * cappedElapsedSec + 1e-9));
+
+  const shouldResetAnchor = farmedCredits > 0 || safeLastClaim !== user.lastFarmClaimAt;
+
+  return {
+    updatedUser: {
+      ...user,
+      credits: user.credits + farmedCredits,
+      lastFarmClaimAt: shouldResetAnchor ? now : safeLastClaim,
+    },
+    farmedCredits,
+    incomePerSecond,
+  };
+}
+
+function normalizeCommand(rawText: string): string {
+  const trimmed = rawText.trim().toLowerCase();
+  if (!trimmed) return 'help';
+  const firstToken = trimmed.split(/\s+/)[0] ?? '';
+  const baseSlashCmd = firstToken.startsWith('/') ? firstToken.split('@')[0] : '';
+
+  if (baseSlashCmd === '/start' || trimmed === 'старт' || trimmed === 'начать') return 'start';
+  if (baseSlashCmd === '/cardsdf') return 'cardsdf';
+  if (baseSlashCmd === '/balance' || trimmed === 'баланс') return 'balance';
+  if (
+    baseSlashCmd === '/pull5' ||
+    trimmed.includes('открыть 5') ||
+    trimmed.includes('крутить 5') ||
+    trimmed === '5'
+  ) {
+    return 'pull5';
+  }
+  if (
+    baseSlashCmd === '/pull' ||
+    trimmed.includes('открыть 1') ||
+    trimmed.includes('крутить 1') ||
+    trimmed === 'открыть' ||
+    trimmed === '1'
+  ) {
+    return 'pull1';
+  }
+  if (
+    baseSlashCmd === '/cards' ||
+    baseSlashCmd === '/album' ||
+    trimmed.includes('мои карты') ||
+    trimmed === 'карты' ||
+    trimmed === 'альбом'
+  ) {
+    return 'cards';
+  }
+  if (
+    baseSlashCmd === '/farm' ||
+    trimmed.includes('собрать фарм') ||
+    trimmed === 'фарм'
+  ) {
+    return 'farm';
+  }
+  if (
+    baseSlashCmd === '/shop' ||
+    trimmed.includes('магазин') ||
+    trimmed.includes('лавка')
+  ) {
+    return 'shop';
+  }
+  if (baseSlashCmd === '/market' || trimmed.includes('рынок')) {
+    return 'market';
+  }
+  if (baseSlashCmd === '/sell') {
+    return 'sell';
+  }
+  if (baseSlashCmd === '/buy') {
+    return 'buy';
+  }
+  if (baseSlashCmd === '/cancel') {
+    return 'cancel';
+  }
+  if (baseSlashCmd === '/promo' || trimmed.startsWith('промокод')) {
+    return 'promo';
+  }
+  if (baseSlashCmd === '/bonus' || trimmed.includes('бонус')) {
+    return 'bonus';
+  }
+  if (
+    baseSlashCmd === '/top' ||
+    baseSlashCmd === '/leaders' ||
+    baseSlashCmd === '/leaderboard' ||
+    trimmed === 'топ' ||
+    trimmed === 'лидеры' ||
+    trimmed === 'рейтинг' ||
+    trimmed.includes('таблица лидеров')
+  ) {
+    return 'top';
+  }
+  if (baseSlashCmd === '/help' || trimmed.includes('помощь')) {
+    return 'help';
+  }
+  return 'unknown';
+}
+
+export function processBotTextMessage(params: {
+  existingUser?: BotUserRecord;
+  identity: TelegramIdentity;
+  rawText: string;
+  allCards: CardDefinition[];
+  limitedMinted?: Record<string, number>;
+  marketListings?: MarketListing[];
+  promoCodes?: PromoCodeRecord[];
+  checkSecretUnlock?: (rawCode: string) => boolean;
+  now?: number;
+  rng?: () => number;
+}): BotReply {
+  const {
+    existingUser,
+    identity,
+    rawText,
+    allCards,
+    limitedMinted,
+    marketListings,
+    promoCodes,
+    checkSecretUnlock,
+    now = Date.now(),
+    rng = Math.random,
+  } = params;
+  const workingMinted: Record<string, number> = { ...(limitedMinted ?? {}) };
+  const isNewStart = !existingUser;
+  const baseUser: BotUserRecord = existingUser
+    ? {
+        ...existingUser,
+        username: (identity.username ?? existingUser.username).trim().slice(0, 64),
+        firstName: (identity.firstName ?? existingUser.firstName).trim().slice(0, 64) || 'Игрок',
+        lastName: (identity.lastName ?? existingUser.lastName).trim().slice(0, 64),
+        ownedSerials: existingUser.ownedSerials ?? {},
+      }
+    : createNewBotUser(identity, now);
+
+  const incomePerSecond = calculateTotalIncomePerSecond(allCards, baseUser.ownedCounts);
+
+  let user: BotUserRecord = {
+    ...baseUser,
+    lastActiveAt: now,
+    commandCount: baseUser.commandCount + 1,
+    lastCommand: rawText.trim().slice(0, 100) || '/start',
+  };
+
+  const cmd = normalizeCommand(rawText);
+  const ownedUnique = allCards.filter((c) => (user.ownedCounts[c.id] ?? 0) > 0).length;
+
+  const bonusClaimed = Boolean(user.bonusClaimed);
+  const keyboard = getBotKeyboard(bonusClaimed);
+  const bonusCommandHint = bonusClaimed ? '' : '\n• /bonus — получить +500 кр. (1 раз)';
+
+  if (cmd === 'start') {
+    const statusLine = isNewStart
+      ? '✅ Ты зарегистрирован в DroneflamesBruh! На старте начислено 600 кр.'
+      : '👋 С возвращением в DroneflamesBruh!';
+    return {
+      isNewStart,
+      user,
+      keyboard,
+      text:
+        `${statusLine}\n\n` +
+        `💳 Кредиты: ${user.credits} кр.\n` +
+        `⭐ Звёзды: ${user.starsCurrency ?? 0}\n` +
+        `⚡ Доход карт: +${incomePerSecond} кр./с\n` +
+        `🃏 Открыто карт: ${ownedUnique} из ${allCards.length}\n\n` +
+        `Команды текстом:\n` +
+        `• /cardsdf — открыть 1 карту (раз в 1.5 сек.)\n` +
+        `• /balance — баланс, звёзды и доход\n` +
+        `• /pull — открыть 1 карту (${PULL_COST_SINGLE} кр.)\n` +
+        `• /pull5 — открыть 5 карт (${PULL_COST_FIVE} кр.)\n` +
+        `• /cards — мои карты и их доход\n` +
+        `• /farm — собрать накопленный фарм\n` +
+        `• /shop — магазин (Епик 5★)\n` +
+        `• /market — рынок игроков (карты от 4★)\n` +
+        `• /top — таблица лидеров` +
+        `${bonusCommandHint}`,
+    };
+  }
+
+  if (cmd === 'balance') {
+    const displayName = user.username ? `@${user.username}` : user.firstName;
+    return {
+      isNewStart,
+      user,
+      keyboard,
+      text:
+        `💳 Баланс игрока ${displayName}\n\n` +
+        `• Кредиты: ${user.credits} кр.\n` +
+        `• Звёзды: ${user.starsCurrency ?? 0} зв.\n` +
+        `• Доход карт: +${incomePerSecond} кр./с\n` +
+        `• Открыто карт: ${ownedUnique} из ${allCards.length}\n` +
+        `• Гарант редкой карты: ${user.pityCounter}/${PITY_THRESHOLD}`,
+    };
+  }
+
+  if (cmd === 'cardsdf') {
+    const blockedUntil = Math.max(
+      user.nextPullAllowedAt ?? 0,
+      (user.lastGroupPullAt ?? 0) + CARDSDF_COOLDOWN_MS,
+      (user.lastPullAt ?? 0) + CARDSDF_COOLDOWN_MS
+    );
+    if (now < blockedUntil) {
+      const waitSec = Math.max(0.1, (blockedUntil - now) / 1000).toFixed(1);
+      return {
+        isNewStart,
+        user,
+        keyboard,
+        text: `⏳ Подожди ещё ${waitSec} сек. перед следующим открытием через /cardsdf.`,
+      };
+    }
+
+    if (user.credits < PULL_COST_SINGLE) {
+      const hint = bonusClaimed
+        ? `Напиши /farm чтобы собрать доход с карт.`
+        : `Напиши /bonus (+500 кр. 1 раз) или /farm чтобы собрать доход с карт.`;
+      return {
+        isNewStart,
+        user,
+        keyboard,
+        text:
+          `⚠️ Недостаточно кредитов для /cardsdf (нужно ${PULL_COST_SINGLE} кр., у тебя ${user.credits} кр.).\n` +
+          hint,
+      };
+    }
+
+    const gachaPool = allCards.filter(
+      (c) => !c.isHiddenInGacha && !isCardSoldOut(c, workingMinted)
+    );
+    const result = performGachaPull({
+      pool: gachaPool,
+      count: 1,
+      currentCredits: user.credits,
+      ownedCounts: user.ownedCounts,
+      pityCounter: user.pityCounter,
+      limitedMinted: workingMinted,
+      rng,
+    });
+
+    const item = result.items[0];
+    let nextSerials = { ...(user.ownedSerials ?? {}) };
+    if (typeof item.serialNumber === 'number') {
+      workingMinted[item.card.id] = Math.max(workingMinted[item.card.id] ?? 0, item.serialNumber);
+      nextSerials = addSerial(nextSerials, item.card.id, item.serialNumber);
+    }
+
+    const nextOwned = {
+      ...user.ownedCounts,
+      [item.card.id]: (user.ownedCounts[item.card.id] ?? 0) + 1,
+    };
+
+    user = {
+      ...user,
+      credits: Math.max(0, user.credits - result.spentCredits + result.refundedCredits),
+      totalPulls: user.totalPulls + 1,
+      pityCounter: result.newPityCounter,
+      ownedCounts: nextOwned,
+      ownedSerials: nextSerials,
+      lastGroupPullAt: now,
+      lastPullAt: now,
+      nextPullAllowedAt: now + CARDSDF_COOLDOWN_MS,
+      lastFarmClaimAt: incomePerSecond === 0 ? now : user.lastFarmClaimAt,
+    };
+
+    const nextIncome = calculateTotalIncomePerSecond(allCards, user.ownedCounts);
+    const stars = '★'.repeat(item.card.stars);
+    const cardIncome = getCardIncomePerSecond(item.card);
+    const serialTag =
+      typeof item.serialNumber === 'number'
+        ? ` [ЛИМИТ ${formatSerialBadge(item.serialNumber, item.card.maxSupply)}]`
+        : '';
+    const tag = item.isNew
+      ? `НОВАЯ · +${cardIncome}/с`
+      : `дубль (+${item.duplicateRefund} кр.)`;
+    const abilityPart = item.card.ability ? `\n✨ ${item.card.ability}` : '';
+
+    return {
+      isNewStart,
+      user,
+      keyboard,
+      photoCard: item.card,
+      updatedLimitedMinted: workingMinted,
+      inlineKeyboard: [
+        [
+          {
+            text: `🃏 Посмотреть: ${item.card.name}`,
+            callback_data: `inspect:${item.card.id}`,
+          },
+        ],
+      ],
+      text:
+        `🎴 /cardsdf (-${result.spentCredits} кр.):\n\n` +
+        `[${stars}] ${item.card.name}${serialTag} — ${tag}\n` +
+        `⚔️ ${item.card.damage} | 🛡️ ${item.card.defense} | 📦 ${item.card.collection}${abilityPart}\n\n` +
+        `💳 Кредиты: ${user.credits} кр. | ⭐ Звёзды: ${user.starsCurrency ?? 0}\n` +
+        `⚡ Доход: +${nextIncome} кр./с | 🎯 Гарант: ${user.pityCounter}/${PITY_THRESHOLD}${
+          result.pityResetByStars !== undefined
+            ? ` (сброшен после ${result.pityResetByStars}★)`
+            : ''
+        }`,
+    };
+  }
+
+  if (cmd === 'pull1' || cmd === 'pull5') {
+    const count: 1 | 5 = cmd === 'pull5' ? 5 : 1;
+    const cost = count === 5 ? PULL_COST_FIVE : PULL_COST_SINGLE;
+    const cooldownMs = count === 5 ? PULL5_COOLDOWN_MS : CARDSDF_COOLDOWN_MS;
+    const blockedUntil = Math.max(
+      user.nextPullAllowedAt ?? 0,
+      (user.lastGroupPullAt ?? 0) + CARDSDF_COOLDOWN_MS,
+      (user.lastPullAt ?? 0) + CARDSDF_COOLDOWN_MS
+    );
+
+    if (now < blockedUntil) {
+      const waitSec = Math.max(0.1, (blockedUntil - now) / 1000).toFixed(1);
+      return {
+        isNewStart,
+        user,
+        keyboard,
+        text: `⏳ Не спамь открытиями! Подожди ещё ${waitSec} сек.`,
+      };
+    }
+
+    if (user.credits < cost) {
+      const hint = bonusClaimed
+        ? `Напиши /farm чтобы забрать доход с карт.`
+        : `Напиши /bonus для +500 кр. (1 раз) или /farm чтобы забрать доход с карт.`;
+      return {
+        isNewStart,
+        user,
+        keyboard,
+        text:
+          `⚠️ Недостаточно кредитов (нужно ${cost} кр., у тебя ${user.credits} кр.).\n` +
+          hint,
+      };
+    }
+
+    const gachaPool = allCards.filter(
+      (c) => !c.isHiddenInGacha && !isCardSoldOut(c, workingMinted)
+    );
+    const result = performGachaPull({
+      pool: gachaPool,
+      count,
+      currentCredits: user.credits,
+      ownedCounts: user.ownedCounts,
+      pityCounter: user.pityCounter,
+      limitedMinted: workingMinted,
+      rng,
+    });
+
+    const nextOwned = { ...user.ownedCounts };
+    let nextSerials = { ...(user.ownedSerials ?? {}) };
+    for (const item of result.items) {
+      nextOwned[item.card.id] = (nextOwned[item.card.id] ?? 0) + 1;
+      if (typeof item.serialNumber === 'number') {
+        workingMinted[item.card.id] = Math.max(workingMinted[item.card.id] ?? 0, item.serialNumber);
+        nextSerials = addSerial(nextSerials, item.card.id, item.serialNumber);
+      }
+    }
+
+    user = {
+      ...user,
+      credits: Math.max(0, user.credits - result.spentCredits + result.refundedCredits),
+      totalPulls: user.totalPulls + count,
+      pityCounter: result.newPityCounter,
+      ownedCounts: nextOwned,
+      ownedSerials: nextSerials,
+      lastGroupPullAt: now,
+      lastPullAt: now,
+      nextPullAllowedAt: now + cooldownMs,
+      lastFarmClaimAt: incomePerSecond === 0 ? now : user.lastFarmClaimAt,
+    };
+
+    const nextIncome = calculateTotalIncomePerSecond(allCards, user.ownedCounts);
+    const lines = result.items.map((item, idx) => {
+      const stars = '★'.repeat(item.card.stars);
+      const cardIncome = getCardIncomePerSecond(item.card);
+      const serialTag =
+        typeof item.serialNumber === 'number'
+          ? ` [ЛИМИТ ${formatSerialBadge(item.serialNumber, item.card.maxSupply)}]`
+          : '';
+      const tag = item.isNew
+        ? `НОВАЯ · +${cardIncome}/с`
+        : `дубль (+${item.duplicateRefund} кр.)`;
+      const abilityPart = item.card.ability ? `\n   ✨ ${item.card.ability}` : '';
+      return (
+        `${idx + 1}. [${stars}] ${item.card.name}${serialTag} — ${tag}\n` +
+        `   ⚔️ ${item.card.damage} | 🛡️ ${item.card.defense} | 📦 ${item.card.collection}${abilityPart}`
+      );
+    });
+
+    const pityResetNote =
+      result.pityResetByStars !== undefined
+        ? result.newPityCounter > 0
+          ? ` (сброшен после ${result.pityResetByStars}★, +${result.newPityCounter} к следующему)`
+          : ` (сброшен после ${result.pityResetByStars}★)`
+        : '';
+
+    return {
+      isNewStart,
+      user,
+      keyboard,
+      updatedLimitedMinted: workingMinted,
+      ...(count === 1 ? { photoCard: result.items[0].card } : {}),
+      text:
+        `🎁 Открытие ×${count} (-${result.spentCredits} кр.):\n\n` +
+        `${lines.join('\n\n')}\n\n` +
+        `💳 Кредиты: ${user.credits} кр. | ⭐ Звёзды: ${user.starsCurrency ?? 0}\n` +
+        `⚡ Доход: +${nextIncome} кр./с\n` +
+        `🎯 Гарант редкой карты: ${user.pityCounter}/${PITY_THRESHOLD}${pityResetNote}`,
+    };
+  }
+
+  if (cmd === 'cards') {
+    const ownedList = allCards.filter((c) => (user.ownedCounts[c.id] ?? 0) > 0);
+    if (ownedList.length === 0) {
+      return {
+        isNewStart,
+        user,
+        keyboard,
+        text:
+          `🃏 У тебя пока нет открытых карт.\n` +
+          `Напиши /pull или нажми «Открыть 1», чтобы выбить первую карту!`,
+      };
+    }
+
+    const lines = ownedList.map((card) => {
+      const qty = user.ownedCounts[card.id] ?? 0;
+      const serials = user.ownedSerials?.[card.id];
+      const serialPart =
+        card.maxSupply && Array.isArray(serials) && serials.length > 0
+          ? ` [${serials.map((s) => formatSerialBadge(s, card.maxSupply)).join(', ')}]`
+          : '';
+      const abilityPart = card.ability ? ` · ✨ ${card.ability}` : '';
+      return `• ${card.name} (${'★'.repeat(card.stars)}) ×${qty}${serialPart}${abilityPart}`;
+    });
+
+    const inlineKeyboard: InlineKeyboardButton[][] = ownedList.map((card) => {
+      const qty = user.ownedCounts[card.id] ?? 0;
+      return [
+        {
+          text: `🃏 ${card.name}${qty > 1 ? ` ×${qty}` : ''}`,
+          callback_data: `inspect:${card.id}`,
+        },
+      ];
+    });
+
+    return {
+      isNewStart,
+      user,
+      keyboard,
+      inlineKeyboard,
+      text:
+        `🃏 Мои карты (${ownedList.length}/${allCards.length}):\n\n` +
+        `${lines.join('\n')}\n\n` +
+        `👇 Нажми на нужную карту ниже, чтобы посмотреть её фото и характеристики.\n\n` +
+        `⚡ Общий доход: +${incomePerSecond} кр./с\n` +
+        `💳 Кредиты: ${user.credits} кр. | ⭐ Звёзды: ${user.starsCurrency ?? 0}`,
+    };
+  }
+
+  if (cmd === 'farm') {
+    const rawLastFarmCmd = user.lastFarmCommandAt;
+    const safeLastFarmCmd =
+      typeof rawLastFarmCmd === 'number' && Number.isFinite(rawLastFarmCmd) && rawLastFarmCmd > 0
+        ? Math.min(rawLastFarmCmd, now)
+        : 0;
+    const farmElapsedMs = now - safeLastFarmCmd;
+    if (farmElapsedMs < FARM_COOLDOWN_MS) {
+      const waitSec = Math.max(0.1, (FARM_COOLDOWN_MS - farmElapsedMs) / 1000).toFixed(1);
+      return {
+        isNewStart,
+        user,
+        keyboard,
+        text: `⏳ Не спамь сбором фарма! Подожди ещё ${waitSec} сек.`,
+      };
+    }
+
+    const { updatedUser: farmedUser, farmedCredits } = accrueBotUserIncome(user, allCards, now);
+    user = {
+      ...farmedUser,
+      lastFarmCommandAt: now,
+    };
+    return {
+      isNewStart,
+      user,
+      keyboard,
+      text:
+        (farmedCredits > 0
+          ? `💰 Собрано с карт: +${farmedCredits.toLocaleString('ru-RU')} кр.!\n`
+          : incomePerSecond > 0
+          ? `💰 Пока нечего собирать — кредиты накапливаются.\n`
+          : `💰 У тебя пока нет карт для фарма — открой первую через /pull.\n`) +
+        `⚡ Текущий доход: +${incomePerSecond} кр./с\n` +
+        `💳 Кредиты: ${user.credits.toLocaleString('ru-RU')} кр. | ⭐ Звёзды: ${user.starsCurrency ?? 0}`,
+    };
+  }
+
+  if (cmd === 'bonus') {
+    if (bonusClaimed) {
+      return {
+        isNewStart,
+        user,
+        keyboard: getBotKeyboard(true),
+        text:
+          `🎁 Единоразовый бонус +500 кр. уже получен ранее.\n` +
+          `💳 Кредиты: ${user.credits} кр. | ⭐ Звёзды: ${user.starsCurrency ?? 0}`,
+      };
+    }
+    user = {
+      ...user,
+      credits: user.credits + 500,
+      bonusClaimed: true,
+    };
+    return {
+      isNewStart,
+      user,
+      keyboard: getBotKeyboard(true),
+      text:
+        `🎁 Единоразовый бонус +500 кр. начислен!\n` +
+        `💳 Кредиты: ${user.credits} кр. | ⭐ Звёзды: ${user.starsCurrency ?? 0}`,
+    };
+  }
+
+  if (cmd === 'shop') {
+    const epikCard =
+      allCards.find((c) => c.id === SHOP_EPIK_CARD_ID) ??
+      allCards.find((c) => c.name.trim().toLowerCase() === 'епик');
+
+    if (!epikCard) {
+      return {
+        isNewStart,
+        user,
+        keyboard,
+        text: '🛍 Магазин временно пуст.',
+      };
+    }
+
+    const ownedQty = user.ownedCounts[epikCard.id] ?? 0;
+    const abilityLine = epikCard.ability ? `✨ Способность: ${epikCard.ability}\n` : '';
+    const inlineKeyboard: InlineKeyboardButton[][] = [
+      [
+        {
+          text: `⭐ Купить за ${SHOP_EPIK_COST_STARS} звёзд`,
+          callback_data: 'shop_buy:stars',
+        },
+      ],
+      [
+        {
+          text: '💰 Купить за 85 000 кр.',
+          callback_data: 'shop_buy:credits',
+        },
+      ],
+      [
+        {
+          text: `🃏 Карточка ${epikCard.name}`,
+          callback_data: `inspect:${epikCard.id}`,
+        },
+      ],
+    ];
+
+    return {
+      isNewStart,
+      user,
+      keyboard,
+      inlineKeyboard,
+      photoCard: epikCard,
+      text:
+        `🛍 Магазин DroneflamesBruh\n\n` +
+        `Эксклюзив (не выпадает в гаче):\n` +
+        `🃏 ${epikCard.name} — ${'★'.repeat(epikCard.stars)} (${epikCard.stars}/5)\n` +
+        `⚔️ Урон: ${epikCard.damage} | 🛡️ Защита: ${epikCard.defense}\n` +
+        `🏷️ Класс: ${epikCard.cardClass} | 📦 Коллекция: ${epikCard.collection}\n` +
+        `${abilityLine}` +
+        `🎒 В наличии: ${ownedQty} шт.\n\n` +
+        `Цена:\n` +
+        `• ⭐ ${SHOP_EPIK_COST_STARS} звёзд\n` +
+        `• 💰 85 000 кр.\n\n` +
+        `Твой баланс: ${user.credits} кр. | ⭐ ${user.starsCurrency ?? 0} зв.`,
+    };
+  }
+
+  if (cmd === 'market') {
+    const activeListings = (marketListings ?? []).filter((l) => l.status === 'active');
+    const cardMap = new Map(allCards.map((c) => [c.id, c]));
+    const sellerId = `tg:${user.telegramId}`;
+
+    if (activeListings.length === 0) {
+      return {
+        isNewStart,
+        user,
+        keyboard,
+        text:
+          `🏪 Рынок игроков (карты от ${MIN_MARKET_STARS}★)\n\n` +
+          `Сейчас активных лотов нет.\n\n` +
+          `Чтобы выставить свою карту на продажу:\n` +
+          `• /sell — список твоих карт 4★+ для продажи\n` +
+          `• /sell <название> <цена> — выставить лот (например: /sell Наполесвин 5000)`,
+      };
+    }
+
+    const displayList = activeListings.slice(0, 12);
+    const lines = displayList.map((l) => formatMarketListingLine(l, cardMap.get(l.cardId)));
+    const inlineKeyboard: InlineKeyboardButton[][] = displayList.map((l) => {
+      const isMine = l.sellerId === sellerId;
+      return [
+        isMine
+          ? {
+              text: `❌ Снять лот #${l.shortCode} (${l.cardName})`,
+              callback_data: `market_cancel:${l.id}`,
+            }
+          : {
+              text: `💰 Купить #${l.shortCode} — ${l.price.toLocaleString('ru-RU')} кр.`,
+              callback_data: `market_buy:${l.id}`,
+            },
+      ];
+    });
+
+    return {
+      isNewStart,
+      user,
+      keyboard,
+      inlineKeyboard,
+      text:
+        `🏪 Рынок игроков (карты от ${MIN_MARKET_STARS}★)\n` +
+        `Активных лотов: ${activeListings.length}\n\n` +
+        `${lines.join('\n')}\n\n` +
+        `Команды:\n` +
+        `• /sell <название> <цена> — выставить карту 4★+\n` +
+        `• /buy <номер_лота> — купить\n` +
+        `• /cancel <номер_лота> — снять свой лот\n\n` +
+        `💳 Твой баланс: ${user.credits} кр.`,
+    };
+  }
+
+  if (cmd === 'sell') {
+    const argsText = rawText.trim().replace(/^\/sell(?:@\S+)?\s*/i, '').trim();
+    const eligibleOwned = allCards.filter(
+      (c) => c.stars >= MIN_MARKET_STARS && (user.ownedCounts[c.id] ?? 0) > 0
+    );
+
+    if (!argsText) {
+      if (eligibleOwned.length === 0) {
+        return {
+          isNewStart,
+          user,
+          keyboard,
+          text:
+            `🏪 На рынке можно продавать только карты от ${MIN_MARKET_STARS}★.\n` +
+            `У тебя пока нет карт 4★ или 5★ в наличии.`,
+        };
+      }
+      const listText = eligibleOwned.map((c) => {
+        const qty = user.ownedCounts[c.id] ?? 0;
+        const serials = user.ownedSerials?.[c.id];
+        const serialPart =
+          c.maxSupply && Array.isArray(serials) && serials.length > 0
+            ? ` [${serials.map((s) => formatSerialBadge(s, c.maxSupply)).join(', ')}]`
+            : '';
+        return `• ${c.name} (${'★'.repeat(c.stars)}) ×${qty}${serialPart}`;
+      });
+      return {
+        isNewStart,
+        user,
+        keyboard,
+        text:
+          `🏷️ Выставить карту на рынок (только 4★+):\n\n` +
+          `${listText.join('\n')}\n\n` +
+          `Формат команды:\n` +
+          `/sell <название карты> <цена>\n` +
+          `Пример: /sell Наполесвин 5000\n` +
+          `Для лимитки можно указать номер: /sell золотые ноги о5 50000 #3`,
+      };
+    }
+
+    // Parse optional trailing #serial and price
+    let serialNumber: number | undefined;
+    let working = argsText;
+    const serialMatch = /\s+#(\d+)\s*$/.exec(working);
+    if (serialMatch) {
+      serialNumber = Number(serialMatch[1]);
+      working = working.slice(0, serialMatch.index).trim();
+    }
+    const priceMatch = /^(.+?)\s+(\d+)$/.exec(working);
+    if (!priceMatch) {
+      return {
+        isNewStart,
+        user,
+        keyboard,
+        text:
+          `⚠️ Укажи название карты и цену.\n` +
+          `Пример: /sell Наполесвин 5000`,
+      };
+    }
+
+    const queryName = priceMatch[1].trim().toLowerCase();
+    const rawPrice = Number(priceMatch[2]);
+    const matchedCard =
+      allCards.find((c) => c.name.trim().toLowerCase() === queryName && (user.ownedCounts[c.id] ?? 0) > 0) ??
+      allCards.find((c) => c.name.trim().toLowerCase() === queryName) ??
+      allCards.find((c) => c.name.toLowerCase().includes(queryName) && (user.ownedCounts[c.id] ?? 0) > 0) ??
+      allCards.find((c) => c.name.toLowerCase().includes(queryName));
+
+    const check = validateMarketListingInput({
+      card: matchedCard,
+      price: rawPrice,
+      ownedCount: matchedCard ? user.ownedCounts[matchedCard.id] ?? 0 : 0,
+      ownedSerials: matchedCard ? user.ownedSerials?.[matchedCard.id] : undefined,
+      serialNumber,
+    });
+
+    if (!check.valid || !matchedCard) {
+      return {
+        isNewStart,
+        user,
+        keyboard,
+        text: `⚠️ ${check.error || 'Не удалось выставить карту.'}`,
+      };
+    }
+
+    const nextOwned = { ...user.ownedCounts };
+    const nextQty = Math.max(0, (nextOwned[matchedCard.id] ?? 0) - 1);
+    if (nextQty > 0) nextOwned[matchedCard.id] = nextQty;
+    else delete nextOwned[matchedCard.id];
+
+    const nextSerials = removeOneSerial(user.ownedSerials, matchedCard.id, check.serialNumber);
+    const listings = [...(marketListings ?? [])];
+    const sellerName = user.username ? `@${user.username}` : user.firstName;
+    const newListing: MarketListing = {
+      id: `m-${now.toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+      shortCode: nextShortCode(listings),
+      cardId: matchedCard.id,
+      cardName: matchedCard.name,
+      stars: matchedCard.stars,
+      ...(check.serialNumber !== undefined ? { serialNumber: check.serialNumber } : {}),
+      sellerId: `tg:${user.telegramId}`,
+      sellerName,
+      price: check.price,
+      createdAt: now,
+      status: 'active',
+    };
+    listings.unshift(newListing);
+
+    user = {
+      ...user,
+      ownedCounts: nextOwned,
+      ownedSerials: nextSerials,
+    };
+
+    const serialLabel =
+      typeof check.serialNumber === 'number'
+        ? ` ${formatSerialBadge(check.serialNumber, matchedCard.maxSupply)}`
+        : '';
+
+    return {
+      isNewStart,
+      user,
+      keyboard,
+      updatedListings: listings,
+      text:
+        `✅ Лот #${newListing.shortCode} выставлен на рынок!\n` +
+        `🃏 ${matchedCard.name} (${'★'.repeat(matchedCard.stars)})${serialLabel}\n` +
+        `💰 Цена: ${check.price.toLocaleString('ru-RU')} кр.\n` +
+        `Снять лот: /cancel ${newListing.shortCode}`,
+    };
+  }
+
+  if (cmd === 'buy') {
+    const codeMatch = /^\/buy(?:@\S+)?\s+#?(\d+)/i.exec(rawText.trim());
+    if (!codeMatch) {
+      return {
+        isNewStart,
+        user,
+        keyboard,
+        text: '⚠️ Укажи номер лота. Пример: /buy 1',
+      };
+    }
+    const targetCode = Number(codeMatch[1]);
+    const target = (marketListings ?? []).find(
+      (l) => l.status === 'active' && l.shortCode === targetCode
+    );
+    if (!target) {
+      return {
+        isNewStart,
+        user,
+        keyboard,
+        text: `❌ Активный лот #${targetCode} не найден.`,
+      };
+    }
+    return {
+      isNewStart,
+      user,
+      keyboard,
+      inlineKeyboard: [
+        [
+          {
+            text: `💰 Подтвердить покупку #${target.shortCode} за ${target.price.toLocaleString('ru-RU')} кр.`,
+            callback_data: `market_buy:${target.id}`,
+          },
+        ],
+      ],
+      text: `Покупка лота:\n${formatMarketListingLine(target, allCards.find((c) => c.id === target.cardId))}`,
+    };
+  }
+
+  if (cmd === 'cancel') {
+    const codeMatch = /^\/cancel(?:@\S+)?\s+#?(\d+)/i.exec(rawText.trim());
+    if (!codeMatch) {
+      return {
+        isNewStart,
+        user,
+        keyboard,
+        text: '⚠️ Укажи номер своего лота. Пример: /cancel 1',
+      };
+    }
+    const targetCode = Number(codeMatch[1]);
+    const target = (marketListings ?? []).find(
+      (l) => l.status === 'active' && l.shortCode === targetCode
+    );
+    if (!target) {
+      return {
+        isNewStart,
+        user,
+        keyboard,
+        text: `❌ Активный лот #${targetCode} не найден.`,
+      };
+    }
+    if (target.sellerId !== `tg:${user.telegramId}`) {
+      return {
+        isNewStart,
+        user,
+        keyboard,
+        text: `⛔ Можно снимать только свои лоты.`,
+      };
+    }
+    const nextListings = (marketListings ?? []).map((l) =>
+      l.id === target.id ? { ...l, status: 'cancelled' as const } : l
+    );
+    const nextOwned = {
+      ...user.ownedCounts,
+      [target.cardId]: (user.ownedCounts[target.cardId] ?? 0) + 1,
+    };
+    const nextSerials = addSerial(user.ownedSerials, target.cardId, target.serialNumber);
+    user = {
+      ...user,
+      ownedCounts: nextOwned,
+      ownedSerials: nextSerials,
+    };
+    return {
+      isNewStart,
+      user,
+      keyboard,
+      updatedListings: nextListings,
+      text: `✅ Лот #${target.shortCode} (${target.cardName}) снят с продажи и возвращён в твою коллекцию.`,
+    };
+  }
+
+  if (cmd === 'promo') {
+    const rawCode = rawText
+      .trim()
+      .replace(/^\/promo(?:@\S+)?\s*/i, '')
+      .replace(/^промокод\s*/i, '')
+      .trim();
+
+    if (!rawCode) {
+      return {
+        isNewStart,
+        user,
+        keyboard,
+        text: '🎟️ Укажи промокод после команды.\nПример: /promo BONUS500',
+      };
+    }
+
+    if (checkSecretUnlock && checkSecretUnlock(rawCode)) {
+      user = {
+        ...user,
+        isAdminUnlocked: true,
+      };
+      return {
+        isNewStart,
+        user,
+        keyboard,
+        text: '✅ Специальный доступ активирован.',
+      };
+    }
+
+    const codeNorm = normalizePromoCode(rawCode);
+    const list = [...(promoCodes ?? [])];
+    const idx = list.findIndex((p) => normalizePromoCode(p.code) === codeNorm);
+    const promo = idx >= 0 ? list[idx] : undefined;
+    const redeemerId = `tg:${user.telegramId}`;
+    const check = checkPromoEligibility(promo, redeemerId, now);
+
+    if (!check.ok || !promo) {
+      return {
+        isNewStart,
+        user,
+        keyboard,
+        text: `❌ ${check.error || 'Не удалось активировать промокод.'}`,
+      };
+    }
+
+    const updatedPromo: PromoCodeRecord = {
+      ...promo,
+      usedBy: [...promo.usedBy, redeemerId],
+    };
+    list[idx] = updatedPromo;
+
+    if (promo.rewardType === 'credits') {
+      const amount = Math.max(0, Math.floor(promo.creditsAmount ?? 0));
+      user = {
+        ...user,
+        credits: user.credits + amount,
+      };
+      return {
+        isNewStart,
+        user,
+        keyboard,
+        updatedPromoCodes: list,
+        text:
+          `🎉 Промокод ${promo.code} активирован!\n` +
+          `💰 Начислено: +${amount.toLocaleString('ru-RU')} кр.\n` +
+          `💳 Твой баланс: ${user.credits.toLocaleString('ru-RU')} кр.`,
+      };
+    }
+
+    if (promo.rewardType === 'stars') {
+      const amount = Math.max(0, Math.floor(promo.starsAmount ?? 0));
+      user = {
+        ...user,
+        starsCurrency: (user.starsCurrency ?? 0) + amount,
+      };
+      return {
+        isNewStart,
+        user,
+        keyboard,
+        updatedPromoCodes: list,
+        text:
+          `🎉 Промокод ${promo.code} активирован!\n` +
+          `⭐ Начислено: +${amount} зв.\n` +
+          `⭐ Всего звёзд: ${user.starsCurrency}`,
+      };
+    }
+
+    const card = allCards.find((c) => c.id === promo.cardId);
+    if (!card) {
+      return {
+        isNewStart,
+        user,
+        keyboard,
+        text: '❌ Карта из этого промокода не найдена.',
+      };
+    }
+
+    let serialNumber: number | undefined;
+    if (typeof card.maxSupply === 'number') {
+      const curr = Math.max(0, Math.floor(workingMinted[card.id] ?? 0));
+      if (curr >= card.maxSupply) {
+        return {
+          isNewStart,
+          user,
+          keyboard,
+          text: `❌ Все ${card.maxSupply} экз. лимитированной карты «${card.name}» уже выбиты.`,
+        };
+      }
+      serialNumber = curr + 1;
+      workingMinted[card.id] = serialNumber;
+    }
+
+    const nextOwned = {
+      ...user.ownedCounts,
+      [card.id]: (user.ownedCounts[card.id] ?? 0) + 1,
+    };
+    const nextSerials = addSerial(user.ownedSerials, card.id, serialNumber);
+    user = {
+      ...user,
+      ownedCounts: nextOwned,
+      ownedSerials: nextSerials,
+      lastFarmClaimAt: incomePerSecond === 0 ? now : user.lastFarmClaimAt,
+    };
+    const serialTag =
+      typeof serialNumber === 'number'
+        ? ` [ЛИМИТ ${formatSerialBadge(serialNumber, card.maxSupply)}]`
+        : '';
+
+    return {
+      isNewStart,
+      user,
+      keyboard,
+      photoCard: card,
+      updatedLimitedMinted: workingMinted,
+      updatedPromoCodes: list,
+      text:
+        `🎉 Промокод ${promo.code} активирован!\n` +
+        `🃏 Получена карта: ${card.name} (${'★'.repeat(card.stars)})${serialTag}`,
+    };
+  }
+
+  return {
+    isNewStart,
+    user,
+    keyboard,
+    text:
+      `🤖 Текстовый бот DroneflamesBruh\n\n` +
+      `Команды:\n` +
+      `• /start — профиль и регистрация\n` +
+      `• /cardsdf — открыть 1 карту (раз в 1.5 сек., для чатов и ЛС)\n` +
+      `• /balance — баланс, звёзды, доход и гарант\n` +
+      `• /pull — открыть 1 карту (100 кр.)\n` +
+      `• /pull5 — открыть 5 карт (450 кр.)\n` +
+      `• /cards — список ваших карт\n` +
+      `• /farm — собрать накопленный фарм\n` +
+      `• /shop — магазин (карта Епик 5★ за 10 зв. или 85 000 кр.)\n` +
+      `• /market — рынок игроков (карты от 4★)\n` +
+      `• /sell <название> <цена> — продать карту 4★+\n` +
+      `• /promo <код> — активировать промокод\n` +
+      `• /top — таблица лидеров (деньги, доход, карты)\n` +
+      `⭐ Звёзды — особая валюта, выдаваемая через админ-панель.` +
+      `${bonusCommandHint}`,
+  };
+}
+
+export function processBotShopPurchase(params: {
+  existingUser?: BotUserRecord;
+  identity: TelegramIdentity;
+  currency: 'stars' | 'credits';
+  allCards: CardDefinition[];
+  now?: number;
+}): { ok: boolean; text: string; user: BotUserRecord; card?: CardDefinition } {
+  const { existingUser, identity, currency, allCards, now = Date.now() } = params;
+  const baseUser: BotUserRecord = existingUser
+    ? {
+        ...existingUser,
+        username: (identity.username ?? existingUser.username).trim().slice(0, 64),
+        firstName: (identity.firstName ?? existingUser.firstName).trim().slice(0, 64) || 'Игрок',
+        lastName: (identity.lastName ?? existingUser.lastName).trim().slice(0, 64),
+      }
+    : createNewBotUser(identity, now);
+
+  const epikCard =
+    allCards.find((c) => c.id === SHOP_EPIK_CARD_ID) ??
+    allCards.find((c) => c.name.trim().toLowerCase() === 'епик');
+
+  if (!epikCard) {
+    return {
+      ok: false,
+      user: { ...baseUser, lastActiveAt: now },
+      text: '❌ Товар «Епик» временно недоступен.',
+    };
+  }
+
+  const currentStars = baseUser.starsCurrency ?? 0;
+  const currentCredits = baseUser.credits;
+
+  if (currency === 'stars' && currentStars < SHOP_EPIK_COST_STARS) {
+    return {
+      ok: false,
+      user: { ...baseUser, lastActiveAt: now },
+      card: epikCard,
+      text:
+        `⚠️ Недостаточно звёзд для покупки «${epikCard.name}».\n` +
+        `Нужно: ${SHOP_EPIK_COST_STARS} зв., у тебя: ${currentStars} зв.`,
+    };
+  }
+
+  if (currency === 'credits' && currentCredits < SHOP_EPIK_COST_CREDITS) {
+    return {
+      ok: false,
+      user: { ...baseUser, lastActiveAt: now },
+      card: epikCard,
+      text:
+        `⚠️ Недостаточно кредитов для покупки «${epikCard.name}».\n` +
+        `Нужно: 85 000 кр., у тебя: ${currentCredits} кр.`,
+    };
+  }
+
+  const prevIncome = calculateTotalIncomePerSecond(allCards, baseUser.ownedCounts);
+  const nextOwned = {
+    ...baseUser.ownedCounts,
+    [epikCard.id]: (baseUser.ownedCounts[epikCard.id] ?? 0) + 1,
+  };
+
+  const updatedUser: BotUserRecord = {
+    ...baseUser,
+    lastActiveAt: now,
+    lastCommand: `shop_buy:${currency}`,
+    starsCurrency:
+      currency === 'stars' ? Math.max(0, currentStars - SHOP_EPIK_COST_STARS) : currentStars,
+    credits:
+      currency === 'credits' ? Math.max(0, currentCredits - SHOP_EPIK_COST_CREDITS) : currentCredits,
+    ownedCounts: nextOwned,
+    lastFarmClaimAt: prevIncome === 0 ? now : baseUser.lastFarmClaimAt,
+  };
+
+  const nextIncome = calculateTotalIncomePerSecond(allCards, updatedUser.ownedCounts);
+  const paidText = currency === 'stars' ? `⭐ ${SHOP_EPIK_COST_STARS} звёзд` : '💰 85 000 кр.';
+  const qty = updatedUser.ownedCounts[epikCard.id] ?? 1;
+
+  return {
+    ok: true,
+    user: updatedUser,
+    card: epikCard,
+    text:
+      `✅ Покупка успешна! Получена карта «${epikCard.name}» (${'★'.repeat(epikCard.stars)})\n` +
+      `Оплачено: ${paidText}\n` +
+      `🎒 У тебя в наличии: ${qty} шт.\n` +
+      `⚡ Доход: +${nextIncome} кр./с\n` +
+      `💳 Кредиты: ${updatedUser.credits} кр. | ⭐ Звёзды: ${updatedUser.starsCurrency ?? 0}`,
+  };
+}
+
+export function buildBotCardInspection(
+  user: BotUserRecord | undefined,
+  cardId: string,
+  allCards: CardDefinition[],
+  limitedMinted?: Record<string, number>
+): { found: boolean; card?: CardDefinition; caption: string } {
+  const card = allCards.find((c) => c.id === cardId);
+  if (!card) {
+    return {
+      found: false,
+      caption: '❌ Карта не найдена или была удалена.',
+    };
+  }
+
+  const ownedQty = user?.ownedCounts[card.id] ?? 0;
+  const income = getCardIncomePerSecond(card);
+  const abilityLine = card.ability ? `✨ Способность: ${card.ability}\n` : '';
+  const serials = user?.ownedSerials?.[card.id];
+  const limitedLine =
+    typeof card.maxSupply === 'number'
+      ? `💎 Лимит: ${limitedMinted?.[card.id] ?? 0}/${card.maxSupply} выбито` +
+        (Array.isArray(serials) && serials.length > 0
+          ? ` (твои номера: ${serials.map((s) => formatSerialBadge(s, card.maxSupply)).join(', ')})`
+          : '') +
+        '\n'
+      : '';
+  const caption =
+    `🃏 ${card.name}\n` +
+    `${'★'.repeat(card.stars)} (${card.stars}/5)\n\n` +
+    `⚔️ Урон: ${card.damage}\n` +
+    `🛡️ Защита: ${card.defense}\n` +
+    `🏷️ Класс: ${card.cardClass}\n` +
+    `📦 Коллекция: ${card.collection}\n` +
+    `${abilityLine}` +
+    `${limitedLine}` +
+    `⚡ Доход: +${income} кр./с\n` +
+    `🎒 У тебя в наличии: ${ownedQty} шт.`;
+
+  return {
+    found: true,
+    card,
+    caption: caption.slice(0, 1000),
+  };
+}
+
+export function processBotMarketPurchase(params: {
+  buyer: BotUserRecord;
+  seller?: BotUserRecord;
+  listing: MarketListing;
+  allCards: CardDefinition[];
+  now?: number;
+}): {
+  ok: boolean;
+  text: string;
+  buyer: BotUserRecord;
+  seller?: BotUserRecord;
+  listing: MarketListing;
+  creditWebSellerId?: string;
+  card?: CardDefinition;
+} {
+  const { buyer, seller, listing, allCards, now = Date.now() } = params;
+  const card = allCards.find((c) => c.id === listing.cardId);
+
+  if (listing.status !== 'active') {
+    return {
+      ok: false,
+      text: `❌ Лот #${listing.shortCode} уже недоступен (куплен или снят).`,
+      buyer,
+      seller,
+      listing,
+      card,
+    };
+  }
+
+  const buyerId = `tg:${buyer.telegramId}`;
+  if (listing.sellerId === buyerId) {
+    return {
+      ok: false,
+      text: `⛔ Нельзя купить собственный лот #${listing.shortCode}.`,
+      buyer,
+      seller,
+      listing,
+      card,
+    };
+  }
+
+  if (buyer.credits < listing.price) {
+    return {
+      ok: false,
+      text:
+        `⚠️ Недостаточно кредитов для покупки лота #${listing.shortCode}.\n` +
+        `Нужно: ${listing.price.toLocaleString('ru-RU')} кр., у тебя: ${buyer.credits.toLocaleString('ru-RU')} кр.`,
+      buyer,
+      seller,
+      listing,
+      card,
+    };
+  }
+
+  const prevIncome = calculateTotalIncomePerSecond(allCards, buyer.ownedCounts);
+  const nextBuyerOwned = {
+    ...buyer.ownedCounts,
+    [listing.cardId]: (buyer.ownedCounts[listing.cardId] ?? 0) + 1,
+  };
+  const nextBuyerSerials = addSerial(buyer.ownedSerials, listing.cardId, listing.serialNumber);
+
+  const updatedBuyer: BotUserRecord = {
+    ...buyer,
+    credits: Math.max(0, buyer.credits - listing.price),
+    ownedCounts: nextBuyerOwned,
+    ownedSerials: nextBuyerSerials,
+    lastActiveAt: now,
+    lastFarmClaimAt: prevIncome === 0 ? now : buyer.lastFarmClaimAt,
+  };
+
+  const buyerName = buyer.username ? `@${buyer.username}` : buyer.firstName;
+  const updatedListing: MarketListing = {
+    ...listing,
+    status: 'sold',
+    buyerId,
+    buyerName,
+    soldAt: now,
+  };
+
+  let updatedSeller = seller;
+  let creditWebSellerId: string | undefined;
+  if (listing.sellerId.startsWith('tg:')) {
+    if (seller) {
+      updatedSeller = {
+        ...seller,
+        credits: seller.credits + listing.price,
+      };
+    }
+  } else {
+    creditWebSellerId = listing.sellerId;
+  }
+
+  const serialLabel =
+    typeof listing.serialNumber === 'number'
+      ? ` ${formatSerialBadge(listing.serialNumber, card?.maxSupply)}`
+      : '';
+
+  return {
+    ok: true,
+    buyer: updatedBuyer,
+    seller: updatedSeller,
+    listing: updatedListing,
+    creditWebSellerId,
+    card,
+    text:
+      `✅ Покупка на рынке успешна!\n` +
+      `🃏 ${listing.cardName} (${'★'.repeat(listing.stars)})${serialLabel}\n` +
+      `💰 Оплачено: ${listing.price.toLocaleString('ru-RU')} кр.\n` +
+      `💳 Остаток: ${updatedBuyer.credits.toLocaleString('ru-RU')} кр.`,
+  };
+}
+
+export function processBotMarketCancel(params: {
+  requester: BotUserRecord;
+  listing: MarketListing;
+}): {
+  ok: boolean;
+  text: string;
+  requester: BotUserRecord;
+  listing: MarketListing;
+} {
+  const { requester, listing } = params;
+  if (listing.status !== 'active') {
+    return {
+      ok: false,
+      text: `❌ Лот #${listing.shortCode} уже не активен.`,
+      requester,
+      listing,
+    };
+  }
+  if (listing.sellerId !== `tg:${requester.telegramId}`) {
+    return {
+      ok: false,
+      text: `⛔ Можно снимать только свои лоты.`,
+      requester,
+      listing,
+    };
+  }
+  const updatedListing: MarketListing = { ...listing, status: 'cancelled' };
+  const updatedRequester: BotUserRecord = {
+    ...requester,
+    ownedCounts: {
+      ...requester.ownedCounts,
+      [listing.cardId]: (requester.ownedCounts[listing.cardId] ?? 0) + 1,
+    },
+    ownedSerials: addSerial(requester.ownedSerials, listing.cardId, listing.serialNumber),
+  };
+  return {
+    ok: true,
+    text: `✅ Лот #${listing.shortCode} (${listing.cardName}) снят с продажи и возвращён тебе.`,
+    requester: updatedRequester,
+    listing: updatedListing,
+  };
+}

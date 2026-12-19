@@ -1,0 +1,425 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { eq } from 'drizzle-orm';
+import type { CardDefinition, MarketListing, PromoCodeRecord } from '../src/types/gacha.ts';
+import type { BotUserRecord } from '../src/logic/telegramBotEngine.ts';
+import type { TwentyOneMatchRecord, TwentyOneProfile } from '../src/logic/twentyOneEngine.ts';
+import { db, isSqlConfigured } from '../src/db/index.ts';
+import { botStoreState } from '../src/db/schema.ts';
+
+export interface PersistedBotStore {
+  users: Record<string, BotUserRecord>;
+  customCards: CardDefinition[];
+  limitedMinted: Record<string, number>;
+  marketListings: MarketListing[];
+  pendingPayouts: Record<string, number>;
+  promoCodes: PromoCodeRecord[];
+  totalMessagesProcessed: number;
+  lastUpdateId: number;
+  lastPollAt: number | null;
+  resetEpoch: number;
+  twentyOneProfiles: Record<string, TwentyOneProfile>;
+  twentyOneMatches: Record<string, TwentyOneMatchRecord>;
+}
+
+const STORE_ROW_ID = 'primary';
+const SQL_COOLDOWN_MS = 15_000;
+const SQL_READ_CACHE_MS = 1_500;
+
+const STORE_PATH = process.env.BOT_STORE_PATH
+  ? path.resolve(process.env.BOT_STORE_PATH)
+  : path.resolve(process.cwd(), 'data', 'bot-store.json');
+const DATA_DIR = path.dirname(STORE_PATH);
+
+const DEFAULT_STORE: PersistedBotStore = {
+  users: {},
+  customCards: [],
+  limitedMinted: {},
+  marketListings: [],
+  pendingPayouts: {},
+  promoCodes: [],
+  totalMessagesProcessed: 0,
+  lastUpdateId: 0,
+  lastPollAt: null,
+  resetEpoch: 0,
+  twentyOneProfiles: {},
+  twentyOneMatches: {},
+};
+
+let writeQueue: Promise<void> = Promise.resolve();
+let cachedStore: PersistedBotStore | null = null;
+let lastSqlSyncAt = 0;
+let sqlCooldownUntil = 0;
+let pendingLocalSync = false;
+let dirEnsured = false;
+let writeSeq = 0;
+let stateVersion = 0;
+let latestWrittenBackupVersion = 0;
+let inflightRead: Promise<PersistedBotStore> | null = null;
+
+export function verifyPasscodeConstantTime(candidate: string, expected: string): boolean {
+  const a = Buffer.from(candidate, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function createEmptyStore(): PersistedBotStore {
+  return {
+    ...DEFAULT_STORE,
+    users: {},
+    customCards: [],
+    limitedMinted: {},
+    marketListings: [],
+    pendingPayouts: {},
+    promoCodes: [],
+    resetEpoch: 0,
+    twentyOneProfiles: {},
+    twentyOneMatches: {},
+  };
+}
+
+function normalizeStore(raw: unknown): PersistedBotStore {
+  if (!raw || typeof raw !== 'object') {
+    return createEmptyStore();
+  }
+  const parsed = raw as Partial<PersistedBotStore>;
+  const rawUsers = parsed.users && typeof parsed.users === 'object' ? parsed.users : {};
+  const normalizedUsers: Record<string, BotUserRecord> = {};
+  const readNow = Date.now();
+  for (const [id, user] of Object.entries(rawUsers)) {
+    if (user && typeof user === 'object') {
+      const rawUser = user as Partial<BotUserRecord>;
+      const rawSerials = rawUser.ownedSerials;
+      const normalizedOwned: Record<string, number> = {};
+      if (rawUser.ownedCounts && typeof rawUser.ownedCounts === 'object') {
+        for (const [cardId, qty] of Object.entries(rawUser.ownedCounts)) {
+          if (typeof qty === 'number' && Number.isFinite(qty) && qty > 0) {
+            normalizedOwned[cardId] = Math.floor(qty);
+          }
+        }
+      }
+      const safeLastFarmClaimAt =
+        typeof rawUser.lastFarmClaimAt === 'number' &&
+        Number.isFinite(rawUser.lastFarmClaimAt) &&
+        rawUser.lastFarmClaimAt > 0
+          ? Math.min(rawUser.lastFarmClaimAt, readNow)
+          : readNow;
+      normalizedUsers[id] = {
+        ...user,
+        credits:
+          typeof rawUser.credits === 'number' && Number.isFinite(rawUser.credits)
+            ? Math.max(0, Math.floor(rawUser.credits))
+            : 0,
+        starsCurrency:
+          typeof rawUser.starsCurrency === 'number' && Number.isFinite(rawUser.starsCurrency)
+            ? Math.max(0, Math.floor(rawUser.starsCurrency))
+            : 0,
+        lastFarmClaimAt: safeLastFarmClaimAt,
+        ownedCounts: normalizedOwned,
+        ownedSerials: rawSerials && typeof rawSerials === 'object' ? rawSerials : {},
+      };
+    }
+  }
+  return {
+    users: normalizedUsers,
+    customCards: Array.isArray(parsed.customCards) ? parsed.customCards : [],
+    limitedMinted:
+      parsed.limitedMinted && typeof parsed.limitedMinted === 'object'
+        ? parsed.limitedMinted
+        : {},
+    marketListings: Array.isArray(parsed.marketListings) ? parsed.marketListings : [],
+    pendingPayouts:
+      parsed.pendingPayouts && typeof parsed.pendingPayouts === 'object'
+        ? parsed.pendingPayouts
+        : {},
+    promoCodes: Array.isArray(parsed.promoCodes) ? parsed.promoCodes : [],
+    totalMessagesProcessed:
+      typeof parsed.totalMessagesProcessed === 'number' ? parsed.totalMessagesProcessed : 0,
+    lastUpdateId: typeof parsed.lastUpdateId === 'number' ? parsed.lastUpdateId : 0,
+    lastPollAt: typeof parsed.lastPollAt === 'number' ? parsed.lastPollAt : null,
+    resetEpoch: typeof parsed.resetEpoch === 'number' ? parsed.resetEpoch : 0,
+    twentyOneProfiles:
+      parsed.twentyOneProfiles && typeof parsed.twentyOneProfiles === 'object'
+        ? parsed.twentyOneProfiles
+        : {},
+    twentyOneMatches:
+      parsed.twentyOneMatches && typeof parsed.twentyOneMatches === 'object'
+        ? parsed.twentyOneMatches
+        : {},
+  };
+}
+
+function cloneStore(store: PersistedBotStore): PersistedBotStore {
+  return normalizeStore(JSON.parse(JSON.stringify(store)));
+}
+
+async function writeBackupToDisk(store: PersistedBotStore, version: number): Promise<void> {
+  if (version < latestWrittenBackupVersion) {
+    return;
+  }
+  if (!dirEnsured) {
+    await fs.mkdir(DATA_DIR, { recursive: true });
+    dirEnsured = true;
+  }
+  writeSeq += 1;
+  const tmpPath = path.resolve(DATA_DIR, `bot-store.${process.pid}.${writeSeq}.tmp`);
+  const handle = await fs.open(tmpPath, 'w');
+  try {
+    await handle.writeFile(JSON.stringify(store), 'utf8');
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  if (version >= latestWrittenBackupVersion) {
+    await fs.rename(tmpPath, STORE_PATH);
+    latestWrittenBackupVersion = version;
+  } else {
+    await fs.unlink(tmpPath).catch(() => undefined);
+  }
+}
+
+async function loadStoreFromDisk(): Promise<PersistedBotStore> {
+  let raw: string;
+  try {
+    raw = await fs.readFile(STORE_PATH, 'utf8');
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== 'ENOENT') {
+      console.error('[botStore] Failed to read local backup file:', err);
+    }
+    return createEmptyStore();
+  }
+
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return normalizeStore(parsed);
+  } catch (err) {
+    const backupPath = `${STORE_PATH}.corrupt.${Date.now()}.bak`;
+    console.error(`[botStore] Corrupted backup JSON; backing up to ${backupPath}`, err);
+    try {
+      await fs.copyFile(STORE_PATH, backupPath);
+    } catch {
+      // Ignore backup copy failure
+    }
+    return createEmptyStore();
+  }
+}
+
+function canAttemptSql(): boolean {
+  return isSqlConfigured() && Date.now() >= sqlCooldownUntil;
+}
+
+function markSqlUnavailable(context: string, err: unknown): void {
+  sqlCooldownUntil = Date.now() + SQL_COOLDOWN_MS;
+  console.error(`[botStore] Cloud SQL ${context} failed, falling back to local backup:`, err);
+}
+
+async function loadStoreFromSql(): Promise<PersistedBotStore | null> {
+  const rows = await db
+    .select({ data: botStoreState.data })
+    .from(botStoreState)
+    .where(eq(botStoreState.id, STORE_ROW_ID))
+    .limit(1);
+
+  if (!rows.length) return null;
+  return normalizeStore(rows[0].data);
+}
+
+async function upsertStoreToSql(store: PersistedBotStore): Promise<void> {
+  await db
+    .insert(botStoreState)
+    .values({
+      id: STORE_ROW_ID,
+      data: store,
+      updatedAt: new Date(),
+    })
+    .onConflictDoUpdate({
+      target: botStoreState.id,
+      set: {
+        data: store,
+        updatedAt: new Date(),
+      },
+    });
+}
+
+async function syncRead(): Promise<PersistedBotStore> {
+  if (!canAttemptSql()) {
+    if (!cachedStore) {
+      cachedStore = await loadStoreFromDisk();
+    }
+    return cachedStore;
+  }
+
+  try {
+    const sqlStore = await loadStoreFromSql();
+    const now = Date.now();
+
+    if (sqlStore) {
+      if (pendingLocalSync && cachedStore) {
+        if (sqlStore.resetEpoch > cachedStore.resetEpoch) {
+          cachedStore = sqlStore;
+          stateVersion += 1;
+          const ver = stateVersion;
+          pendingLocalSync = false;
+          await writeBackupToDisk(cachedStore, ver).catch((e) =>
+            console.error('[botStore] Local backup mirror failed:', e)
+          );
+        } else {
+          await upsertStoreToSql(cachedStore);
+          pendingLocalSync = false;
+        }
+      } else {
+        cachedStore = sqlStore;
+        stateVersion += 1;
+        const ver = stateVersion;
+        await writeBackupToDisk(cachedStore, ver).catch((e) =>
+          console.error('[botStore] Local backup mirror failed:', e)
+        );
+      }
+      lastSqlSyncAt = now;
+      return cachedStore;
+    }
+
+    // Cloud SQL table is empty: seed from local backup file (or empty state).
+    const localStore = cachedStore ?? (await loadStoreFromDisk());
+    cachedStore = localStore;
+    stateVersion += 1;
+    const ver = stateVersion;
+    await upsertStoreToSql(localStore);
+    await writeBackupToDisk(localStore, ver).catch((e) =>
+      console.error('[botStore] Local backup mirror failed:', e)
+    );
+    pendingLocalSync = false;
+    lastSqlSyncAt = now;
+    return cachedStore;
+  } catch (err) {
+    markSqlUnavailable('read', err);
+    if (!cachedStore) {
+      cachedStore = await loadStoreFromDisk();
+    }
+    return cachedStore;
+  }
+}
+
+export async function readStore(): Promise<PersistedBotStore> {
+  if (cachedStore) {
+    if (!canAttemptSql()) {
+      return cachedStore;
+    }
+    if (Date.now() - lastSqlSyncAt < SQL_READ_CACHE_MS) {
+      return cachedStore;
+    }
+  }
+
+  if (!inflightRead) {
+    inflightRead = syncRead().finally(() => {
+      inflightRead = null;
+    });
+  }
+  return inflightRead;
+}
+
+class MutatorError extends Error {
+  original: unknown;
+  constructor(original: unknown) {
+    super('Mutator threw an error');
+    this.original = original;
+  }
+}
+
+export function mutateStore<T>(
+  mutator: (current: PersistedBotStore) => Promise<T> | T
+): Promise<T> {
+  const run = async (): Promise<T> => {
+    if (canAttemptSql()) {
+      let committedState: PersistedBotStore | null = null;
+      let mutatorResult!: T;
+
+      try {
+        await db.transaction(async (tx) => {
+          const rows = await tx
+            .select({ data: botStoreState.data })
+            .from(botStoreState)
+            .where(eq(botStoreState.id, STORE_ROW_ID))
+            .for('update');
+
+          let working: PersistedBotStore;
+          if (rows.length > 0) {
+            const sqlState = normalizeStore(rows[0].data);
+            if (pendingLocalSync && cachedStore && sqlState.resetEpoch <= cachedStore.resetEpoch) {
+              working = cloneStore(cachedStore);
+            } else {
+              working = sqlState;
+            }
+          } else {
+            working = cachedStore ? cloneStore(cachedStore) : await loadStoreFromDisk();
+          }
+
+          try {
+            mutatorResult = await mutator(working);
+          } catch (appErr) {
+            throw new MutatorError(appErr);
+          }
+
+          await tx
+            .insert(botStoreState)
+            .values({
+              id: STORE_ROW_ID,
+              data: working,
+              updatedAt: new Date(),
+            })
+            .onConflictDoUpdate({
+              target: botStoreState.id,
+              set: {
+                data: working,
+                updatedAt: new Date(),
+              },
+            });
+
+          committedState = working;
+        });
+
+        if (committedState) {
+          cachedStore = committedState;
+          stateVersion += 1;
+          const ver = stateVersion;
+          lastSqlSyncAt = Date.now();
+          pendingLocalSync = false;
+          // Always mirror committed Cloud SQL state to local VM/container backup.
+          await writeBackupToDisk(committedState, ver).catch((err) => {
+            console.error('[botStore] Failed to update local backup after SQL commit:', err);
+          });
+        }
+
+        return mutatorResult;
+      } catch (err) {
+        if (err instanceof MutatorError) {
+          throw err.original;
+        }
+        markSqlUnavailable('write', err);
+        // Fall through to local backup persistence below.
+      }
+    }
+
+    // Fallback (or SQL not configured): mutate in-memory state and persist atomically to disk.
+    const current = cachedStore ?? (await loadStoreFromDisk());
+    const result = await mutator(current);
+    cachedStore = current;
+    stateVersion += 1;
+    const ver = stateVersion;
+    if (isSqlConfigured()) {
+      pendingLocalSync = true;
+    }
+    await writeBackupToDisk(current, ver);
+    return result;
+  };
+
+  const next = writeQueue.then(run, run);
+  writeQueue = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}

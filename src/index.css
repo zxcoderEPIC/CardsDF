@@ -1,0 +1,139 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-pixel: 'Pixelify Sans', monospace;
+    --font-sans: 'Tektur', system-ui, -apple-system, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: #1b2016;
+    color: #f4f1e1;
+    overflow-x: hidden;
+  }
+}
+
+.font-pixel {
+  font-family: var(--font-pixel);
+  letter-spacing: 0.02em;
+}
+
+.font-tactical-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.df-text-shadow {
+  text-shadow: 0 2px 0 #14160e;
+}
+
+.df-logo-fire {
+  background: linear-gradient(180deg, #ffe259 0%, #ffa726 52%, #e65100 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 3px 0 #2b1306);
+}
+
+/* Harmonious olive-slate panel with clean warm gold border */
+.df-panel {
+  background-color: rgba(34, 38, 27, 0.94);
+  border: 2px solid #7d774a;
+  box-shadow: 0 4px 12px rgba(8, 10, 6, 0.55);
+}
+
+.df-panel-dark {
+  background-color: rgba(23, 26, 18, 0.95);
+  border: 1px solid #595434;
+}
+
+/* Clean olive-khaki button without cluttered corner dots on small controls */
+.df-btn {
+  position: relative;
+  background-color: #4f5638;
+  color: #f8f6ea;
+  border: 2px solid #1a1e11;
+  box-shadow:
+    inset 0 2px 0 rgba(255, 255, 255, 0.14),
+    inset 0 -2px 0 rgba(0, 0, 0, 0.32),
+    0 2px 0 #11140c;
+  transition: transform 90ms ease, filter 120ms ease, background-color 120ms ease;
+}
+
+.df-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.df-btn:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow:
+    inset 0 2px 0 rgba(0, 0, 0, 0.3),
+    0 1px 0 #11140c;
+}
+
+.df-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Bright tactical green primary button */
+.df-btn-emerald,
+.df-btn-green {
+  background-color: #36ac1d;
+  border: 2px solid #16330c;
+  color: #ffffff;
+  text-shadow: 0 1px 0 #143608;
+  box-shadow:
+    inset 0 2px 0 #6ee64f,
+    inset 0 -2px 0 #237810,
+    0 3px 0 #0d1c07;
+}
+
+/* Warm gold-amber highlight button */
+.df-btn-amber {
+  background-color: #d98a18;
+  border: 2px solid #382205;
+  color: #ffffff;
+  text-shadow: 0 1px 0 #593303;
+  box-shadow:
+    inset 0 2px 0 #ffd166,
+    inset 0 -2px 0 #995a08,
+    0 3px 0 #1a1003;
+}
+
+.df-btn-active-sky {
+  background-color: #36ac1d;
+  border: 2px solid #e7c851;
+  color: #ffffff;
+  text-shadow: 0 1px 0 #143608;
+  box-shadow:
+    inset 0 2px 0 #6ee64f,
+    inset 0 -2px 0 #237810,
+    0 2px 0 #0d1c07;
+}
+
+@keyframes cardDropReveal {
+  0% {
+    opacity: 0;
+    transform: translateY(14px) scale(0.94);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-card-reveal {
+  animation: cardDropReveal 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-card-reveal {
+    animation: none;
+  }
+  .df-btn {
+    transition: none;
+  }
+}

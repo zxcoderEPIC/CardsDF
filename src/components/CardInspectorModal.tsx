@@ -1,0 +1,181 @@
+import { Shield, Star, Sword, Trash2, Wrench, X } from 'lucide-react';
+import type { CardDefinition } from '../types/gacha';
+import {
+  RARITY_LABELS,
+  calculateDismantleCredits,
+  getCardIncomePerSecond,
+} from '../logic/gachaEngine';
+import { CardVisual } from './CardVisual';
+
+import { formatSerialBadge } from '../logic/marketEngine';
+
+interface CardInspectorModalProps {
+  card: CardDefinition | null;
+  ownedCount: number;
+  ownedSerials?: number[];
+  limitedMintedCount?: number;
+  onClose: () => void;
+  onDismantleDuplicates?: (card: CardDefinition) => void;
+  onDeleteCustomCard?: (cardId: string) => void;
+}
+
+export function CardInspectorModal({
+  card,
+  ownedCount,
+  ownedSerials,
+  limitedMintedCount = 0,
+  onClose,
+  onDismantleDuplicates,
+  onDeleteCustomCard,
+}: CardInspectorModalProps) {
+  if (!card) return null;
+
+  const dismantleGain = calculateDismantleCredits(card, ownedCount);
+  const firstSerialBadge =
+    card.maxSupply && ownedSerials && ownedSerials.length > 0
+      ? formatSerialBadge(ownedSerials[0], card.maxSupply)
+      : undefined;
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Карточка ${card.name}`}
+      className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <div
+        className="df-panel max-w-2xl w-full p-5 grid grid-cols-1 sm:grid-cols-12 gap-5 max-h-[92vh] overflow-y-auto"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="sm:col-span-5 max-w-[260px] mx-auto w-full">
+          <CardVisual
+            card={card}
+            ownedCount={ownedCount > 0 ? ownedCount : undefined}
+            serialLabel={firstSerialBadge}
+          />
+        </div>
+
+        <div className="sm:col-span-7 flex flex-col justify-between">
+          <div>
+            <div className="flex items-start justify-between gap-2 border-b border-[#635d38] pb-3 mb-4">
+              <div>
+                <h2 className="text-base font-extrabold text-[#f4f1e1] df-text-shadow">{card.name}</h2>
+                <div className="flex items-center gap-1 mt-1">
+                  {Array.from({ length: card.stars }).map((_, i) => (
+                    <Star key={i} className="w-3.5 h-3.5 fill-[#f2cb46] text-[#f2cb46]" />
+                  ))}
+                  <span className="text-xs font-tactical-mono text-[#f2cb46] ml-1">
+                    {RARITY_LABELS[card.stars]}
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Закрыть просмотр карточки"
+                className="df-btn p-1.5 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5 mb-4">
+              <div className="df-panel-dark p-3 flex items-center justify-between">
+                <span className="text-xs text-[#d2ccb0] flex items-center gap-1.5">
+                  <Sword className="w-4 h-4 text-rose-400" /> Урон
+                </span>
+                <span className="text-base font-bold font-tactical-mono text-[#f4f1e1]">
+                  {card.damage}
+                </span>
+              </div>
+              <div className="df-panel-dark p-3 flex items-center justify-between">
+                <span className="text-xs text-[#d2ccb0] flex items-center gap-1.5">
+                  <Shield className="w-4 h-4 text-[#8ad4f5]" /> Защита
+                </span>
+                <span className="text-base font-bold font-tactical-mono text-[#f4f1e1]">
+                  {card.defense}
+                </span>
+              </div>
+            </div>
+
+            <dl className="space-y-2 text-xs font-tactical-mono mb-5">
+              <div className="flex items-center justify-between border-b border-[#4b472c] pb-1.5">
+                <dt className="text-[#bdb696]">Класс</dt>
+                <dd className="text-[#f4f1e1]">{card.cardClass}</dd>
+              </div>
+              <div className="flex items-center justify-between border-b border-[#4b472c] pb-1.5">
+                <dt className="text-[#bdb696]">Коллекция</dt>
+                <dd className="text-[#f2cb46]">{card.collection}</dd>
+              </div>
+              {card.ability && (
+                <div className="flex items-start justify-between gap-3 border-b border-[#4b472c] pb-1.5">
+                  <dt className="text-[#bdb696] shrink-0">Способность</dt>
+                  <dd className="text-[#ffd84d] text-right">{card.ability}</dd>
+                </div>
+              )}
+              {typeof card.maxSupply === 'number' && (
+                <>
+                  <div className="flex items-center justify-between border-b border-[#4b472c] pb-1.5">
+                    <dt className="text-[#bdb696]">Лимитированный тираж</dt>
+                    <dd className="text-[#f472b6] font-bold">
+                      {limitedMintedCount} / {card.maxSupply} выбито
+                    </dd>
+                  </div>
+                  {ownedSerials && ownedSerials.length > 0 && (
+                    <div className="flex items-start justify-between gap-3 border-b border-[#4b472c] pb-1.5">
+                      <dt className="text-[#bdb696] shrink-0">Ваши номера</dt>
+                      <dd className="text-[#ffd84d] font-bold text-right">
+                        {ownedSerials.map((s) => formatSerialBadge(s, card.maxSupply)).join(', ')}
+                      </dd>
+                    </div>
+                  )}
+                </>
+              )}
+              <div className="flex items-center justify-between border-b border-[#4b472c] pb-1.5">
+                <dt className="text-[#bdb696]">В наличии</dt>
+                <dd className="text-[#9be87a]">{ownedCount} шт.</dd>
+              </div>
+              <div className="flex items-center justify-between border-b border-[#4b472c] pb-1.5">
+                <dt className="text-[#bdb696]">Доход карты</dt>
+                <dd className="text-[#9be87a] font-bold">
+                  +{getCardIncomePerSecond(card)} кр./с
+                </dd>
+              </div>
+              <div className="flex items-center justify-between">
+                <dt className="text-[#bdb696]">Источник</dt>
+                <dd className="text-[#f4f1e1]">
+                  {card.isCustom ? 'Добавлена вами' : 'Стартовый набор'}
+                </dd>
+              </div>
+            </dl>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            {dismantleGain > 0 && onDismantleDuplicates && (
+              <button
+                type="button"
+                onClick={() => onDismantleDuplicates(card)}
+                className="df-btn df-btn-green px-3 py-2 text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
+              >
+                <Wrench className="w-3.5 h-3.5" />
+                <span>Продать дубли (+{dismantleGain} кр.)</span>
+              </button>
+            )}
+
+            {card.isCustom && onDeleteCustomCard && (
+              <button
+                type="button"
+                onClick={() => onDeleteCustomCard(card.id)}
+                className="df-btn bg-rose-900 border-rose-500 text-rose-100 px-3 py-2 text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Удалить карту</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

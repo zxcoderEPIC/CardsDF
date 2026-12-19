@@ -1,0 +1,112 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { STARTER_CARDS } from '../catalog/starterCards.ts';
+import {
+  buildLeaderboard,
+  formatBotLeaderboardText,
+  normalizeLeaderboardMetric,
+} from './leaderboardEngine.ts';
+import type { BotUserRecord } from './telegramBotEngine.ts';
+
+function makeUser(partial: Partial<BotUserRecord> & { telegramId: string; firstName: string }): BotUserRecord {
+  return {
+    username: '',
+    lastName: '',
+    startedAt: 1_700_000_000_000,
+    lastActiveAt: 1_700_000_000_000,
+    lastFarmClaimAt: 1_700_000_000_000,
+    credits: 0,
+    starsCurrency: 0,
+    totalPulls: 0,
+    pityCounter: 0,
+    ownedCounts: {},
+    ownedSerials: {},
+    battlesWon: 0,
+    battlesPlayed: 0,
+    commandCount: 0,
+    lastCommand: '/start',
+    ...partial,
+  };
+}
+
+test('buildLeaderboard sorts accurately by credits, income, and cards', () => {
+  const users: BotUserRecord[] = [
+    makeUser({
+      telegramId: '1',
+      username: 'rich',
+      firstName: 'Богач',
+      credits: 10000,
+      ownedCounts: { 'starter-nogi-o5': 10 }, // 1 unique, 10 total, 0.095/s
+    }),
+    makeUser({
+      telegramId: '2',
+      username: 'farmer',
+      firstName: 'Фармер',
+      credits: 500,
+      ownedCounts: { 'starter-zloy-bak': 1, 'starter-glavkoverh-bak': 1 }, // 2 unique, 2 total, 1.9/s
+    }),
+    makeUser({
+      telegramId: '3',
+      username: 'collector',
+      firstName: 'Коллекционер',
+      credits: 2000,
+      ownedCounts: {
+        'starter-nogi-o5': 1,
+        'starter-clalm-1star': 1,
+        'starter-simpson': 1,
+        'starter-aleksandr': 1,
+      }, // 4 unique, 4 total, 0.665/s
+    }),
+  ];
+
+  const byCredits = buildLeaderboard(users, STARTER_CARDS, 'credits');
+  assert.deepEqual(
+    byCredits.map((u) => u.telegramId),
+    ['1', '3', '2']
+  );
+
+  const byIncome = buildLeaderboard(users, STARTER_CARDS, 'income');
+  assert.deepEqual(
+    byIncome.map((u) => u.telegramId),
+    ['2', '3', '1']
+  );
+
+  const byCards = buildLeaderboard(users, STARTER_CARDS, 'cards');
+  assert.deepEqual(
+    byCards.map((u) => u.telegramId),
+    ['3', '2', '1']
+  );
+  assert.equal(byCards[0].uniqueCards, 4);
+  assert.equal(byCards[2].totalCards, 10);
+});
+
+test('normalizeLeaderboardMetric and formatBotLeaderboardText handle empty and populated lists', () => {
+  assert.equal(normalizeLeaderboardMetric('income'), 'income');
+  assert.equal(normalizeLeaderboardMetric('доход'), 'income');
+  assert.equal(normalizeLeaderboardMetric('cards'), 'cards');
+  assert.equal(normalizeLeaderboardMetric('карты'), 'cards');
+  assert.equal(normalizeLeaderboardMetric('unknown'), 'credits');
+
+  const emptyText = formatBotLeaderboardText({
+    users: [],
+    allCards: STARTER_CARDS,
+    metric: 'credits',
+  });
+  assert.match(emptyText, /Пока нет игроков/);
+
+  const populated = formatBotLeaderboardText({
+    users: [
+      makeUser({
+        telegramId: '10',
+        username: 'champ',
+        firstName: 'Чемпион',
+        credits: 7777,
+        ownedCounts: { 'starter-aleksandr': 1 },
+      }),
+    ],
+    allCards: STARTER_CARDS,
+    metric: 'cards',
+  });
+  assert.match(populated, /🥇 @champ/);
+  assert.match(populated, /1\/34 уник\./);
+});

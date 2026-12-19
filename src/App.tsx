@@ -1,0 +1,584 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { STARTER_CARDS } from './catalog/starterCards';
+import { addSerial, removeOneSerial } from './logic/marketEngine';
+import type {
+  AppTab,
+  CardDefinition,
+  MarketListing,
+  PlayerProgress,
+} from './types/gacha';
+import { tacticalAudio } from './utils/audio';
+import {
+  DEFAULT_PROGRESS,
+  getOrCreateWebPlayerId,
+  loadCustomCards,
+  loadMutedPreference,
+  loadPlayerProgress,
+  loadResetEpoch,
+  loadWebPlayerName,
+  saveCustomCards,
+  saveMutedPreference,
+  savePlayerProgress,
+  saveResetEpoch,
+  saveWebPlayerName,
+} from './utils/storage';
+import {
+  buildAuthHeaders,
+  initTelegramWebApp,
+  saveAdminToken,
+} from './utils/telegramAuth';
+import { AdminPanel } from './components/AdminPanel';
+import { CardInspectorModal } from './components/CardInspectorModal';
+import { LeaderboardView } from './components/LeaderboardView';
+import { MarketView } from './components/MarketView';
+import { PixelMapBackdrop } from './components/PixelMapBackdrop';
+import {
+  PromoView,
+  type RedeemedPromoReward,
+  type SyncedTelegramWallet,
+} from './components/PromoView';
+import { TopCommandBar } from './components/TopCommandBar';
+import { TwentyOneView } from './components/TwentyOneView';
+import type { LeaderboardMetric } from './logic/leaderboardEngine';
+
+interface AuthMeResponse {
+  isAdmin: boolean;
+  adminReason: 'telegram' | 'bot_unlock' | 'token' | null;
+  isTelegramUser: boolean;
+  playerId: string | null;
+  displayName: string | null;
+  resetEpoch?: number;
+  tgUser?: {
+    telegramId: string;
+    username: string;
+    firstName: string;
+    credits: number;
+    starsCurrency: number;
+    ownedCounts: Record<string, number>;
+    ownedSerials: Record<string, number[]>;
+    totalPulls: number;
+    pityCounter: number;
+    bonusClaimed: boolean;
+    incomePerSecond: number;
+  };
+}
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<AppTab>('market');
+  const [leaderboardMetric, setLeaderboardMetric] = useState<LeaderboardMetric>('credits');
+  const [progress, setProgress] = useState<PlayerProgress>(() => loadPlayerProgress());
+  const [customCards, setCustomCards] = useState<CardDefinition[]>(() => loadCustomCards());
+  const [muted, setMuted] = useState<boolean>(() => {
+    const initial = loadMutedPreference();
+    tacticalAudio.setMuted(initial);
+    return initial;
+  });
+  const [inspectedCard, setInspectedCard] = useState<CardDefinition | null>(null);
+  const [limitedMinted, setLimitedMinted] = useState<Record<string, number>>({});
+  const [marketListings, setMarketListings] = useState<MarketListing[]>([]);
+  const [recentSales, setRecentSales] = useState<MarketListing[]>([]);
+  const [pendingPayout, setPendingPayout] = useState(0);
+  const [marketLoading, setMarketLoading] = useState(false);
+  const [playerName, setPlayerName] = useState<string>(() => loadWebPlayerName());
+  const webPlayerId = useMemo(() => getOrCreateWebPlayerId(), []);
+
+  // Auth & Telegram Mini App state
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [isTelegramUser, setIsTelegramUser] = useState(false);
+  const [tgPlayerId, setTgPlayerId] = useState<string | null>(null);
+  const [tgDisplayName, setTgDisplayName] = useState<string | null>(null);
+  const [tgWallet, setTgWallet] = useState<SyncedTelegramWallet | null>(null);
+
+  const effectivePlayerId = tgPlayerId ?? webPlayerId;
+  const effectivePlayerName = tgDisplayName ?? playerName;
+  const effectiveCredits = tgWallet ? tgWallet.credits : progress.credits;
+  const effectiveStars = tgWallet ? tgWallet.starsCurrency : (progress.starsCurrency ?? 0);
+  const effectiveOwnedCounts = tgWallet ? tgWallet.ownedCounts : progress.ownedCounts;
+  const effectiveOwnedSerials = tgWallet ? tgWallet.ownedSerials : (progress.ownedSerials ?? {});
+
+  const allCards = useMemo(() => [...STARTER_CARDS, ...customCards], [customCards]);
+
+  // Set body state attribute
+  useEffect(() => {
+    document.body.dataset.state = 'playing';
+  }, []);
+
+  const refreshAuth = useCallback(async () => {
+    try {
+      const res = await fetch('/api/auth/me', {
+        headers: buildAuthHeaders(),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as AuthMeResponse;
+      setIsAdmin(Boolean(data.isAdmin));
+      setIsTelegramUser(Boolean(data.isTelegramUser));
+      if (data.isTelegramUser && data.playerId && data.tgUser) {
+        setTgPlayerId(data.playerId);
+        setTgDisplayName(data.displayName || data.tgUser.firstName);
+        setTgWallet({
+          credits: data.tgUser.credits,
+          starsCurrency: data.tgUser.starsCurrency,
+          ownedCounts: data.tgUser.ownedCounts,
+          ownedSerials: data.tgUser.ownedSerials ?? {},
+          incomePerSecond: data.tgUser.incomePerSecond,
+        });
+      } else {
+        setTgPlayerId(null);
+        setTgDisplayName(null);
+        setTgWallet(null);
+      }
+    } catch {
+      // Offline fallback: admin remains hidden
+    }
+  }, []);
+
+  // Init Telegram WebApp and check auth on mount
+  useEffect(() => {
+    initTelegramWebApp();
+    void refreshAuth();
+  }, [refreshAuth]);
+
+  // Keep admin tab unreachable if not unlocked
+  useEffect(() => {
+    if (activeTab === 'admin' && !isAdmin) {
+      setActiveTab('market');
+    }
+  }, [activeTab, isAdmin]);
+
+  // Sync custom cards from server (includes cards created in bot/web)
+  useEffect(() => {
+    let active = true;
+    const syncCards = async () => {
+      try {
+        const res = await fetch('/api/cards');
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          customCards?: CardDefinition[];
+          resetEpoch?: number;
+        };
+        const serverCards = Array.isArray(data.customCards) ? data.customCards : [];
+        if (!active) return;
+        setCustomCards(serverCards);
+        saveCustomCards(serverCards);
+        if (typeof data.resetEpoch === 'number' && data.resetEpoch > loadResetEpoch()) {
+          saveResetEpoch(data.resetEpoch);
+          setProgress({ ...DEFAULT_PROGRESS });
+          savePlayerProgress({ ...DEFAULT_PROGRESS });
+        }
+      } catch {
+        // Fallback to localStorage customCards
+      }
+    };
+    void syncCards();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const refreshMarket = useCallback(async () => {
+    setMarketLoading(true);
+    try {
+      const res = await fetch(`/api/market?playerId=${encodeURIComponent(effectivePlayerId)}`, {
+        headers: buildAuthHeaders(),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        listings?: MarketListing[];
+        recentSales?: MarketListing[];
+        limitedMinted?: Record<string, number>;
+        pendingPayout?: number;
+      };
+      setMarketListings(Array.isArray(data.listings) ? data.listings : []);
+      setRecentSales(Array.isArray(data.recentSales) ? data.recentSales : []);
+      if (data.limitedMinted && typeof data.limitedMinted === 'object') {
+        setLimitedMinted(data.limitedMinted);
+      }
+      setPendingPayout(typeof data.pendingPayout === 'number' ? data.pendingPayout : 0);
+    } catch {
+      // Ignore offline errors
+    } finally {
+      setMarketLoading(false);
+    }
+  }, [effectivePlayerId]);
+
+  useEffect(() => {
+    void refreshMarket();
+  }, [refreshMarket]);
+
+  // Persist local web player progress (only when not using Telegram wallet)
+  useEffect(() => {
+    savePlayerProgress(progress);
+  }, [progress]);
+
+  // Keyboard shortcut: M for sound toggle
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT');
+
+      if (!isTyping && (e.key === 'm' || e.key === 'M' || e.key === 'ь' || e.key === 'Ь')) {
+        setMuted((prev) => {
+          const next = !prev;
+          tacticalAudio.setMuted(next);
+          saveMutedPreference(next);
+          return next;
+        });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const handleToggleMute = () => {
+    setMuted((prev) => {
+      const next = !prev;
+      tacticalAudio.setMuted(next);
+      saveMutedPreference(next);
+      if (!next) tacticalAudio.playClick();
+      return next;
+    });
+  };
+
+  const handleSelectTab = (tab: AppTab) => {
+    if (tab === 'admin' && !isAdmin) return;
+    tacticalAudio.playClick();
+    setActiveTab(tab);
+  };
+
+  const handleGrantLocalCurrency = (currency: 'credits' | 'stars', amount: number) => {
+    tacticalAudio.playSupply();
+    if (tgWallet) {
+      setTgWallet((prev) =>
+        prev
+          ? {
+              ...prev,
+              credits: currency === 'credits' ? prev.credits + amount : prev.credits,
+              starsCurrency: currency === 'stars' ? prev.starsCurrency + amount : prev.starsCurrency,
+            }
+          : prev
+      );
+      return;
+    }
+    setProgress((prev) => ({
+      ...prev,
+      credits: currency === 'credits' ? prev.credits + amount : prev.credits,
+      starsCurrency:
+        currency === 'stars' ? (prev.starsCurrency ?? 0) + amount : (prev.starsCurrency ?? 0),
+    }));
+  };
+
+  const handleChangePlayerName = (name: string) => {
+    if (isTelegramUser) return;
+    setPlayerName(name);
+    saveWebPlayerName(name);
+  };
+
+  const handleClaimMarketPayout = async () => {
+    if (isTelegramUser) return;
+    try {
+      const res = await fetch('/api/market/claim-payout', {
+        method: 'POST',
+        headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ playerId: webPlayerId }),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { claimedCredits?: number };
+      const claimed = Math.max(0, Math.floor(data.claimedCredits ?? 0));
+      if (claimed > 0) {
+        tacticalAudio.playSupply();
+        setProgress((prev) => ({ ...prev, credits: prev.credits + claimed }));
+        setPendingPayout(0);
+      }
+    } catch {
+      // Ignore error
+    }
+  };
+
+  const handleCreateMarketListing = async (params: {
+    card: CardDefinition;
+    price: number;
+    serialNumber?: number;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    const owned = effectiveOwnedCounts[params.card.id] ?? 0;
+    if (owned <= 0) return { ok: false, error: 'У вас нет этой карты.' };
+    try {
+      const res = await fetch('/api/market/listings', {
+        method: 'POST',
+        headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          cardId: params.card.id,
+          sellerId: effectivePlayerId,
+          sellerName: effectivePlayerName.trim() || 'Игрок',
+          price: params.price,
+          serialNumber: params.serialNumber,
+        }),
+      });
+      const data = (await res.json()) as { listing?: MarketListing; error?: string };
+      if (!res.ok || !data.listing) {
+        return { ok: false, error: data.error || 'Не удалось создать лот.' };
+      }
+
+      tacticalAudio.playSupply();
+      if (isTelegramUser) {
+        await refreshAuth();
+      } else {
+        setProgress((prev) => {
+          const nextOwned = { ...prev.ownedCounts };
+          const nextQty = Math.max(0, (nextOwned[params.card.id] ?? 0) - 1);
+          if (nextQty > 0) nextOwned[params.card.id] = nextQty;
+          else delete nextOwned[params.card.id];
+          return {
+            ...prev,
+            ownedCounts: nextOwned,
+            ownedSerials: removeOneSerial(prev.ownedSerials, params.card.id, params.serialNumber),
+          };
+        });
+      }
+      await refreshMarket();
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Сервер недоступен.' };
+    }
+  };
+
+  const handleBuyMarketListing = async (
+    listing: MarketListing
+  ): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const res = await fetch(`/api/market/listings/${encodeURIComponent(listing.id)}/buy`, {
+        method: 'POST',
+        headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          buyerId: effectivePlayerId,
+          buyerName: effectivePlayerName.trim() || 'Игрок',
+          buyerCredits: effectiveCredits,
+        }),
+      });
+      const data = (await res.json()) as {
+        listing?: MarketListing;
+        paidCredits?: number;
+        error?: string;
+      };
+      if (!res.ok || !data.listing) {
+        return { ok: false, error: data.error || 'Не удалось купить лот.' };
+      }
+      const paid = data.paidCredits ?? listing.price;
+      tacticalAudio.playCardReveal(listing.stars);
+      if (isTelegramUser) {
+        await refreshAuth();
+      } else {
+        setProgress((prev) => ({
+          ...prev,
+          credits: Math.max(0, prev.credits - paid),
+          ownedCounts: {
+            ...prev.ownedCounts,
+            [listing.cardId]: (prev.ownedCounts[listing.cardId] ?? 0) + 1,
+          },
+          ownedSerials: addSerial(prev.ownedSerials, listing.cardId, listing.serialNumber),
+        }));
+      }
+      await refreshMarket();
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Сервер недоступен.' };
+    }
+  };
+
+  const handleCancelMarketListing = async (
+    listing: MarketListing
+  ): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const res = await fetch(`/api/market/listings/${encodeURIComponent(listing.id)}/cancel`, {
+        method: 'POST',
+        headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ requesterId: effectivePlayerId }),
+      });
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) {
+        return { ok: false, error: data.error || 'Не удалось снять лот.' };
+      }
+      tacticalAudio.playClick();
+      if (isTelegramUser) {
+        await refreshAuth();
+      } else {
+        setProgress((prev) => ({
+          ...prev,
+          ownedCounts: {
+            ...prev.ownedCounts,
+            [listing.cardId]: (prev.ownedCounts[listing.cardId] ?? 0) + 1,
+          },
+          ownedSerials: addSerial(prev.ownedSerials, listing.cardId, listing.serialNumber),
+        }));
+      }
+      await refreshMarket();
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Сервер недоступен.' };
+    }
+  };
+
+  const handleAdminUnlocked = (token: string) => {
+    saveAdminToken(token);
+    setIsAdmin(true);
+    tacticalAudio.playSupply();
+    setActiveTab('admin');
+  };
+
+  const handlePromoRewardApplied = (payload: {
+    reward?: RedeemedPromoReward;
+    syncedUser?: SyncedTelegramWallet;
+    limitedMinted?: Record<string, number>;
+  }) => {
+    if (payload.limitedMinted) {
+      setLimitedMinted(payload.limitedMinted);
+    }
+    if (payload.syncedUser) {
+      setTgWallet(payload.syncedUser);
+      tacticalAudio.playSupply();
+      return;
+    }
+    const reward = payload.reward;
+    if (!reward) return;
+    tacticalAudio.playCardReveal(reward.card?.stars ?? 3);
+    if (reward.type === 'credits' && reward.creditsAmount) {
+      setProgress((prev) => ({
+        ...prev,
+        credits: prev.credits + reward.creditsAmount!,
+      }));
+    } else if (reward.type === 'stars' && reward.starsAmount) {
+      setProgress((prev) => ({
+        ...prev,
+        starsCurrency: (prev.starsCurrency ?? 0) + reward.starsAmount!,
+      }));
+    } else if (reward.type === 'card' && reward.card) {
+      setProgress((prev) => ({
+        ...prev,
+        ownedCounts: {
+          ...prev.ownedCounts,
+          [reward.card!.id]: (prev.ownedCounts[reward.card!.id] ?? 0) + 1,
+        },
+        ownedSerials:
+          typeof reward.serialNumber === 'number'
+            ? addSerial(prev.ownedSerials, reward.card!.id, reward.serialNumber)
+            : prev.ownedSerials,
+      }));
+    }
+  };
+
+  return (
+    <div className="relative min-h-screen flex flex-col">
+      <PixelMapBackdrop dimmed />
+      <div className="relative z-10 min-h-screen flex flex-col">
+        <TopCommandBar
+          activeTab={activeTab}
+          onSelectTab={handleSelectTab}
+          credits={effectiveCredits}
+          starsCurrency={effectiveStars}
+          isAdmin={isAdmin}
+          displayName={tgDisplayName}
+          isTelegramUser={isTelegramUser}
+          muted={muted}
+          onToggleMute={handleToggleMute}
+          onGoHome={() => handleSelectTab('market')}
+        />
+
+        <main className="flex-1">
+          {activeTab === 'market' && (
+            <MarketView
+              allCards={allCards}
+              ownedCounts={effectiveOwnedCounts}
+              ownedSerials={effectiveOwnedSerials}
+              credits={effectiveCredits}
+              playerId={effectivePlayerId}
+              playerName={effectivePlayerName}
+              listings={marketListings}
+              recentSales={recentSales}
+              pendingPayout={pendingPayout}
+              loading={marketLoading}
+              onChangePlayerName={handleChangePlayerName}
+              onRefresh={() => {
+                void refreshMarket();
+                if (isTelegramUser) void refreshAuth();
+              }}
+              onClaimPayout={handleClaimMarketPayout}
+              onCreateListing={handleCreateMarketListing}
+              onBuyListing={handleBuyMarketListing}
+              onCancelListing={handleCancelMarketListing}
+              onInspectCard={(card) => {
+                tacticalAudio.playClick();
+                setInspectedCard(card);
+              }}
+            />
+          )}
+
+          {activeTab === 'twentyone' && (
+            <TwentyOneView
+              allCards={allCards}
+              playerId={effectivePlayerId}
+              playerName={effectivePlayerName}
+              onInspectCard={(card) => {
+                tacticalAudio.playClick();
+                setInspectedCard(card);
+              }}
+              onOpenLeaderboard={() => {
+                tacticalAudio.playClick();
+                setLeaderboardMetric('rating');
+                setActiveTab('leaderboard');
+              }}
+            />
+          )}
+
+          {activeTab === 'leaderboard' && (
+            <LeaderboardView
+              currentPlayerId={effectivePlayerId}
+              initialMetric={leaderboardMetric}
+            />
+          )}
+
+          {activeTab === 'promo' && (
+            <PromoView
+              playerId={effectivePlayerId}
+              isTelegramUser={isTelegramUser}
+              onAdminUnlocked={handleAdminUnlocked}
+              onRewardApplied={handlePromoRewardApplied}
+            />
+          )}
+
+          {activeTab === 'admin' && isAdmin && (
+            <AdminPanel
+              allCards={allCards}
+              localCredits={effectiveCredits}
+              localStars={effectiveStars}
+              onGrantLocalCurrency={handleGrantLocalCurrency}
+              onFullResetComplete={(newResetEpoch) => {
+                saveResetEpoch(newResetEpoch);
+                setProgress({ ...DEFAULT_PROGRESS });
+                savePlayerProgress({ ...DEFAULT_PROGRESS });
+                setCustomCards([]);
+                saveCustomCards([]);
+                setMarketListings([]);
+                setRecentSales([]);
+                setPendingPayout(0);
+                setLimitedMinted({});
+                void refreshAuth();
+                void refreshMarket();
+              }}
+            />
+          )}
+        </main>
+
+        <CardInspectorModal
+          card={inspectedCard}
+          ownedCount={inspectedCard ? effectiveOwnedCounts[inspectedCard.id] ?? 0 : 0}
+          ownedSerials={inspectedCard ? effectiveOwnedSerials[inspectedCard.id] : undefined}
+          limitedMintedCount={inspectedCard ? limitedMinted[inspectedCard.id] ?? 0 : 0}
+          onClose={() => setInspectedCard(null)}
+        />
+      </div>
+    </div>
+  );
+}

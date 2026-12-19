@@ -1,0 +1,560 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { STARTER_CARDS } from '../catalog/starterCards.ts';
+import {
+  buildBotCardInspection,
+  getGroupWelcomeText,
+  processBotShopPurchase,
+  processBotTextMessage,
+} from './telegramBotEngine.ts';
+
+test('processBotTextMessage registers new user on /start with 600 credits', () => {
+  const reply = processBotTextMessage({
+    identity: { telegramId: '1001', username: 'testpilot', firstName: 'Тест' },
+    rawText: '/start',
+    allCards: STARTER_CARDS,
+    now: 1_700_000_000_000,
+  });
+
+  assert.equal(reply.isNewStart, true);
+  assert.equal(reply.user.telegramId, '1001');
+  assert.equal(reply.user.username, 'testpilot');
+  assert.equal(reply.user.credits, 600);
+  assert.match(reply.text, /зарегистрирован/i);
+});
+
+test('processBotTextMessage does not claim or print farm on non-farm commands, only on /farm', () => {
+  const startReply = processBotTextMessage({
+    identity: { telegramId: '2002', username: 'farmer', firstName: 'Фармер' },
+    rawText: 'старт',
+    allCards: STARTER_CARDS,
+    now: 1_700_000_000_000,
+  });
+
+  const pullReply = processBotTextMessage({
+    existingUser: startReply.user,
+    identity: { telegramId: '2002' },
+    rawText: '/pull',
+    allCards: STARTER_CARDS,
+    now: 1_700_000_005_000,
+    rng: () => 0.1,
+  });
+
+  assert.equal(pullReply.isNewStart, false);
+  assert.equal(pullReply.user.totalPulls, 1);
+  assert.equal(pullReply.user.credits, 500);
+  assert.equal(pullReply.user.lastFarmClaimAt, 1_700_000_005_000);
+
+  // 100 seconds later, checking /cards must NOT auto-claim or mention accumulated farm
+  const cardsReply = processBotTextMessage({
+    existingUser: pullReply.user,
+    identity: { telegramId: '2002' },
+    rawText: '🃏 Мои карты',
+    allCards: STARTER_CARDS,
+    now: 1_700_000_105_000,
+  });
+
+  assert.equal(cardsReply.user.credits, 500);
+  assert.equal(cardsReply.user.lastFarmClaimAt, 1_700_000_005_000);
+  assert.doesNotMatch(cardsReply.text, /Пассивный фарм принёс/i);
+  assert.ok(cardsReply.inlineKeyboard && cardsReply.inlineKeyboard.length === 1);
+  const firstBtn = cardsReply.inlineKeyboard[0][0];
+  assert.ok(firstBtn.callback_data.startsWith('inspect:'));
+
+  const inspectedId = firstBtn.callback_data.slice('inspect:'.length);
+  const inspection = buildBotCardInspection(cardsReply.user, inspectedId, STARTER_CARDS);
+  assert.equal(inspection.found, true);
+  assert.match(inspection.caption, /Урон:/);
+  assert.match(inspection.caption, /Защита:/);
+
+  // Now /farm collects the accumulated passive credits cleanly (0.095/s * 120s = 11.4 -> 11)
+  const farmReply = processBotTextMessage({
+    existingUser: cardsReply.user,
+    identity: { telegramId: '2002' },
+    rawText: '/farm',
+    allCards: STARTER_CARDS,
+    now: 1_700_000_125_000,
+  });
+
+  assert.equal(farmReply.user.credits, 511);
+  assert.match(farmReply.text, /Собрано с карт: \+11 кр\./i);
+});
+
+test('processBotTextMessage supports /cards and one-time /bonus that removes keyboard button', () => {
+  const startReply = processBotTextMessage({
+    identity: { telegramId: '3003', firstName: 'Бонус' },
+    rawText: '/start',
+    allCards: STARTER_CARDS,
+    now: 1_700_000_000_000,
+  });
+  assert.ok(startReply.keyboard.flat().includes('🎁 Бонус +500'));
+
+  const bonusReply = processBotTextMessage({
+    existingUser: startReply.user,
+    identity: { telegramId: '3003' },
+    rawText: '/bonus',
+    allCards: STARTER_CARDS,
+    now: 1_700_000_001_000,
+  });
+  assert.equal(bonusReply.user.credits, 1100);
+  assert.equal(bonusReply.user.bonusClaimed, true);
+  assert.ok(!bonusReply.keyboard.flat().includes('🎁 Бонус +500'));
+
+  const secondBonusReply = processBotTextMessage({
+    existingUser: bonusReply.user,
+    identity: { telegramId: '3003' },
+    rawText: '/bonus',
+    allCards: STARTER_CARDS,
+    now: 1_700_000_001_500,
+  });
+  assert.equal(secondBonusReply.user.credits, 1100);
+  assert.match(secondBonusReply.text, /уже получен/i);
+
+  const cardsReply = processBotTextMessage({
+    existingUser: secondBonusReply.user,
+    identity: { telegramId: '3003' },
+    rawText: '/cards',
+    allCards: STARTER_CARDS,
+    now: 1_700_000_002_000,
+  });
+  assert.match(cardsReply.text, /пока нет открытых карт/i);
+  assert.ok(!cardsReply.keyboard.flat().includes('🎁 Бонус +500'));
+});
+
+test('processBotTextMessage initializes starsCurrency to 0 and displays in status', () => {
+  const reply = processBotTextMessage({
+    identity: { telegramId: '4004', firstName: 'Звёздный' },
+    rawText: '/start',
+    allCards: STARTER_CARDS,
+  });
+
+  assert.equal(reply.user.starsCurrency, 0);
+  assert.match(reply.text, /⭐ Звёзды: 0/);
+});
+
+test('processBotTextMessage never drops hidden shop-only Епик card even on pity', () => {
+  const startReply = processBotTextMessage({
+    identity: { telegramId: '5005', firstName: 'Пуллер' },
+    rawText: '/start',
+    allCards: STARTER_CARDS,
+  });
+
+  const pityUser = {
+    ...startReply.user,
+    credits: 5000,
+    pityCounter: 59,
+  };
+
+  for (const roll of [0, 0.5, 0.999999]) {
+    const pullReply = processBotTextMessage({
+      existingUser: pityUser,
+      identity: { telegramId: '5005' },
+      rawText: '/pull5',
+      allCards: STARTER_CARDS,
+      rng: () => roll,
+    });
+    assert.equal(pullReply.user.ownedCounts['starter-epik-ss'] ?? 0, 0);
+  }
+});
+
+test('Telegram bot /shop shows only Епик and supports buying for 10 stars or 85,000 credits', () => {
+  const startReply = processBotTextMessage({
+    identity: { telegramId: '6006', firstName: 'Покупатель' },
+    rawText: '/start',
+    allCards: STARTER_CARDS,
+  });
+  assert.ok(startReply.keyboard.flat().includes('🛍 Магазин'));
+
+  const shopReply = processBotTextMessage({
+    existingUser: startReply.user,
+    identity: { telegramId: '6006' },
+    rawText: '🛍 Магазин',
+    allCards: STARTER_CARDS,
+  });
+  assert.equal(shopReply.photoCard?.id, 'starter-epik-ss');
+  assert.match(shopReply.text, /Епик/);
+  assert.match(shopReply.text, /10 звёзд/);
+  assert.match(shopReply.text, /85 000 кр\./);
+  assert.ok(shopReply.inlineKeyboard?.flat().some((b) => b.callback_data === 'shop_buy:stars'));
+  assert.ok(shopReply.inlineKeyboard?.flat().some((b) => b.callback_data === 'shop_buy:credits'));
+
+  // Insufficient funds
+  const failStars = processBotShopPurchase({
+    existingUser: shopReply.user,
+    identity: { telegramId: '6006' },
+    currency: 'stars',
+    allCards: STARTER_CARDS,
+  });
+  assert.equal(failStars.ok, false);
+  assert.equal(failStars.user.ownedCounts['starter-epik-ss'] ?? 0, 0);
+
+  const failCredits = processBotShopPurchase({
+    existingUser: { ...shopReply.user, credits: 84999 },
+    identity: { telegramId: '6006' },
+    currency: 'credits',
+    allCards: STARTER_CARDS,
+  });
+  assert.equal(failCredits.ok, false);
+  assert.equal(failCredits.user.ownedCounts['starter-epik-ss'] ?? 0, 0);
+
+  // Success with 10 stars
+  const richStars = { ...shopReply.user, starsCurrency: 12 };
+  const buyStars = processBotShopPurchase({
+    existingUser: richStars,
+    identity: { telegramId: '6006' },
+    currency: 'stars',
+    allCards: STARTER_CARDS,
+  });
+  assert.equal(buyStars.ok, true);
+  assert.equal(buyStars.user.starsCurrency, 2);
+  assert.equal(buyStars.user.ownedCounts['starter-epik-ss'], 1);
+
+  // Success with 85,000 credits
+  const richCredits = { ...buyStars.user, credits: 86000 };
+  const buyCredits = processBotShopPurchase({
+    existingUser: richCredits,
+    identity: { telegramId: '6006' },
+    currency: 'credits',
+    allCards: STARTER_CARDS,
+  });
+  assert.equal(buyCredits.ok, true);
+  assert.equal(buyCredits.user.credits, 1000);
+  assert.equal(buyCredits.user.ownedCounts['starter-epik-ss'], 2);
+});
+
+test('Telegram bot supports /cardsdf with 3s cooldown, /balance, @bot suffixes, and group welcome', () => {
+  const welcome = getGroupWelcomeText();
+  assert.match(welcome, /\/cardsdf/);
+  assert.match(welcome, /\/balance/);
+
+  const t0 = 1_700_000_000_000;
+  const firstPull = processBotTextMessage({
+    identity: { telegramId: '7007', username: 'chatplayer', firstName: 'Чат' },
+    rawText: '/cardsdf@CardsDF_bot',
+    allCards: STARTER_CARDS,
+    now: t0,
+    rng: () => 0.1,
+  });
+  assert.equal(firstPull.user.totalPulls, 1);
+  assert.equal(firstPull.user.credits, 500);
+  assert.equal(firstPull.user.lastGroupPullAt, t0);
+  assert.ok(firstPull.photoCard);
+  assert.match(firstPull.text, /\/cardsdf/);
+
+  // Cooldown blocks pull within 1.5 seconds without charging
+  const tooFast = processBotTextMessage({
+    existingUser: firstPull.user,
+    identity: { telegramId: '7007' },
+    rawText: '/cardsdf',
+    allCards: STARTER_CARDS,
+    now: t0 + 1000,
+    rng: () => 0.1,
+  });
+  assert.equal(tooFast.user.totalPulls, 1);
+  assert.equal(tooFast.user.credits, 500);
+  assert.match(tooFast.text, /Подожди/);
+
+  // Allowed after 1.5 seconds
+  const secondPull = processBotTextMessage({
+    existingUser: tooFast.user,
+    identity: { telegramId: '7007' },
+    rawText: '/cardsdf',
+    allCards: STARTER_CARDS,
+    now: t0 + 1500,
+    rng: () => 0.1,
+  });
+  assert.equal(secondPull.user.totalPulls, 2);
+
+  // /balance reports current shared profile values
+  const bal = processBotTextMessage({
+    existingUser: secondPull.user,
+    identity: { telegramId: '7007' },
+    rawText: '/balance@CardsDF_bot',
+    allCards: STARTER_CARDS,
+    now: t0 + 2000,
+  });
+  assert.match(bal.text, /Баланс игрока @chatplayer/);
+  assert.match(bal.text, /Кредиты:/);
+  assert.match(bal.text, /Звёзды:/);
+  assert.match(bal.text, /Доход карт:/);
+});
+
+test('Telegram bot attaches photo on single /pull and prevents spamming /pull, /pull5, and /farm', () => {
+  const t0 = 1_700_000_010_000;
+  const start = processBotTextMessage({
+    identity: { telegramId: '8008', firstName: 'Спамер' },
+    rawText: '/start',
+    allCards: STARTER_CARDS,
+    now: t0,
+  });
+  const funded = { ...start.user, credits: 2000 };
+
+  // Single /pull attaches photoCard
+  const single = processBotTextMessage({
+    existingUser: funded,
+    identity: { telegramId: '8008' },
+    rawText: '/pull',
+    allCards: STARTER_CARDS,
+    now: t0 + 1000,
+    rng: () => 0.1,
+  });
+  assert.ok(single.photoCard);
+  assert.equal(single.user.totalPulls, 1);
+
+  // Trying /pull5 1s after /pull is blocked (1.5s cooldown)
+  const spamMulti = processBotTextMessage({
+    existingUser: single.user,
+    identity: { telegramId: '8008' },
+    rawText: '/pull5',
+    allCards: STARTER_CARDS,
+    now: t0 + 2000,
+    rng: () => 0.1,
+  });
+  assert.equal(spamMulti.user.totalPulls, 1);
+  assert.match(spamMulti.text, /Не спамь/);
+
+  // Allowed after 1.5s from single pull; /pull5 does NOT attach single photoCard
+  const multi = processBotTextMessage({
+    existingUser: spamMulti.user,
+    identity: { telegramId: '8008' },
+    rawText: '/pull5',
+    allCards: STARTER_CARDS,
+    now: t0 + 2600,
+    rng: () => 0.1,
+  });
+  assert.equal(multi.user.totalPulls, 6);
+  assert.equal(multi.photoCard, undefined);
+
+  // Trying /cardsdf 1.5s after /pull5 is still blocked (2s cooldown)
+  const blockedAfterMulti = processBotTextMessage({
+    existingUser: multi.user,
+    identity: { telegramId: '8008' },
+    rawText: '/cardsdf',
+    allCards: STARTER_CARDS,
+    now: t0 + 4100,
+    rng: () => 0.1,
+  });
+  assert.equal(blockedAfterMulti.user.totalPulls, 6);
+  assert.match(blockedAfterMulti.text, /Подожди/);
+
+  // Allowed after 2s from /pull5
+  const okAfterMulti = processBotTextMessage({
+    existingUser: blockedAfterMulti.user,
+    identity: { telegramId: '8008' },
+    rawText: '/pull',
+    allCards: STARTER_CARDS,
+    now: t0 + 4700,
+    rng: () => 0.1,
+  });
+  assert.equal(okAfterMulti.user.totalPulls, 7);
+  assert.ok(okAfterMulti.photoCard);
+
+  // Farm anti-spam cooldown (1.5s)
+  const farm1 = processBotTextMessage({
+    existingUser: okAfterMulti.user,
+    identity: { telegramId: '8008' },
+    rawText: '/farm',
+    allCards: STARTER_CARDS,
+    now: t0 + 6000,
+  });
+  assert.doesNotMatch(farm1.text, /Не спамь/);
+
+  const farmSpam = processBotTextMessage({
+    existingUser: farm1.user,
+    identity: { telegramId: '8008' },
+    rawText: '/farm',
+    allCards: STARTER_CARDS,
+    now: t0 + 7000,
+  });
+  assert.match(farmSpam.text, /Не спамь сбором фарма/);
+});
+
+test('Telegram bot /market and /sell enforce 4★+ rule and transfer limited card serial numbers', async () => {
+  const { processBotMarketPurchase, processBotMarketCancel } = await import(
+    './telegramBotEngine.ts'
+  );
+  const t0 = 1_700_000_100_000;
+
+  const sellerStart = processBotTextMessage({
+    identity: { telegramId: '9001', username: 'seller', firstName: 'Продавец' },
+    rawText: '/start',
+    allCards: STARTER_CARDS,
+    now: t0,
+  });
+  const sellerWithCards = {
+    ...sellerStart.user,
+    credits: 1000,
+    ownedCounts: {
+      'starter-nogi-o5': 1, // 1-star (NOT allowed on market)
+      'starter-zolotye-nogi-o5': 1, // 5-star limited
+    },
+    ownedSerials: {
+      'starter-zolotye-nogi-o5': [3],
+    },
+  };
+
+  // Trying to sell 1-star card is rejected
+  const sellLow = processBotTextMessage({
+    existingUser: sellerWithCards,
+    identity: { telegramId: '9001' },
+    rawText: '/sell ноги о5 500',
+    allCards: STARTER_CARDS,
+    marketListings: [],
+    now: t0 + 1000,
+  });
+  assert.equal(sellLow.updatedListings, undefined);
+  assert.match(sellLow.text, /от 4 звёзд/);
+
+  // Selling limited 5-star card #3/10 succeeds and escrows card + serial
+  const sellLimited = processBotTextMessage({
+    existingUser: sellerWithCards,
+    identity: { telegramId: '9001' },
+    rawText: '/sell золотые ноги о5 25000 #3',
+    allCards: STARTER_CARDS,
+    marketListings: [],
+    now: t0 + 2000,
+  });
+  assert.ok(sellLimited.updatedListings && sellLimited.updatedListings.length === 1);
+  assert.equal(sellLimited.user.ownedCounts['starter-zolotye-nogi-o5'] ?? 0, 0);
+  assert.equal(sellLimited.user.ownedSerials?.['starter-zolotye-nogi-o5'], undefined);
+  const listing = sellLimited.updatedListings[0];
+  assert.equal(listing.serialNumber, 3);
+  assert.equal(listing.price, 25000);
+
+  // /market displays active listing with #3/10
+  const marketView = processBotTextMessage({
+    existingUser: sellLimited.user,
+    identity: { telegramId: '9001' },
+    rawText: '/market',
+    allCards: STARTER_CARDS,
+    marketListings: sellLimited.updatedListings,
+    now: t0 + 2500,
+  });
+  assert.match(marketView.text, /золотые ноги о5/);
+  assert.match(marketView.text, /#3\/10/);
+  assert.match(marketView.text, /25\s000/);
+
+  // Buyer purchases listing — transfers card + exact serial #3 and pays seller
+  const buyerStart = processBotTextMessage({
+    identity: { telegramId: '9002', username: 'buyer', firstName: 'Покупатель' },
+    rawText: '/start',
+    allCards: STARTER_CARDS,
+    now: t0 + 3000,
+  });
+  const richBuyer = { ...buyerStart.user, credits: 30000 };
+  const buyTx = processBotMarketPurchase({
+    buyer: richBuyer,
+    seller: sellLimited.user,
+    listing,
+    allCards: STARTER_CARDS,
+    now: t0 + 4000,
+  });
+  assert.equal(buyTx.ok, true);
+  assert.equal(buyTx.buyer.credits, 5000);
+  assert.equal(buyTx.buyer.ownedCounts['starter-zolotye-nogi-o5'], 1);
+  assert.deepEqual(buyTx.buyer.ownedSerials?.['starter-zolotye-nogi-o5'], [3]);
+  assert.equal(buyTx.seller?.credits, 26000);
+  assert.equal(buyTx.listing.status, 'sold');
+
+  // Cannot cancel already-sold listing
+  const badCancel = processBotMarketCancel({
+    requester: buyTx.seller!,
+    listing: buyTx.listing,
+  });
+  assert.equal(badCancel.ok, false);
+});
+
+test('accrueBotUserIncome ignores invalid/zero/future timestamps and stays strictly deterministic', async () => {
+  const { accrueBotUserIncome, MAX_OFFLINE_FARM_SECONDS } = await import(
+    './telegramBotEngine.ts'
+  );
+  const t0 = 1_700_000_500_000;
+  const start = processBotTextMessage({
+    identity: { telegramId: '9501', firstName: 'Ферма' },
+    rawText: '/start',
+    allCards: STARTER_CARDS,
+    now: t0,
+  });
+  const cardOwner = {
+    ...start.user,
+    credits: 100,
+    ownedCounts: { 'starter-nogi-o5': 1 }, // 0.095/s
+  };
+
+  // Zero / NaN / future lastFarmClaimAt must NEVER grant a windfall
+  for (const badTs of [0, Number.NaN, -100, t0 + 999_999]) {
+    const res = accrueBotUserIncome({ ...cardOwner, lastFarmClaimAt: badTs }, STARTER_CARDS, t0);
+    assert.equal(res.farmedCredits, 0);
+    assert.equal(res.updatedUser.credits, 100);
+    assert.equal(res.updatedUser.lastFarmClaimAt, t0);
+  }
+
+  // Long elapsed time (5h) is capped strictly at MAX_OFFLINE_FARM_SECONDS (1h = 3600s -> 342)
+  const capped = accrueBotUserIncome(
+    { ...cardOwner, lastFarmClaimAt: t0 - 5 * 60 * 60 * 1000 },
+    STARTER_CARDS,
+    t0
+  );
+  assert.equal(capped.farmedCredits, Math.floor(0.095 * MAX_OFFLINE_FARM_SECONDS + 1e-9));
+  assert.equal(capped.updatedUser.credits, 100 + capped.farmedCredits);
+  assert.equal(capped.updatedUser.lastFarmClaimAt, t0);
+
+  // Immediately claiming again yields 0
+  const repeat = accrueBotUserIncome(capped.updatedUser, STARTER_CARDS, t0 + 1000);
+  assert.equal(repeat.farmedCredits, 0);
+  assert.equal(repeat.updatedUser.credits, capped.updatedUser.credits);
+});
+
+test('pull5 blocks rapid duplicate trigger even when nextPullAllowedAt is missing and /promo anchors farm', () => {
+  const t0 = 1_700_000_600_000;
+  const start = processBotTextMessage({
+    identity: { telegramId: '9502', firstName: 'Дабл' },
+    rawText: '/start',
+    allCards: STARTER_CARDS,
+    now: t0,
+  });
+  const legacyPulled = {
+    ...start.user,
+    credits: 2000,
+    lastPullAt: t0,
+    lastGroupPullAt: undefined,
+    nextPullAllowedAt: undefined,
+  };
+
+  const blocked = processBotTextMessage({
+    existingUser: legacyPulled,
+    identity: { telegramId: '9502' },
+    rawText: '/pull5',
+    allCards: STARTER_CARDS,
+    now: t0 + 500,
+    rng: () => 0.1,
+  });
+  assert.equal(blocked.user.credits, 2000);
+  assert.equal(blocked.user.totalPulls, 0);
+  assert.match(blocked.text, /Не спамь/);
+
+  // Promo card grant when user has 0 income anchors lastFarmClaimAt to now
+  const promoReply = processBotTextMessage({
+    existingUser: { ...start.user, lastFarmClaimAt: t0 - 3_600_000 },
+    identity: { telegramId: '9502' },
+    rawText: '/promo FREECARD',
+    allCards: STARTER_CARDS,
+    promoCodes: [
+      {
+        id: 'p1',
+        code: 'FREECARD',
+        rewardType: 'card',
+        cardId: 'starter-simpson',
+        cardName: 'Симпсон',
+        maxUses: 10,
+        usedBy: [],
+        expiresAt: t0 + 86_400_000,
+        createdAt: t0,
+        createdBy: 'admin',
+      },
+    ],
+    now: t0 + 10_000,
+  });
+  assert.equal(promoReply.user.ownedCounts['starter-simpson'], 1);
+  assert.equal(promoReply.user.lastFarmClaimAt, t0 + 10_000);
+});

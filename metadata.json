@@ -1,0 +1,8 @@
+{
+  "name": "DroneflamesBruh",
+  "description": "Тактическая гача и коллекционная карточная игра в стиле интерфейса DroneFlames с возможностью добавлять собственные карточки.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
