@@ -70,6 +70,37 @@ export interface InlineKeyboardButton {
 export const SHOP_EPIK_CARD_ID = 'starter-epik-ss';
 export const SHOP_EPIK_COST_STARS = 10;
 export const SHOP_EPIK_COST_CREDITS = 25000;
+export const SHOP_TELECRYSTAL_CARD_ID = 'starter-telecrystal';
+export const SHOP_TELECRYSTAL_COST_STARS = 35;
+export const SHOP_TELECRYSTAL_COST_CREDITS = 100000;
+export const SHOP_ETA_TI_CARD_ID = 'starter-eta-ti-no-pizdec';
+export const SHOP_ETA_TI_COST_STARS = 50;
+export const SHOP_ETA_TI_COST_CREDITS = 150000;
+
+export interface ShopOfferDefinition {
+  cardId: string;
+  costStars: number;
+  costCredits: number;
+}
+
+export const SHOP_OFFERS: ShopOfferDefinition[] = [
+  {
+    cardId: SHOP_EPIK_CARD_ID,
+    costStars: SHOP_EPIK_COST_STARS,
+    costCredits: SHOP_EPIK_COST_CREDITS,
+  },
+  {
+    cardId: SHOP_TELECRYSTAL_CARD_ID,
+    costStars: SHOP_TELECRYSTAL_COST_STARS,
+    costCredits: SHOP_TELECRYSTAL_COST_CREDITS,
+  },
+  {
+    cardId: SHOP_ETA_TI_CARD_ID,
+    costStars: SHOP_ETA_TI_COST_STARS,
+    costCredits: SHOP_ETA_TI_COST_CREDITS,
+  },
+];
+
 export const DAILY_BASE_CREDITS = 300;
 export const DAILY_STREAK_STEP = 50;
 export const DAILY_MAX_CREDITS = 500;
@@ -134,7 +165,7 @@ export function getGroupWelcomeText(): string {
     `• /balance — твой баланс, звёзды, доход и гарант\n` +
     `• /cards — список твоих открытых карт\n` +
     `• /farm — собрать накопленный фарм с карт\n` +
-    `• /shop — магазин (Епик 5★ за 10 зв. или 25 000 кр.)\n` +
+    `• /shop — магазин эксклюзивных карт (5★)\n` +
     `• /market — рынок игроков (карты от 4★)\n` +
     `• /sell — выставить карту 4★+ на рынок\n` +
     `• /promo <код> — активировать промокод\n` +
@@ -515,7 +546,7 @@ export function processBotTextMessage(params: {
         `• /pull5 — открыть 5 карт (${PULL_COST_FIVE} кр.)\n` +
         `• /cards — мои карты и их доход\n` +
         `• /farm — собрать накопленный фарм\n` +
-        `• /shop — магазин (Епик 5★)\n` +
+        `• /shop — магазин эксклюзивов (5★)\n` +
         `• /market — рынок игроков (карты от 4★)\n` +
         `• /top — таблица лидеров` +
         `${bonusCommandHint}`,
@@ -880,11 +911,12 @@ export function processBotTextMessage(params: {
   }
 
   if (cmd === 'shop') {
-    const epikCard =
-      allCards.find((c) => c.id === SHOP_EPIK_CARD_ID) ??
-      allCards.find((c) => c.name.trim().toLowerCase() === 'епик');
+    const offerCards = SHOP_OFFERS.map((offer) => ({
+      offer,
+      card: allCards.find((c) => c.id === offer.cardId),
+    })).filter((item): item is { offer: ShopOfferDefinition; card: CardDefinition } => Boolean(item.card));
 
-    if (!epikCard) {
+    if (offerCards.length === 0) {
       return {
         isNewStart,
         user,
@@ -893,28 +925,37 @@ export function processBotTextMessage(params: {
       };
     }
 
-    const ownedQty = user.ownedCounts[epikCard.id] ?? 0;
-    const abilityLine = epikCard.ability ? `✨ Способность: ${epikCard.ability}\n` : '';
-    const inlineKeyboard: InlineKeyboardButton[][] = [
-      [
+    const epikCard = offerCards[0].card;
+    const inlineKeyboard: InlineKeyboardButton[][] = [];
+    const cardSections: string[] = [];
+
+    for (const { offer, card } of offerCards) {
+      const ownedQty = user.ownedCounts[card.id] ?? 0;
+      const abilityLine = card.ability ? `\n✨ Способность: ${card.ability}` : '';
+      const isEpik = card.id === SHOP_EPIK_CARD_ID;
+      cardSections.push(
+        `🃏 ${card.name} — ${'★'.repeat(card.stars)} (${card.stars}/5)\n` +
+          `⚔️ Урон: ${card.damage} | 🛡️ Защита: ${card.defense} | 🎒 Есть: ${ownedQty} шт.` +
+          abilityLine +
+          `\n💰 Цена: ⭐ ${offer.costStars} звёзд или ${offer.costCredits.toLocaleString('ru-RU')} кр.`
+      );
+      inlineKeyboard.push([
         {
-          text: `⭐ Купить за ${SHOP_EPIK_COST_STARS} звёзд`,
-          callback_data: 'shop_buy:stars',
+          text: `⭐ ${card.name} (${offer.costStars} зв.)`,
+          callback_data: isEpik ? 'shop_buy:stars' : `shop_buy:${card.id}:stars`,
         },
-      ],
-      [
         {
-          text: '💰 Купить за 25 000 кр.',
-          callback_data: 'shop_buy:credits',
+          text: `💰 ${card.name} (${offer.costCredits.toLocaleString('ru-RU')} кр.)`,
+          callback_data: isEpik ? 'shop_buy:credits' : `shop_buy:${card.id}:credits`,
         },
-      ],
-      [
+      ]);
+      inlineKeyboard.push([
         {
-          text: `🃏 Карточка ${epikCard.name}`,
-          callback_data: `inspect:${epikCard.id}`,
+          text: `🃏 Карточка ${card.name}`,
+          callback_data: `inspect:${card.id}`,
         },
-      ],
-    ];
+      ]);
+    }
 
     return {
       isNewStart,
@@ -924,15 +965,8 @@ export function processBotTextMessage(params: {
       photoCard: epikCard,
       text:
         `🛍 Магазин DroneflamesBruh\n\n` +
-        `Эксклюзив (не выпадает в гаче):\n` +
-        `🃏 ${epikCard.name} — ${'★'.repeat(epikCard.stars)} (${epikCard.stars}/5)\n` +
-        `⚔️ Урон: ${epikCard.damage} | 🛡️ Защита: ${epikCard.defense}\n` +
-        `🏷️ Класс: ${epikCard.cardClass} | 📦 Коллекция: ${epikCard.collection}\n` +
-        `${abilityLine}` +
-        `🎒 В наличии: ${ownedQty} шт.\n\n` +
-        `Цена:\n` +
-        `• ⭐ ${SHOP_EPIK_COST_STARS} звёзд\n` +
-        `• 💰 25 000 кр.\n\n` +
+        `Эксклюзивы (не выпадают в гаче):\n\n` +
+        `${cardSections.join('\n\n')}\n\n` +
         `Твой баланс: ${user.credits} кр. | ⭐ ${user.starsCurrency ?? 0} зв.`,
     };
   }
@@ -1370,7 +1404,7 @@ export function processBotTextMessage(params: {
       `• /pull5 — открыть 5 карт (450 кр.)\n` +
       `• /cards — список ваших карт\n` +
       `• /farm — собрать накопленный фарм\n` +
-      `• /shop — магазин (карта Епик 5★ за 10 зв. или 25 000 кр.)\n` +
+      `• /shop — магазин эксклюзивных карт (5★)\n` +
       `• /market — рынок игроков (карты от 4★)\n` +
       `• /sell <название> <цена> — продать карту 4★+\n` +
       `• /promo <код> — активировать промокод\n` +
@@ -1384,11 +1418,20 @@ export function processBotShopPurchase(params: {
   existingUser?: BotUserRecord;
   identity: TelegramIdentity;
   currency: 'stars' | 'credits';
+  cardId?: string;
   allCards: CardDefinition[];
   now?: number;
   resetEpoch?: number;
 }): { ok: boolean; text: string; user: BotUserRecord; card?: CardDefinition } {
-  const { existingUser, identity, currency, allCards, now = Date.now(), resetEpoch } = params;
+  const {
+    existingUser,
+    identity,
+    currency,
+    cardId = SHOP_EPIK_CARD_ID,
+    allCards,
+    now = Date.now(),
+    resetEpoch,
+  } = params;
   const rawBaseUser: BotUserRecord = existingUser
     ? {
         ...existingUser,
@@ -1399,40 +1442,43 @@ export function processBotShopPurchase(params: {
     : createNewBotUser(identity, now, resetEpoch ?? 0);
   const baseUser = sanitizeUserResetEpoch(rawBaseUser, now, resetEpoch);
 
-  const epikCard =
-    allCards.find((c) => c.id === SHOP_EPIK_CARD_ID) ??
-    allCards.find((c) => c.name.trim().toLowerCase() === 'епик');
+  const offer = SHOP_OFFERS.find((o) => o.cardId === cardId) ?? SHOP_OFFERS[0];
+  const targetCard =
+    allCards.find((c) => c.id === offer.cardId) ??
+    (offer.cardId === SHOP_EPIK_CARD_ID
+      ? allCards.find((c) => c.name.trim().toLowerCase() === 'епик')
+      : allCards.find((c) => c.name.trim().toLowerCase() === 'telecrystal'));
 
-  if (!epikCard) {
+  if (!targetCard) {
     return {
       ok: false,
       user: { ...baseUser, lastActiveAt: now },
-      text: '❌ Товар «Епик» временно недоступен.',
+      text: '❌ Товар временно недоступен.',
     };
   }
 
   const currentStars = baseUser.starsCurrency ?? 0;
   const currentCredits = baseUser.credits;
 
-  if (currency === 'stars' && currentStars < SHOP_EPIK_COST_STARS) {
+  if (currency === 'stars' && currentStars < offer.costStars) {
     return {
       ok: false,
       user: { ...baseUser, lastActiveAt: now },
-      card: epikCard,
+      card: targetCard,
       text:
-        `⚠️ Недостаточно звёзд для покупки «${epikCard.name}».\n` +
-        `Нужно: ${SHOP_EPIK_COST_STARS} зв., у тебя: ${currentStars} зв.`,
+        `⚠️ Недостаточно звёзд для покупки «${targetCard.name}».\n` +
+        `Нужно: ${offer.costStars} зв., у тебя: ${currentStars} зв.`,
     };
   }
 
-  if (currency === 'credits' && currentCredits < SHOP_EPIK_COST_CREDITS) {
+  if (currency === 'credits' && currentCredits < offer.costCredits) {
     return {
       ok: false,
       user: { ...baseUser, lastActiveAt: now },
-      card: epikCard,
+      card: targetCard,
       text:
-        `⚠️ Недостаточно кредитов для покупки «${epikCard.name}».\n` +
-        `Нужно: 25 000 кр., у тебя: ${currentCredits} кр.`,
+        `⚠️ Недостаточно кредитов для покупки «${targetCard.name}».\n` +
+        `Нужно: ${offer.costCredits.toLocaleString('ru-RU')} кр., у тебя: ${currentCredits} кр.`,
     };
   }
 
@@ -1440,31 +1486,34 @@ export function processBotShopPurchase(params: {
   const checkpointed = checkpointBotUserIncome(baseUser, allCards, now, resetEpoch);
   const nextOwned = {
     ...checkpointed.ownedCounts,
-    [epikCard.id]: (checkpointed.ownedCounts[epikCard.id] ?? 0) + 1,
+    [targetCard.id]: (checkpointed.ownedCounts[targetCard.id] ?? 0) + 1,
   };
 
   const updatedUser: BotUserRecord = {
     ...checkpointed,
     lastActiveAt: now,
-    lastCommand: `shop_buy:${currency}`,
+    lastCommand: `shop_buy:${targetCard.id}:${currency}`,
     starsCurrency:
-      currency === 'stars' ? Math.max(0, currentStars - SHOP_EPIK_COST_STARS) : currentStars,
+      currency === 'stars' ? Math.max(0, currentStars - offer.costStars) : currentStars,
     credits:
-      currency === 'credits' ? Math.max(0, currentCredits - SHOP_EPIK_COST_CREDITS) : currentCredits,
+      currency === 'credits' ? Math.max(0, currentCredits - offer.costCredits) : currentCredits,
     ownedCounts: nextOwned,
     lastFarmClaimAt: prevIncome === 0 ? now : checkpointed.lastFarmClaimAt,
   };
 
   const nextIncome = calculateTotalIncomePerSecond(allCards, updatedUser.ownedCounts);
-  const paidText = currency === 'stars' ? `⭐ ${SHOP_EPIK_COST_STARS} звёзд` : '💰 25 000 кр.';
-  const qty = updatedUser.ownedCounts[epikCard.id] ?? 1;
+  const paidText =
+    currency === 'stars'
+      ? `⭐ ${offer.costStars} звёзд`
+      : `💰 ${offer.costCredits.toLocaleString('ru-RU')} кр.`;
+  const qty = updatedUser.ownedCounts[targetCard.id] ?? 1;
 
   return {
     ok: true,
     user: updatedUser,
-    card: epikCard,
+    card: targetCard,
     text:
-      `✅ Покупка успешна! Получена карта «${epikCard.name}» (${'★'.repeat(epikCard.stars)})\n` +
+      `✅ Покупка успешна! Получена карта «${targetCard.name}» (${'★'.repeat(targetCard.stars)})\n` +
       `Оплачено: ${paidText}\n` +
       `🎒 У тебя в наличии: ${qty} шт.\n` +
       `⚡ Доход: +${nextIncome} кр./с\n` +

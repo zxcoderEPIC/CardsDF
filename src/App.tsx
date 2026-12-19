@@ -32,13 +32,13 @@ import { CardInspectorModal } from './components/CardInspectorModal';
 import { LeaderboardView } from './components/LeaderboardView';
 import { MarketView } from './components/MarketView';
 import { PixelMapBackdrop } from './components/PixelMapBackdrop';
-import {
-  PromoView,
-  type RedeemedPromoReward,
-  type SyncedTelegramWallet,
-} from './components/PromoView';
+import { PromoView, type RedeemedPromoReward, type SyncedTelegramWallet } from './components/PromoView';
+import { ShopView } from './components/ShopView';
 import { TopCommandBar } from './components/TopCommandBar';
 import { TwentyOneView } from './components/TwentyOneView';
+import { PackBattleView } from './components/PackBattleView';
+import { useOnlineLobbySync } from './utils/onlineSocket';
+import type { PackBattleRoom } from './logic/packBattleEngine';
 import type { LeaderboardMetric } from './logic/leaderboardEngine';
 
 interface AuthMeResponse {
@@ -79,6 +79,8 @@ export default function App() {
   const [recentSales, setRecentSales] = useState<MarketListing[]>([]);
   const [pendingPayout, setPendingPayout] = useState(0);
   const [marketLoading, setMarketLoading] = useState(false);
+  const [shopBusy, setShopBusy] = useState(false);
+  const [shopFeedback, setShopFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [playerName, setPlayerName] = useState<string>(() => loadWebPlayerName());
   const webPlayerId = useMemo(() => getOrCreateWebPlayerId(), []);
 
@@ -97,6 +99,12 @@ export default function App() {
   const effectiveOwnedSerials = tgWallet ? tgWallet.ownedSerials : (progress.ownedSerials ?? {});
 
   const allCards = useMemo(() => [...STARTER_CARDS, ...customCards], [customCards]);
+
+  const onlineLobby = useOnlineLobbySync({
+    playerId: effectivePlayerId,
+    playerName: effectivePlayerName,
+    enabled: true,
+  });
 
   // Set body state attribute
   useEffect(() => {
@@ -423,6 +431,106 @@ export default function App() {
     }
   };
 
+  const handleBuyShopCard = async (
+    card: CardDefinition,
+    currency: 'credits' | 'stars',
+    costCredits: number,
+    costStars: number
+  ) => {
+    setShopFeedback(null);
+    if (isTelegramUser) {
+      setShopBusy(true);
+      try {
+        const res = await fetch('/api/shop/buy', {
+          method: 'POST',
+          headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ cardId: card.id, currency }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          error?: string;
+          credits?: number;
+          starsCurrency?: number;
+          ownedCounts?: Record<string, number>;
+        };
+        if (!res.ok || !data.ok) {
+          setShopFeedback({ type: 'err', text: data.error || 'Не удалось купить карту.' });
+          return;
+        }
+        tacticalAudio.playCardReveal(card.stars);
+        setTgWallet((prev) =>
+          prev
+            ? {
+                ...prev,
+                credits: typeof data.credits === 'number' ? data.credits : prev.credits,
+                starsCurrency:
+                  typeof data.starsCurrency === 'number' ? data.starsCurrency : prev.starsCurrency,
+                ownedCounts: data.ownedCounts ?? {
+                  ...prev.ownedCounts,
+                  [card.id]: (prev.ownedCounts[card.id] ?? 0) + 1,
+                },
+              }
+            : prev
+        );
+        void refreshAuth();
+        setShopFeedback({
+          type: 'ok',
+          text: `Куплено: ${card.name} (${'★'.repeat(card.stars)})! Карта добавлена в ваш профиль.`,
+        });
+      } catch {
+        setShopFeedback({ type: 'err', text: 'Сервер недоступен.' });
+      } finally {
+        setShopBusy(false);
+      }
+      return;
+    }
+
+    if (currency === 'stars') {
+      if (effectiveStars < costStars) {
+        setShopFeedback({
+          type: 'err',
+          text: `Недостаточно звёзд. Нужно ${costStars} зв., у вас ${effectiveStars} зв.`,
+        });
+        return;
+      }
+      tacticalAudio.playCardReveal(card.stars);
+      setProgress((prev) => ({
+        ...prev,
+        starsCurrency: Math.max(0, (prev.starsCurrency ?? 0) - costStars),
+        ownedCounts: {
+          ...prev.ownedCounts,
+          [card.id]: (prev.ownedCounts[card.id] ?? 0) + 1,
+        },
+      }));
+      setShopFeedback({
+        type: 'ok',
+        text: `Куплено за ${costStars} зв.: ${card.name}!`,
+      });
+      return;
+    }
+
+    if (effectiveCredits < costCredits) {
+      setShopFeedback({
+        type: 'err',
+        text: `Недостаточно кредитов. Нужно ${costCredits.toLocaleString('ru-RU')} кр., у вас ${effectiveCredits.toLocaleString('ru-RU')} кр.`,
+      });
+      return;
+    }
+    tacticalAudio.playCardReveal(card.stars);
+    setProgress((prev) => ({
+      ...prev,
+      credits: Math.max(0, prev.credits - costCredits),
+      ownedCounts: {
+        ...prev.ownedCounts,
+        [card.id]: (prev.ownedCounts[card.id] ?? 0) + 1,
+      },
+    }));
+    setShopFeedback({
+      type: 'ok',
+      text: `Куплено за ${costCredits.toLocaleString('ru-RU')} кр.: ${card.name}!`,
+    });
+  };
+
   const handleAdminUnlocked = (token: string) => {
     saveAdminToken(token);
     setIsAdmin(true);
@@ -517,6 +625,22 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'shop' && (
+            <ShopView
+              allCards={allCards}
+              credits={effectiveCredits}
+              starsCurrency={effectiveStars}
+              ownedCounts={effectiveOwnedCounts}
+              busy={shopBusy}
+              feedback={shopFeedback}
+              onBuyCard={handleBuyShopCard}
+              onInspectCard={(card) => {
+                tacticalAudio.playClick();
+                setInspectedCard(card);
+              }}
+            />
+          )}
+
           {activeTab === 'twentyone' && (
             <TwentyOneView
               allCards={allCards}
@@ -550,6 +674,61 @@ export default function App() {
                     credits: prev.credits + reward,
                   }));
                 }
+              }}
+            />
+          )}
+
+          {activeTab === 'packbattle' && (
+            <PackBattleView
+              allCards={allCards}
+              playerId={effectivePlayerId}
+              playerName={effectivePlayerName}
+              isTelegramUser={isTelegramUser}
+              credits={effectiveCredits}
+              onlineLobby={onlineLobby}
+              onInspectCard={(card) => {
+                tacticalAudio.playClick();
+                setInspectedCard(card);
+              }}
+              onCreditsChange={(delta, creditsAfter) => {
+                if (isTelegramUser) {
+                  if (typeof creditsAfter === 'number') {
+                    setTgWallet((prev) => (prev ? { ...prev, credits: creditsAfter } : prev));
+                  }
+                  void refreshAuth();
+                } else {
+                  setProgress((prev) => ({
+                    ...prev,
+                    credits: Math.max(0, prev.credits + delta),
+                  }));
+                }
+              }}
+              onSyncAfterBattle={(wonRoom: PackBattleRoom | null) => {
+                if (isTelegramUser) {
+                  void refreshAuth();
+                } else if (wonRoom && wonRoom.winnerId === effectivePlayerId) {
+                  const allDrops = wonRoom.results.flatMap((r) => r.drops);
+                  setProgress((prev) => {
+                    const nextOwnedCounts = { ...prev.ownedCounts };
+                    let nextOwnedSerials = prev.ownedSerials ?? {};
+                    for (const drop of allDrops) {
+                      nextOwnedCounts[drop.cardId] = (nextOwnedCounts[drop.cardId] ?? 0) + 1;
+                      if (typeof drop.serialNumber === 'number') {
+                        nextOwnedSerials = addSerial(
+                          nextOwnedSerials,
+                          drop.cardId,
+                          drop.serialNumber
+                        );
+                      }
+                    }
+                    return {
+                      ...prev,
+                      ownedCounts: nextOwnedCounts,
+                      ownedSerials: nextOwnedSerials,
+                    };
+                  });
+                }
+                void onlineLobby.refreshLobby();
               }}
             />
           )}

@@ -116,19 +116,19 @@ test('validateNewCardInput catches missing name and out-of-bounds damage', () =>
 });
 
 test('getCardIncomePerSecond and calculateTotalIncomePerSecond compute balanced unique card farming', () => {
-  assert.equal(getCardIncomePerSecond(STARTER_CARDS[0]), 0.095);
-  assert.equal(getCardIncomePerSecond(STARTER_CARDS[1]), 0.19);
+  assert.equal(getCardIncomePerSecond(STARTER_CARDS[0]), 0.09);
+  assert.equal(getCardIncomePerSecond(STARTER_CARDS[1]), 0.18);
 
   // Duplicates do not stack passive income exponentially
   const total = calculateTotalIncomePerSecond(STARTER_CARDS, {
-    [STARTER_CARDS[0].id]: 2, // 0.095
-    [STARTER_CARDS[1].id]: 3, // 0.19
+    [STARTER_CARDS[0].id]: 2, // 0.09
+    [STARTER_CARDS[1].id]: 3, // 0.18
   });
-  assert.equal(total, 0.285);
+  assert.equal(total, 0.27);
 });
 
-test('STARTER_CARDS includes all 39 verified cards with correct IDs and properties', () => {
-  assert.equal(STARTER_CARDS.length, 39);
+test('STARTER_CARDS includes all 50 verified cards with correct IDs and properties', () => {
+  assert.equal(STARTER_CARDS.length, 50);
   const ids = STARTER_CARDS.map((c) => c.id);
   assert.ok(ids.includes('starter-epic'));
   assert.ok(ids.includes('starter-epik-ss'));
@@ -243,11 +243,12 @@ test('STARTER_CARDS includes all 39 verified cards with correct IDs and properti
   assert.ok(zloyBak);
   assert.equal(zloyBak.name, 'Злой бак');
   assert.equal(zloyBak.stars, 5);
-  assert.equal(zloyBak.damage, 5);
-  assert.equal(zloyBak.defense, 5);
+  assert.equal(zloyBak.damage, 4);
+  assert.equal(zloyBak.defense, 4);
   assert.equal(zloyBak.cardClass, 'легендарный');
   assert.equal(zloyBak.collection, 'бак');
-  assert.equal(zloyBak.ability, 'Банит любого выбранного персонажа на всю партию');
+  assert.equal(zloyBak.ability, 'Мутит рандомного персонажа противника на 2 хода');
+  assert.equal(zloyBak.imageUrl, '/assets/aistudio/IMG_20261219_233636_492_fcbec998.jpg');
 
   const legko = STARTER_CARDS.find((c) => c.id === 'starter-a-komu-shchas-legko');
   assert.ok(legko);
@@ -401,6 +402,7 @@ test('STARTER_CARDS includes all 39 verified cards with correct IDs and properti
   assert.equal(etaTi.damage, 2);
   assert.equal(etaTi.defense, 5);
   assert.equal(etaTi.collection, 'жук');
+  assert.equal(etaTi.isHiddenInGacha, true);
 
   const matriks = STARTER_CARDS.find((c) => c.id === 'starter-matriks');
   assert.ok(matriks);
@@ -408,6 +410,106 @@ test('STARTER_CARDS includes all 39 verified cards with correct IDs and properti
   assert.equal(matriks.damage, 1);
   assert.equal(matriks.defense, 2);
   assert.equal(matriks.collection, 'реклама');
+
+  const teleCrystal = STARTER_CARDS.find((c) => c.id === 'starter-telecrystal');
+  assert.ok(teleCrystal);
+  assert.equal(teleCrystal.name, 'TeleCrystal');
+  assert.equal(teleCrystal.stars, 5);
+  assert.equal(teleCrystal.damage, 4);
+  assert.equal(teleCrystal.defense, 4);
+  assert.equal(teleCrystal.cardClass, 'обычный');
+  assert.equal(teleCrystal.collection, 'TeleCrystal');
+  assert.equal(teleCrystal.ability, 'понижает атаку врагов на 1');
+  assert.equal(teleCrystal.isHiddenInGacha, true);
+
+  const japanZee = STARTER_CARDS.find((c) => c.id === 'starter-japan-zee');
+  assert.ok(japanZee);
+  assert.equal(japanZee.name, 'Japan_zee');
+  assert.equal(japanZee.stars, 4);
+  assert.equal(japanZee.damage, 3);
+  assert.equal(japanZee.defense, 1);
+  assert.equal(japanZee.cardClass, 'обычный');
+  assert.equal(japanZee.collection, 'Japan_zee');
+  assert.equal(japanZee.ability, 'повышает атаку всех карт на 1');
+  assert.ok(!japanZee.isHiddenInGacha);
+
+  const kavkazec = STARTER_CARDS.find((c) => c.id === 'starter-kavkazec-absolut');
+  assert.ok(kavkazec);
+  assert.equal(kavkazec.name, 'Кавказец Absolut');
+  assert.equal(kavkazec.stars, 2);
+  assert.equal(kavkazec.damage, 1);
+  assert.equal(kavkazec.defense, 2);
+  assert.equal(kavkazec.cardClass, 'Обычный');
+  assert.equal(kavkazec.collection, 'Absolut');
+
+  const absolutTen = STARTER_CARDS.find((c) => c.id === 'starter-absolut-ten');
+  assert.ok(absolutTen);
+  assert.equal(absolutTen.name, 'Absolut Тень.');
+  assert.equal(absolutTen.stars, 3);
+  assert.equal(absolutTen.damage, 2);
+  assert.equal(absolutTen.defense, 4);
+  assert.equal(absolutTen.cardClass, 'Защита');
+  assert.equal(absolutTen.collection, 'Absolut');
+
+  const gavrek = STARTER_CARDS.find((c) => c.id === 'starter-gavrek');
+  assert.ok(gavrek);
+  assert.equal(gavrek.name, 'Gavrek');
+  assert.equal(gavrek.stars, 4);
+  assert.equal(gavrek.damage, 2);
+  assert.equal(gavrek.defense, 3);
+  assert.equal(gavrek.cardClass, 'Элитный');
+  assert.equal(gavrek.collection, 'Gavrek');
+
+  const sladkiy = STARTER_CARDS.find((c) => c.id === 'starter-sladkiy-absolut');
+  assert.ok(sladkiy);
+  assert.equal(sladkiy.name, 'Сладкий Absolut');
+  assert.equal(sladkiy.stars, 1);
+  assert.equal(sladkiy.damage, 0);
+  assert.equal(sladkiy.defense, 2);
+  assert.equal(sladkiy.cardClass, 'Обычный');
+  assert.equal(sladkiy.collection, 'Absolut');
+
+  const sepGavrek = STARTER_CARDS.find((c) => c.id === 'starter-separatist-gavrek');
+  assert.ok(sepGavrek);
+  assert.equal(sepGavrek.stars, 5);
+  assert.equal(sepGavrek.damage, 3);
+  assert.equal(sepGavrek.defense, 3);
+  assert.equal(sepGavrek.cardClass, 'Легендарный');
+  assert.equal(sepGavrek.collection, 'Gavrek');
+
+  const bessmertnyy = STARTER_CARDS.find((c) => c.id === 'starter-bessmertnyy-chelovek');
+  assert.ok(bessmertnyy);
+  assert.equal(bessmertnyy.stars, 3);
+  assert.equal(bessmertnyy.damage, 1);
+  assert.equal(bessmertnyy.defense, 3);
+  assert.equal(bessmertnyy.collection, 'Бессмертный');
+
+  const bogAbsolut = STARTER_CARDS.find((c) => c.id === 'starter-bog-absolut');
+  assert.ok(bogAbsolut);
+  assert.equal(bogAbsolut.name, 'Бог Absolut');
+  assert.equal(bogAbsolut.stars, 5);
+  assert.equal(bogAbsolut.damage, 4);
+  assert.equal(bogAbsolut.defense, 3);
+  assert.equal(bogAbsolut.cardClass, 'Божественный');
+  assert.equal(bogAbsolut.collection, 'Absolut');
+  assert.equal(bogAbsolut.maxSupply, 3);
+  assert.equal(bogAbsolut.dropWeightOverride, 0.01);
+
+  const tapochki = STARTER_CARDS.find((c) => c.id === 'starter-tapochki-vasap');
+  assert.ok(tapochki);
+  assert.equal(tapochki.stars, 2);
+  assert.equal(tapochki.damage, 2);
+  assert.equal(tapochki.defense, 1);
+  assert.equal(tapochki.cardClass, 'Васап');
+  assert.equal(tapochki.collection, 'Васап');
+
+  const dobryyGavrek = STARTER_CARDS.find((c) => c.id === 'starter-dobryy-gavrek');
+  assert.ok(dobryyGavrek);
+  assert.equal(dobryyGavrek.stars, 3);
+  assert.equal(dobryyGavrek.damage, 1);
+  assert.equal(dobryyGavrek.defense, 3);
+  assert.equal(dobryyGavrek.cardClass, 'Редкий');
+  assert.equal(dobryyGavrek.collection, 'Gavrek');
 });
 
 test('performGachaPull never drops isHiddenInGacha cards even on pity or sole matching roll', () => {
@@ -422,6 +524,8 @@ test('performGachaPull never drops isHiddenInGacha cards even on pity or sole ma
       rng: () => r,
     });
     assert.ok(result.items.every((item) => item.card.id !== 'starter-epik-ss'));
+    assert.ok(result.items.every((item) => item.card.id !== 'starter-telecrystal'));
+    assert.ok(result.items.every((item) => item.card.id !== 'starter-eta-ti-no-pizdec'));
     assert.ok(result.items.every((item) => !item.card.isHiddenInGacha));
   }
 

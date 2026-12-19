@@ -6,8 +6,17 @@ import type { CardDefinition, MarketListing, PromoCodeRecord } from '../src/type
 import type { BotUserRecord } from '../src/logic/telegramBotEngine.ts';
 import type { TwentyOneMatchRecord, TwentyOneProfile } from '../src/logic/twentyOneEngine.ts';
 import { INITIAL_RATING } from '../src/logic/twentyOneEngine.ts';
+import type { PackBattleRoom } from '../src/logic/packBattleEngine.ts';
 import { db, isSqlConfigured } from '../src/db/index.ts';
 import { botStoreState } from '../src/db/schema.ts';
+
+export interface WebWalletRecord {
+  playerId: string;
+  credits: number;
+  ownedCounts: Record<string, number>;
+  ownedSerials: Record<string, number[]>;
+  updatedAt: number;
+}
 
 export interface PersistedBotStore {
   users: Record<string, BotUserRecord>;
@@ -22,6 +31,8 @@ export interface PersistedBotStore {
   resetEpoch: number;
   twentyOneProfiles: Record<string, TwentyOneProfile>;
   twentyOneMatches: Record<string, TwentyOneMatchRecord>;
+  packBattleRooms: Record<string, PackBattleRoom>;
+  webWallets: Record<string, WebWalletRecord>;
 }
 
 const STORE_ROW_ID = 'primary';
@@ -46,6 +57,8 @@ const DEFAULT_STORE: PersistedBotStore = {
   resetEpoch: 0,
   twentyOneProfiles: {},
   twentyOneMatches: {},
+  packBattleRooms: {},
+  webWallets: {},
 };
 
 let writeQueue: Promise<void> = Promise.resolve();
@@ -78,6 +91,8 @@ function createEmptyStore(): PersistedBotStore {
     resetEpoch: 0,
     twentyOneProfiles: {},
     twentyOneMatches: {},
+    packBattleRooms: {},
+    webWallets: {},
   };
 }
 
@@ -204,6 +219,14 @@ function normalizeStore(raw: unknown): PersistedBotStore {
     twentyOneMatches:
       parsed.twentyOneMatches && typeof parsed.twentyOneMatches === 'object'
         ? parsed.twentyOneMatches
+        : {},
+    packBattleRooms:
+      parsed.packBattleRooms && typeof parsed.packBattleRooms === 'object'
+        ? parsed.packBattleRooms
+        : {},
+    webWallets:
+      parsed.webWallets && typeof parsed.webWallets === 'object'
+        ? parsed.webWallets
         : {},
   };
 }

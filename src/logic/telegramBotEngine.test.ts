@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { STARTER_CARDS } from '../catalog/starterCards.ts';
 import {
+  SHOP_ETA_TI_CARD_ID,
+  SHOP_TELECRYSTAL_CARD_ID,
   buildBotCardInspection,
   getGroupWelcomeText,
   processBotShopPurchase,
@@ -67,7 +69,7 @@ test('processBotTextMessage does not claim or print farm on non-farm commands, o
   assert.match(inspection.caption, /Урон:/);
   assert.match(inspection.caption, /Защита:/);
 
-  // Now /farm collects the accumulated passive credits cleanly (0.095/s * 120s = 11.4 -> 11)
+  // Now /farm collects the accumulated passive credits cleanly (0.09/s * 120s = 10.8 -> 10)
   const farmReply = processBotTextMessage({
     existingUser: cardsReply.user,
     identity: { telegramId: '2002' },
@@ -76,8 +78,8 @@ test('processBotTextMessage does not claim or print farm on non-farm commands, o
     now: 1_700_000_125_000,
   });
 
-  assert.equal(farmReply.user.credits, 511);
-  assert.match(farmReply.text, /Собрано с карт: \+11 кр\./i);
+  assert.equal(farmReply.user.credits, 510);
+  assert.match(farmReply.text, /Собрано с карт: \+10 кр\./i);
 });
 
 test('processBotTextMessage supports /cards and one-time /bonus that removes keyboard button', () => {
@@ -154,6 +156,8 @@ test('processBotTextMessage never drops hidden shop-only Епик card even on p
       rng: () => roll,
     });
     assert.equal(pullReply.user.ownedCounts['starter-epik-ss'] ?? 0, 0);
+    assert.equal(pullReply.user.ownedCounts[SHOP_TELECRYSTAL_CARD_ID] ?? 0, 0);
+    assert.equal(pullReply.user.ownedCounts[SHOP_ETA_TI_CARD_ID] ?? 0, 0);
   }
 });
 
@@ -174,7 +178,7 @@ test('Telegram bot /shop shows only Епик and supports buying for 10 stars or
   assert.equal(shopReply.photoCard?.id, 'starter-epik-ss');
   assert.match(shopReply.text, /Епик/);
   assert.match(shopReply.text, /10 звёзд/);
-  assert.match(shopReply.text, /25 000 кр\./);
+  assert.match(shopReply.text, /25\s000 кр\./);
   assert.ok(shopReply.inlineKeyboard?.flat().some((b) => b.callback_data === 'shop_buy:stars'));
   assert.ok(shopReply.inlineKeyboard?.flat().some((b) => b.callback_data === 'shop_buy:credits'));
 
@@ -220,6 +224,94 @@ test('Telegram bot /shop shows only Епик and supports buying for 10 stars or
   assert.equal(buyCredits.ok, true);
   assert.equal(buyCredits.user.credits, 1000);
   assert.equal(buyCredits.user.ownedCounts['starter-epik-ss'], 2);
+
+  // Shop also offers TeleCrystal (35 stars or 100,000 credits)
+  assert.match(shopReply.text, /TeleCrystal/);
+  assert.match(shopReply.text, /35 звёзд/);
+  assert.match(shopReply.text, /100\s000 кр\./);
+  assert.ok(
+    shopReply.inlineKeyboard?.flat().some((b) => b.callback_data === 'shop_buy:starter-telecrystal:stars')
+  );
+  assert.ok(
+    shopReply.inlineKeyboard?.flat().some((b) => b.callback_data === 'shop_buy:starter-telecrystal:credits')
+  );
+
+  const failTele = processBotShopPurchase({
+    existingUser: { ...shopReply.user, credits: 99999, starsCurrency: 34 },
+    identity: { telegramId: '6006' },
+    currency: 'credits',
+    cardId: SHOP_TELECRYSTAL_CARD_ID,
+    allCards: STARTER_CARDS,
+  });
+  assert.equal(failTele.ok, false);
+
+  const buyTeleStars = processBotShopPurchase({
+    existingUser: { ...shopReply.user, starsCurrency: 40 },
+    identity: { telegramId: '6006' },
+    currency: 'stars',
+    cardId: SHOP_TELECRYSTAL_CARD_ID,
+    allCards: STARTER_CARDS,
+  });
+  assert.equal(buyTeleStars.ok, true);
+  assert.equal(buyTeleStars.user.starsCurrency, 5);
+  assert.equal(buyTeleStars.user.ownedCounts[SHOP_TELECRYSTAL_CARD_ID], 1);
+
+  const buyTeleCredits = processBotShopPurchase({
+    existingUser: { ...buyTeleStars.user, credits: 105000 },
+    identity: { telegramId: '6006' },
+    currency: 'credits',
+    cardId: SHOP_TELECRYSTAL_CARD_ID,
+    allCards: STARTER_CARDS,
+  });
+  assert.equal(buyTeleCredits.ok, true);
+  assert.equal(buyTeleCredits.user.credits, 5000);
+  assert.equal(buyTeleCredits.user.ownedCounts[SHOP_TELECRYSTAL_CARD_ID], 2);
+
+  // Shop also offers Ета ти но пиздец (50 stars or 150,000 credits)
+  assert.match(shopReply.text, /Ета ти но пиздец/);
+  assert.match(shopReply.text, /50 звёзд/);
+  assert.match(shopReply.text, /150\s000 кр\./);
+  assert.ok(
+    shopReply.inlineKeyboard?.flat().some(
+      (b) => b.callback_data === 'shop_buy:starter-eta-ti-no-pizdec:stars'
+    )
+  );
+  assert.ok(
+    shopReply.inlineKeyboard?.flat().some(
+      (b) => b.callback_data === 'shop_buy:starter-eta-ti-no-pizdec:credits'
+    )
+  );
+
+  const failEtaTi = processBotShopPurchase({
+    existingUser: { ...shopReply.user, credits: 149999, starsCurrency: 49 },
+    identity: { telegramId: '6006' },
+    currency: 'credits',
+    cardId: SHOP_ETA_TI_CARD_ID,
+    allCards: STARTER_CARDS,
+  });
+  assert.equal(failEtaTi.ok, false);
+
+  const buyEtaTiStars = processBotShopPurchase({
+    existingUser: { ...shopReply.user, starsCurrency: 55 },
+    identity: { telegramId: '6006' },
+    currency: 'stars',
+    cardId: SHOP_ETA_TI_CARD_ID,
+    allCards: STARTER_CARDS,
+  });
+  assert.equal(buyEtaTiStars.ok, true);
+  assert.equal(buyEtaTiStars.user.starsCurrency, 5);
+  assert.equal(buyEtaTiStars.user.ownedCounts[SHOP_ETA_TI_CARD_ID], 1);
+
+  const buyEtaTiCredits = processBotShopPurchase({
+    existingUser: { ...buyEtaTiStars.user, credits: 155000 },
+    identity: { telegramId: '6006' },
+    currency: 'credits',
+    cardId: SHOP_ETA_TI_CARD_ID,
+    allCards: STARTER_CARDS,
+  });
+  assert.equal(buyEtaTiCredits.ok, true);
+  assert.equal(buyEtaTiCredits.user.credits, 5000);
+  assert.equal(buyEtaTiCredits.user.ownedCounts[SHOP_ETA_TI_CARD_ID], 2);
 });
 
 test('processDailyClaim enforces 24h cooldown and builds streak up to 500 credits', async () => {
@@ -498,7 +590,7 @@ test('accrueBotUserIncome ignores invalid/zero/future timestamps and stays stric
   const cardOwner = {
     ...start.user,
     credits: 100,
-    ownedCounts: { 'starter-nogi-o5': 1 }, // 0.095/s
+    ownedCounts: { 'starter-nogi-o5': 1 }, // 0.09/s
   };
 
   // Zero / NaN / future lastFarmClaimAt must NEVER grant a windfall
@@ -509,13 +601,13 @@ test('accrueBotUserIncome ignores invalid/zero/future timestamps and stays stric
     assert.equal(res.updatedUser.lastFarmClaimAt, t0);
   }
 
-  // Long elapsed time (5h) is capped strictly at MAX_OFFLINE_FARM_SECONDS (1h = 3600s -> 342)
+  // Long elapsed time (5h) is capped strictly at MAX_OFFLINE_FARM_SECONDS (1h = 3600s -> 324)
   const capped = accrueBotUserIncome(
     { ...cardOwner, lastFarmClaimAt: t0 - 5 * 60 * 60 * 1000 },
     STARTER_CARDS,
     t0
   );
-  assert.equal(capped.farmedCredits, Math.floor(0.095 * MAX_OFFLINE_FARM_SECONDS + 1e-9));
+  assert.equal(capped.farmedCredits, Math.floor(0.09 * MAX_OFFLINE_FARM_SECONDS + 1e-9));
   assert.equal(capped.updatedUser.credits, 100 + capped.farmedCredits);
   assert.equal(capped.updatedUser.lastFarmClaimAt, t0);
 
@@ -592,12 +684,12 @@ test('checkpointBotUserIncome prevents retroactive farm inflation and resetEpoch
     ownedCounts: { [oneStarCard.id]: 1 },
     lastFarmClaimAt: t0,
   };
-  // After 100s at 0.095/s -> 9 credits earned
+  // After 100s at 0.09/s -> 9 credits earned
   const cp = checkpointBotUserIncome(user, STARTER_CARDS, t0 + 100_000, 100);
   assert.equal(cp.pendingFarmCredits, 9);
   assert.equal(cp.lastFarmClaimAt, t0 + 100_000);
 
-  // Immediately gets a 5★ card (+0.95/s). Claiming right away MUST yield only 9, NOT 104!
+  // Immediately gets a 5★ card (+0.9/s). Claiming right away MUST yield only 9, NOT 99!
   const withLegend = { ...cp, ownedCounts: { ...cp.ownedCounts, [fiveStarCard.id]: 1 } };
   const claimNow = accrueBotUserIncome(withLegend, STARTER_CARDS, t0 + 100_000, 100);
   assert.equal(claimNow.farmedCredits, 9);

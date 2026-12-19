@@ -24,8 +24,10 @@ import {
 } from '../src/logic/marketEngine.ts';
 import { formatPromoReward } from '../src/logic/promoEngine.ts';
 import {
+  SHOP_EPIK_CARD_ID,
   SHOP_EPIK_COST_CREDITS,
   SHOP_EPIK_COST_STARS,
+  SHOP_OFFERS,
   getDailyRewardStatus,
   getPendingFarmPreview,
   type BotUserRecord,
@@ -753,47 +755,88 @@ export function buildFarmRich(params: {
 export function buildShopRich(params: {
   user: BotUserRecord;
   epikCard?: CardDefinition;
+  allCards?: CardDefinition[];
   photoMedia?: string;
 }): InputRichMessage {
-  const { user, epikCard, photoMedia } = params;
-  if (!epikCard) {
+  const { user, epikCard, allCards, photoMedia } = params;
+  const offers = allCards
+    ? SHOP_OFFERS.map((offer) => ({
+        offer,
+        card: allCards.find((c) => c.id === offer.cardId),
+      })).filter((x): x is { offer: (typeof SHOP_OFFERS)[number]; card: CardDefinition } =>
+        Boolean(x.card)
+      )
+    : epikCard
+    ? [
+        {
+          offer: {
+            cardId: epikCard.id,
+            costStars: SHOP_EPIK_COST_STARS,
+            costCredits: SHOP_EPIK_COST_CREDITS,
+          },
+          card: epikCard,
+        },
+      ]
+    : [];
+
+  if (offers.length === 0) {
     return richDoc([
       heading('🛍 Магазин DroneflamesBruh', 2),
       para('Магазин временно пуст.'),
       btnRow(btn('🏠 Меню', { cb: 'nav:home' })),
     ]);
   }
-  const ownedQty = user.ownedCounts[epikCard.id] ?? 0;
+
   const blocks: RichBlock[] = [
-    heading(`🛍 Магазин · ${epikCard.name} ${starsStr(epikCard.stars)}`, 2),
-    para('Эксклюзивная карта — не выпадает в обычных открытиях!'),
-  ];
-  if (photoMedia) {
-    blocks.push(photoBlock(photoMedia, `${epikCard.name} (${epikCard.stars}★)`));
-  }
-  blocks.push(
-    table(
-      [
-        [cell('⚔️ Урон / 🛡️ Защита'), cell(`${epikCard.damage} / ${epikCard.defense}`, { align: 'right' })],
-        [cell('🏷 Класс / Коллекция'), cell(`${epikCard.cardClass} · ${epikCard.collection}`, { align: 'right' })],
-        [cell('⚡ Доход'), cell(fmtIncome(getCardIncomePerSecond(epikCard)), { align: 'right' })],
-        [cell('Цена в звёздах'), cell(rtBold(`⭐ ${SHOP_EPIK_COST_STARS} зв.`), { align: 'right' })],
-        [cell('Цена в кредитах'), cell(rtBold(`💰 ${SHOP_EPIK_COST_CREDITS.toLocaleString('ru-RU')} кр.`), { align: 'right' })],
-        [cell('У тебя'), cell(`${ownedQty} шт. · ${fmtCredits(user.credits)} · ${fmtStars(user.starsCurrency ?? 0)}`, { align: 'right' })],
-      ],
-      { bordered: true, compact: true }
-    )
-  );
-  if (epikCard.ability) {
-    blocks.push(para([rtBold('✨ Способность: '), epikCard.ability]));
-  }
-  blocks.push(
-    btnRow(
-      btn(`⭐ Купить (${SHOP_EPIK_COST_STARS} зв.)`, { cb: 'shop_buy:stars', style: 'primary' }),
-      btn(`💰 Купить (25 000 кр.)`, { cb: 'shop_buy:credits', style: 'success' })
+    heading('🛍 Магазин эксклюзивов DroneflamesBruh', 2),
+    para(
+      `Карты из магазина не выпадают в обычных открытиях · Баланс: ${fmtCredits(user.credits)} · ${fmtStars(user.starsCurrency ?? 0)}`
     ),
-    btnRow(btn('🏠 Меню', { cb: 'nav:home' }))
-  );
+  ];
+
+  if (photoMedia) {
+    blocks.push(photoBlock(photoMedia, `${offers[0].card.name} (${offers[0].card.stars}★)`));
+  }
+
+  const rows = offers.map(({ offer, card }) => {
+    const ownedQty = user.ownedCounts[card.id] ?? 0;
+    return [
+      cell(
+        `${card.name} ${starsStr(card.stars)} (⚔️${card.damage}/🛡️${card.defense}) · у тебя ${ownedQty} шт.`
+      ),
+      cell(
+        rtBold(
+          `⭐ ${offer.costStars} зв. | 💰 ${offer.costCredits.toLocaleString('ru-RU')} кр.`
+        ),
+        { align: 'right' }
+      ),
+    ];
+  });
+
+  blocks.push(table(rows, { bordered: true, compact: true }));
+
+  for (const { offer, card } of offers) {
+    const isEpik = card.id === SHOP_EPIK_CARD_ID;
+    blocks.push(
+      para([
+        rtBold(`${card.name}: `),
+        card.ability ? `${card.ability} · ` : '',
+        `⚡ ${fmtIncome(getCardIncomePerSecond(card))}`,
+      ]),
+      btnRow(
+        btn(`⭐ ${card.name} (${offer.costStars} зв.)`, {
+          cb: isEpik ? 'shop_buy:stars' : `shop_buy:${card.id}:stars`,
+          style: 'primary',
+        }),
+        btn(`💰 ${card.name} (${offer.costCredits.toLocaleString('ru-RU')} кр.)`, {
+          cb: isEpik ? 'shop_buy:credits' : `shop_buy:${card.id}:credits`,
+          style: 'success',
+        })
+      )
+    );
+  }
+
+  blocks.push(btnRow(btn('🏠 Меню', { cb: 'nav:home' })));
   return richDoc(blocks);
 }
 
@@ -986,7 +1029,7 @@ export function buildHelpRich(params: {
     [cell(rtCode('/farm')), cell('Собрать накопленный фарм')],
     [cell(rtCode('/daily')), cell('Ежедневная награда +300–500 кр.')],
     [cell(rtCode('/cards')), cell('Альбом твоих карт')],
-    [cell(rtCode('/shop')), cell('Магазин (Епик 5★)')],
+    [cell(rtCode('/shop')), cell('Магазин эксклюзивов (5★)')],
     [cell(rtCode('/market')), cell('Рынок игроков (4★+)')],
     [cell(rtCode('/sell')), cell('Выставить карту: /sell Имя Цена')],
     [cell(rtCode('/promo')), cell('Активировать промокод')],

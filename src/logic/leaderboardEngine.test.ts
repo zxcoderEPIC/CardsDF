@@ -109,7 +109,7 @@ test('normalizeLeaderboardMetric and formatBotLeaderboardText handle empty and p
     metric: 'cards',
   });
   assert.match(populated, /🥇 @champ/);
-  assert.match(populated, /1\/39 уник\./);
+  assert.match(populated, /1\/50 уник\./);
 });
 
 test('mergeUsersWithTwentyOneProfiles keeps real 21 RP when existing TG user lacks rating', () => {

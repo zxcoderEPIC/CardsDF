@@ -2,8 +2,10 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
+import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
+import { WebSocketServer, WebSocket } from 'ws';
 import { STARTER_CARDS } from './src/catalog/starterCards.ts';
 import {
   PITY_THRESHOLD,
@@ -110,6 +112,13 @@ import {
   type TwentyOneMatchRecord,
   type TwentyOneProfile,
 } from './src/logic/twentyOneEngine.ts';
+import {
+  getPackBattleEntryCost,
+  normalizePackBattleMaxPlayers,
+  normalizePackBattleOpenCount,
+  resolvePackBattleMatch,
+  type PackBattleRoom,
+} from './src/logic/packBattleEngine.ts';
 
 interface TelegramApiUser {
   id: number;
@@ -1640,7 +1649,7 @@ async function handleIncomingTelegramMessage(msg: TelegramApiMessage, token: str
       await sendRichOrFallback(
         token,
         chatId,
-        buildShopRich({ user, epikCard: epik, photoMedia: photo.media }),
+        buildShopRich({ user, epikCard: epik, allCards, photoMedia: photo.media }),
         {
           replyToMessageId: isGroup ? msg.message_id : undefined,
           cardForPhoto: epik,
@@ -2328,7 +2337,7 @@ async function handleIncomingCallbackQuery(
         allCards.find((c) => c.name.trim().toLowerCase() === 'епик');
       const allowAttach = Boolean(chatId);
       const photo = epik ? await prepareCardPhotoForRich(epik, allowAttach) : {};
-      await render(buildShopRich({ user, epikCard: epik, photoMedia: photo.media }), {
+      await render(buildShopRich({ user, epikCard: epik, allCards, photoMedia: photo.media }), {
         preferEdit: false,
         cardForPhoto: epik,
         attachFile: photo.attachFile,
@@ -2586,9 +2595,12 @@ async function handleIncomingCallbackQuery(
       return;
     }
 
-    // 5. Shop purchases
-    if (data === 'shop_buy:stars' || data === 'shop_buy:credits') {
-      const currency: 'stars' | 'credits' = data === 'shop_buy:stars' ? 'stars' : 'credits';
+    // 5. Shop purchases (supports legacy 'shop_buy:stars|credits' and 'shop_buy:<cardId>:stars|credits')
+    if (data.startsWith('shop_buy:')) {
+      const parts = data.split(':');
+      const cardId = parts.length >= 3 ? parts[1] : SHOP_EPIK_CARD_ID;
+      const currency: 'stars' | 'credits' =
+        (parts.length >= 3 ? parts[2] : parts[1]) === 'stars' ? 'stars' : 'credits';
       const purchase = await mutateStore((store) => {
         const existing = store.users[identity.telegramId]
           ? hydrateUserWithTwentyOne(store, identity.telegramId, identity)
@@ -2598,6 +2610,7 @@ async function handleIncomingCallbackQuery(
           existingUser: existing,
           identity,
           currency,
+          cardId,
           allCards,
           resetEpoch: store.resetEpoch,
         });
@@ -2962,12 +2975,89 @@ async function startTelegramBotPolling(): Promise<void> {
 
 async function createServer() {
   const app = express();
+  const httpServer = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true });
+  const wsClients = new Map<WebSocket, { playerId: string | null }>();
+
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '4mb' }));
 
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     next();
+  });
+
+  const buildOnlineLobbyPayload = (
+    store: Awaited<ReturnType<typeof readStore>>,
+    _viewerPlayerId: string
+  ) => {
+    const now = Date.now();
+    const packBattleRooms = Object.values(store.packBattleRooms ?? {})
+      .filter((r) => r.status !== 'finished' || !r.finishedAt || now - r.finishedAt < 15 * 60_000)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, 30);
+
+    return { packBattleRooms };
+  };
+
+  const broadcastOnlineSync = async () => {
+    if (wsClients.size === 0) return;
+    const store = await readStore();
+    for (const [client, meta] of wsClients.entries()) {
+      if (client.readyState !== WebSocket.OPEN) continue;
+      try {
+        const snapshot = buildOnlineLobbyPayload(store, meta.playerId ?? '');
+        client.send(JSON.stringify({ type: 'online:sync', ...snapshot }));
+      } catch {
+        // Ignore broken socket sends
+      }
+    }
+  };
+
+  httpServer.on('upgrade', (request, socket, head) => {
+    try {
+      const url = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
+      if (url.pathname !== '/ws') {
+        return;
+      }
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, request);
+      });
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  wss.on('connection', (ws) => {
+    wsClients.set(ws, { playerId: null });
+
+    ws.on('message', async (raw) => {
+      try {
+        const parsed = JSON.parse(String(raw)) as { type?: string; playerId?: string };
+        if (parsed.type === 'subscribe') {
+          const pid = typeof parsed.playerId === 'string' ? parsed.playerId.trim().slice(0, 64) : '';
+          wsClients.set(ws, { playerId: pid || null });
+          const store = await readStore();
+          const snapshot = buildOnlineLobbyPayload(store, pid);
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'online:sync', ...snapshot }));
+          }
+        } else if (parsed.type === 'ping') {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'pong' }));
+          }
+        }
+      } catch {
+        // Ignore malformed client frames
+      }
+    });
+
+    ws.on('close', () => {
+      wsClients.delete(ws);
+    });
+    ws.on('error', () => {
+      wsClients.delete(ws);
+    });
   });
 
   // Auth & Telegram Mini App identity check
@@ -3571,6 +3661,446 @@ async function createServer() {
       return;
     }
     res.json(payload);
+  });
+
+  // --------------------------------------------------------------------------
+  // Real-time Online Multiplayer: Online 21 (PvP) & Pack Opening Battles
+  // --------------------------------------------------------------------------
+
+  const pruneStaleOnlineRooms = (store: Awaited<ReturnType<typeof readStore>>, now: number) => {
+    if (!store.packBattleRooms) store.packBattleRooms = {};
+    if (!store.webWallets) store.webWallets = {};
+
+    for (const [id, r] of Object.entries(store.packBattleRooms)) {
+      const age = now - (r.finishedAt ?? r.createdAt);
+      if (r.status === 'finished' && age > 20 * 60_000) {
+        delete store.packBattleRooms[id];
+      } else if (r.status === 'waiting' && age > 2 * 3600_000) {
+        for (const p of r.players) {
+          if (p.entryPaid > 0) {
+            if (p.tgId && store.users[p.tgId]) {
+              store.users[p.tgId].credits += p.entryPaid;
+            } else if (store.webWallets[p.playerId]) {
+              store.webWallets[p.playerId].credits += p.entryPaid;
+            }
+          }
+        }
+        delete store.packBattleRooms[id];
+      }
+    }
+  };
+
+  const getPlayerPackCredits = (
+    store: Awaited<ReturnType<typeof readStore>>,
+    player: { playerId: string; tgId: string | null },
+    clientCredits?: number
+  ): number => {
+    if (player.tgId) {
+      return store.users[player.tgId]?.credits ?? 600;
+    }
+    if (!store.webWallets) store.webWallets = {};
+    if (!store.webWallets[player.playerId]) {
+      const seedCredits =
+        typeof clientCredits === 'number' && Number.isFinite(clientCredits) && clientCredits >= 0
+          ? Math.floor(clientCredits)
+          : 600;
+      store.webWallets[player.playerId] = {
+        playerId: player.playerId,
+        credits: seedCredits,
+        ownedCounts: {},
+        ownedSerials: {},
+        updatedAt: Date.now(),
+      };
+    } else if (
+      typeof clientCredits === 'number' &&
+      Number.isFinite(clientCredits) &&
+      clientCredits >= 0
+    ) {
+      store.webWallets[player.playerId].credits = Math.floor(clientCredits);
+    }
+    return store.webWallets[player.playerId].credits;
+  };
+
+  const debitPlayerPackCredits = (
+    store: Awaited<ReturnType<typeof readStore>>,
+    player: { playerId: string; displayName: string; tgId: string | null },
+    amount: number,
+    now: number,
+    clientCredits?: number
+  ): boolean => {
+    if (player.tgId) {
+      if (!store.users[player.tgId]) {
+        store.users[player.tgId] = createNewBotUser(
+          {
+            telegramId: player.tgId,
+            username: player.displayName.startsWith('@') ? player.displayName.slice(1) : '',
+            firstName: player.displayName,
+          },
+          now,
+          store.resetEpoch ?? 0
+        );
+      }
+      const user = store.users[player.tgId];
+      if (user.credits < amount) return false;
+      user.credits -= amount;
+      return true;
+    }
+
+    const available = getPlayerPackCredits(store, player, clientCredits);
+    const wallet = store.webWallets[player.playerId];
+    if (available < amount) return false;
+    wallet.credits = available - amount;
+    wallet.updatedAt = now;
+    return true;
+  };
+
+  const refundPlayerPackCredits = (
+    store: Awaited<ReturnType<typeof readStore>>,
+    player: { playerId: string; tgId: string | null },
+    amount: number,
+    now: number
+  ) => {
+    if (amount <= 0) return;
+    if (player.tgId && store.users[player.tgId]) {
+      store.users[player.tgId].credits += amount;
+      return;
+    }
+    if (!store.webWallets) store.webWallets = {};
+    if (store.webWallets[player.playerId]) {
+      store.webWallets[player.playerId].credits += amount;
+      store.webWallets[player.playerId].updatedAt = now;
+    }
+  };
+
+  const finishPackBattleRoom = (
+    store: Awaited<ReturnType<typeof readStore>>,
+    room: PackBattleRoom,
+    allCards: CardDefinition[],
+    now: number
+  ) => {
+    const resolved = resolvePackBattleMatch({
+      players: room.players,
+      openCount: room.openCount,
+      allCards,
+      limitedMinted: store.limitedMinted ?? {},
+      rng: () => crypto.randomInt(0, 1_000_000) / 1_000_000,
+    });
+
+    store.limitedMinted = resolved.updatedLimitedMinted;
+    room.results = resolved.results;
+    room.winnerId = resolved.winnerId;
+    room.winnerName = resolved.winnerName;
+    room.winReason = resolved.winReason;
+    room.wheel = resolved.wheel;
+    room.totalPotCardsCount = resolved.allDrops.length;
+    room.status = 'finished';
+    room.finishedAt = now;
+
+    for (const participant of room.players) {
+      if (participant.tgId && store.users[participant.tgId]) {
+        const u = store.users[participant.tgId];
+        u.battlesPlayed = (u.battlesPlayed ?? 0) + 1;
+        if (participant.playerId === resolved.winnerId) {
+          store.users[participant.tgId] = checkpointBotUserIncome(
+            u,
+            allCards,
+            now,
+            store.resetEpoch ?? 0
+          );
+          const winnerUser = store.users[participant.tgId];
+          winnerUser.battlesWon = (winnerUser.battlesWon ?? 0) + 1;
+          for (const drop of resolved.allDrops) {
+            winnerUser.ownedCounts[drop.cardId] =
+              (winnerUser.ownedCounts[drop.cardId] ?? 0) + 1;
+            if (typeof drop.serialNumber === 'number') {
+              winnerUser.ownedSerials = addSerial(
+                winnerUser.ownedSerials,
+                drop.cardId,
+                drop.serialNumber
+              );
+            }
+          }
+        }
+      }
+    }
+
+    if (!resolved.winnerId.startsWith('tg:')) {
+      if (!store.webWallets) store.webWallets = {};
+      if (!store.webWallets[resolved.winnerId]) {
+        store.webWallets[resolved.winnerId] = {
+          playerId: resolved.winnerId,
+          credits: 600,
+          ownedCounts: {},
+          ownedSerials: {},
+          updatedAt: now,
+        };
+      }
+      const w = store.webWallets[resolved.winnerId];
+      for (const drop of resolved.allDrops) {
+        w.ownedCounts[drop.cardId] = (w.ownedCounts[drop.cardId] ?? 0) + 1;
+        if (typeof drop.serialNumber === 'number') {
+          w.ownedSerials = addSerial(w.ownedSerials, drop.cardId, drop.serialNumber);
+        }
+      }
+      w.updatedAt = now;
+    }
+  };
+
+  // Web & Mini App Shop endpoint
+  app.post('/api/shop/buy', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const cardId = typeof body.cardId === 'string' ? body.cardId.trim() : SHOP_EPIK_CARD_ID;
+    const currency: 'stars' | 'credits' = body.currency === 'stars' ? 'stars' : 'credits';
+    const rawInitData = String(req.headers['x-telegram-init-data'] || '').trim();
+    const tgUser = rawInitData ? verifyTelegramInitData(rawInitData, getBotToken()) : null;
+
+    if (!tgUser) {
+      res.status(400).json({
+        error: 'Покупка через сервер доступна для авторизованных Telegram-игроков.',
+        webGuestOnly: true,
+      });
+      return;
+    }
+
+    const identity: TelegramIdentity = {
+      telegramId: tgUser.id,
+      username: tgUser.username,
+      firstName: tgUser.firstName,
+      lastName: tgUser.lastName,
+    };
+    const outcome = await mutateStore((store) => {
+      const existing = store.users[identity.telegramId]
+        ? hydrateUserWithTwentyOne(store, identity.telegramId, identity)
+        : undefined;
+      const allCards = [...STARTER_CARDS, ...store.customCards];
+      const result = processBotShopPurchase({
+        existingUser: existing,
+        identity,
+        currency,
+        cardId,
+        allCards,
+        resetEpoch: store.resetEpoch,
+      });
+      if (result.ok) {
+        store.users[identity.telegramId] = result.user;
+      }
+      return result;
+    });
+
+    if (!outcome.ok) {
+      res.status(400).json({ error: outcome.text });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      message: outcome.text,
+      card: outcome.card,
+      credits: outcome.user.credits,
+      starsCurrency: outcome.user.starsCurrency ?? 0,
+      ownedCounts: outcome.user.ownedCounts,
+    });
+  });
+
+  app.get('/api/online/lobby', async (req, res) => {
+    const rawPlayerId = typeof req.query.playerId === 'string' ? req.query.playerId : '';
+    const rawName = typeof req.query.playerName === 'string' ? req.query.playerName : '';
+    const store = await readStore();
+    const player = resolveTwentyOnePlayer(req, rawPlayerId, rawName, store.users);
+    const viewerId = player?.playerId ?? '';
+    const lobby = buildOnlineLobbyPayload(store, viewerId);
+    const webWallet =
+      player && !player.tgId ? store.webWallets?.[player.playerId] ?? null : null;
+    res.json({ ...lobby, viewerId, webWallet });
+  });
+
+  // --- Online Pack Opening Battles / Case Battle (with Tie-Breaker Fortune Wheel) ---
+  app.post('/api/online/pack-battle/rooms', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawPlayerId = typeof body.playerId === 'string' ? body.playerId : '';
+    const rawName = typeof body.playerName === 'string' ? body.playerName : '';
+    const openCount = normalizePackBattleOpenCount(body.openCount);
+    const maxPlayers = normalizePackBattleMaxPlayers(body.maxPlayers);
+    const clientCredits = typeof body.clientCredits === 'number' ? body.clientCredits : undefined;
+    const entryCost = getPackBattleEntryCost(openCount);
+
+    const payload = await mutateStore((store) => {
+      const now = Date.now();
+      pruneStaleOnlineRooms(store, now);
+      const player = resolveTwentyOnePlayer(req, rawPlayerId, rawName, store.users);
+      if (!player) return { error: 'Некорректный идентификатор игрока.', status: 400 as const };
+
+      if (!debitPlayerPackCredits(store, player, entryCost, now, clientCredits)) {
+        const currentCredits = getPlayerPackCredits(store, player, clientCredits);
+        return {
+          error: `Недостаточно кредитов (нужно ${entryCost} кр., у вас ${currentCredits} кр.).`,
+          status: 400 as const,
+        };
+      }
+
+      const roomId = crypto.randomBytes(3).toString('hex').toUpperCase();
+      const room: PackBattleRoom = {
+        roomId,
+        hostId: player.playerId,
+        openCount,
+        maxPlayers,
+        entryCost,
+        status: 'waiting',
+        players: [
+          {
+            playerId: player.playerId,
+            displayName: player.displayName,
+            tgId: player.tgId,
+            entryPaid: entryCost,
+            joinedAt: now,
+          },
+        ],
+        results: [],
+        winnerId: null,
+        winnerName: null,
+        winReason: null,
+        wheel: null,
+        totalPotCardsCount: 0,
+        createdAt: now,
+        finishedAt: null,
+      };
+
+      store.packBattleRooms[roomId] = room;
+      const creditsAfter = getPlayerPackCredits(store, player);
+      return { room, creditsAfter, creditsDelta: -entryCost };
+    });
+
+    if ('error' in payload) {
+      res.status(payload.status ?? 400).json({ error: payload.error });
+      return;
+    }
+    void broadcastOnlineSync();
+    res.json(payload);
+  });
+
+  app.post('/api/online/pack-battle/rooms/:roomId/join', async (req, res) => {
+    const roomId = String(req.params.roomId || '').trim().toUpperCase();
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawPlayerId = typeof body.playerId === 'string' ? body.playerId : '';
+    const rawName = typeof body.playerName === 'string' ? body.playerName : '';
+    const clientCredits = typeof body.clientCredits === 'number' ? body.clientCredits : undefined;
+
+    const payload = await mutateStore((store) => {
+      const now = Date.now();
+      pruneStaleOnlineRooms(store, now);
+      const player = resolveTwentyOnePlayer(req, rawPlayerId, rawName, store.users);
+      if (!player) return { error: 'Некорректный идентификатор игрока.', status: 400 as const };
+
+      const room = store.packBattleRooms[roomId];
+      if (!room) return { error: 'Комната не найдена.', status: 404 as const };
+      if (room.players.some((p) => p.playerId === player.playerId)) {
+        return { room, creditsAfter: getPlayerPackCredits(store, player), creditsDelta: 0 };
+      }
+      if (room.status !== 'waiting' || room.players.length >= room.maxPlayers) {
+        return { error: 'Комната уже заполнена или завершилась.', status: 409 as const };
+      }
+
+      if (!debitPlayerPackCredits(store, player, room.entryCost, now, clientCredits)) {
+        const currentCredits = getPlayerPackCredits(store, player, clientCredits);
+        return {
+          error: `Недостаточно кредитов (нужно ${room.entryCost} кр., у вас ${currentCredits} кр.).`,
+          status: 400 as const,
+        };
+      }
+
+      room.players.push({
+        playerId: player.playerId,
+        displayName: player.displayName,
+        tgId: player.tgId,
+        entryPaid: room.entryCost,
+        joinedAt: now,
+      });
+
+      if (room.players.length >= room.maxPlayers) {
+        const allCards = [...STARTER_CARDS, ...store.customCards];
+        finishPackBattleRoom(store, room, allCards, now);
+      }
+
+      const creditsAfter = getPlayerPackCredits(store, player);
+      return { room, creditsAfter, creditsDelta: -room.entryCost };
+    });
+
+    if ('error' in payload) {
+      res.status(payload.status ?? 400).json({ error: payload.error });
+      return;
+    }
+    void broadcastOnlineSync();
+    res.json(payload);
+  });
+
+  app.post('/api/online/pack-battle/rooms/:roomId/start', async (req, res) => {
+    const roomId = String(req.params.roomId || '').trim().toUpperCase();
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawPlayerId = typeof body.playerId === 'string' ? body.playerId : '';
+    const rawName = typeof body.playerName === 'string' ? body.playerName : '';
+
+    const payload = await mutateStore((store) => {
+      const now = Date.now();
+      const player = resolveTwentyOnePlayer(req, rawPlayerId, rawName, store.users);
+      if (!player) return { error: 'Некорректный игрок.', status: 400 as const };
+
+      const room = store.packBattleRooms[roomId];
+      if (!room) return { error: 'Комната не найдена.', status: 404 as const };
+      if (room.hostId !== player.playerId) {
+        return { error: 'Только создатель может запустить досрочно.', status: 403 as const };
+      }
+      if (room.status !== 'waiting' || room.players.length < 2) {
+        return { error: 'Для старта нужно минимум 2 игрока.', status: 409 as const };
+      }
+
+      const allCards = [...STARTER_CARDS, ...store.customCards];
+      finishPackBattleRoom(store, room, allCards, now);
+      return { room };
+    });
+
+    if ('error' in payload) {
+      res.status(payload.status ?? 400).json({ error: payload.error });
+      return;
+    }
+    void broadcastOnlineSync();
+    res.json(payload);
+  });
+
+  app.post('/api/online/pack-battle/rooms/:roomId/leave', async (req, res) => {
+    const roomId = String(req.params.roomId || '').trim().toUpperCase();
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawPlayerId = typeof body.playerId === 'string' ? body.playerId : '';
+    const rawName = typeof body.playerName === 'string' ? body.playerName : '';
+
+    const payload = await mutateStore((store) => {
+      const now = Date.now();
+      const player = resolveTwentyOnePlayer(req, rawPlayerId, rawName, store.users);
+      if (!player) return { creditsAfter: null, creditsDelta: 0 };
+
+      const room = store.packBattleRooms[roomId];
+      if (!room || room.status !== 'waiting') {
+        return { creditsAfter: getPlayerPackCredits(store, player), creditsDelta: 0 };
+      }
+
+      const idx = room.players.findIndex((p) => p.playerId === player.playerId);
+      if (idx === -1) {
+        return { creditsAfter: getPlayerPackCredits(store, player), creditsDelta: 0 };
+      }
+
+      const [removed] = room.players.splice(idx, 1);
+      refundPlayerPackCredits(store, removed, removed.entryPaid, now);
+
+      if (room.players.length === 0) {
+        delete store.packBattleRooms[roomId];
+      } else if (room.hostId === player.playerId) {
+        room.hostId = room.players[0].playerId;
+      }
+
+      return { creditsAfter: getPlayerPackCredits(store, player), creditsDelta: removed.entryPaid };
+    });
+
+    void broadcastOnlineSync();
+    res.json({ ok: true, ...payload });
   });
 
   app.post('/api/cards', async (req, res) => {
@@ -4395,7 +4925,7 @@ async function createServer() {
     });
   }
 
-  app.listen(PORT, HOST, () => {
+  httpServer.listen(PORT, HOST, () => {
     console.log(`DroneflamesBruh server listening on http://${HOST}:${PORT}`);
     void startTelegramBotPolling();
   });

@@ -38,7 +38,7 @@ export interface PullBatchResult {
   pityPullsAfterReset?: number;
 }
 
-export type AppTab = 'gacha' | 'album' | 'shop' | 'market' | 'twentyone' | 'leaderboard' | 'promo' | 'upload' | 'admin';
+export type AppTab = 'gacha' | 'album' | 'shop' | 'market' | 'twentyone' | 'packbattle' | 'leaderboard' | 'promo' | 'upload' | 'admin';
 
 export interface PlayerProgress {
   credits: number;

@@ -301,7 +301,6 @@ export function TwentyOneView({
     }
   }, [animateBotReveal, botRevealing, busy, match, onCreditsEarned, playerId, playerName]);
 
-  // Keyboard controls: H / Space -> Hit or Deal, S -> Stand
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;

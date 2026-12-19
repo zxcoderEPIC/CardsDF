@@ -236,15 +236,15 @@ export function performGachaPull(params: {
 }
 
 const INCOME_BY_STARS: Record<StarRarity, number> = {
-  1: 0.095,
-  2: 0.19,
-  3: 0.285,
-  4: 0.475,
-  5: 0.95,
+  1: 0.09,
+  2: 0.18,
+  3: 0.27,
+  4: 0.45,
+  5: 0.9,
 };
 
 export function getCardIncomePerSecond(card: Pick<CardDefinition, 'stars'>): number {
-  return INCOME_BY_STARS[card.stars] ?? 0.095;
+  return INCOME_BY_STARS[card.stars] ?? 0.09;
 }
 
 export function calculateTotalIncomePerSecond(
