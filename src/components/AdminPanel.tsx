@@ -105,8 +105,6 @@ export function AdminPanel({
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedUserId, setExpandedUserId] = useState<string | null>(null);
   const [grantSuccessMsg, setGrantSuccessMsg] = useState<string | null>(null);
-  const [confirmReset, setConfirmReset] = useState(false);
-  const [resettingAll, setResettingAll] = useState(false);
 
   // Promocode creation form state
   const [promoCode, setPromoCode] = useState('');
@@ -347,58 +345,6 @@ export function AdminPanel({
               <Download className="w-3.5 h-3.5" />
               <span>Скачать JSON</span>
             </button>
-
-            {!confirmReset ? (
-              <button
-                type="button"
-                onClick={() => setConfirmReset(true)}
-                className="df-btn px-3 py-2 text-xs font-bold flex items-center gap-1.5 text-[#ff9b9b] border-[#a84242] cursor-pointer"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>Сбросить всё</span>
-              </button>
-            ) : (
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={resettingAll}
-                  onClick={() => {
-                    void (async () => {
-                      setResettingAll(true);
-                      setOverviewError(null);
-                      try {
-                        const res = await fetch('/api/admin/reset', {
-                          method: 'POST',
-                          headers: buildAuthHeaders(),
-                        });
-                        if (!res.ok) {
-                          throw new Error('Не удалось сбросить прогресс');
-                        }
-                        const payload = (await res.json()) as { resetEpoch?: number };
-                        setConfirmReset(false);
-                        setGrantSuccessMsg('Весь прогресс игроков, рынок и промокоды сброшены.');
-                        onFullResetComplete?.(payload.resetEpoch ?? Date.now());
-                        await loadOverview();
-                      } catch (err) {
-                        setOverviewError(err instanceof Error ? err.message : 'Ошибка сброса');
-                      } finally {
-                        setResettingAll(false);
-                      }
-                    })();
-                  }}
-                  className="df-btn px-3 py-2 text-xs font-bold bg-[#6e2222] text-white border-[#ff7a7a] cursor-pointer"
-                >
-                  {resettingAll ? 'Сброс...' : 'Подтвердить сброс'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmReset(false)}
-                  className="df-btn px-2.5 py-2 text-xs font-bold cursor-pointer"
-                >
-                  Отмена
-                </button>
-              </div>
-            )}
           </div>
         </div>
 

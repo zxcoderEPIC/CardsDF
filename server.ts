@@ -37,7 +37,6 @@ import {
 import {
   buildAdminHomeRich,
   buildAdminPromosRich,
-  buildAdminResetConfirmRich,
   buildAdminUsersRich,
   buildCardInspectRich,
   buildCardListRich,
@@ -2814,31 +2813,8 @@ async function handleIncomingCallbackQuery(
         return;
       }
 
-      if (data === 'adm:reset_ask') {
-        await ack();
-        await render(buildAdminResetConfirmRich(), { preferEdit: true });
-        return;
-      }
-
-      if (data === 'adm:reset_confirm') {
-        const newResetEpoch = Date.now();
-        await mutateStore((store) => {
-          store.users = {};
-          store.customCards = [];
-          store.limitedMinted = {};
-          store.marketListings = [];
-          store.pendingPayouts = {};
-          store.promoCodes = [];
-          store.twentyOneProfiles = {};
-          store.twentyOneMatches = {};
-          store.totalMessagesProcessed = 0;
-          store.resetEpoch = newResetEpoch;
-        });
-        processedMessageKeys.clear();
-        recentGroupWelcomes.clear();
-        consumedPullNonces.clear();
-        adminPromptSessions.clear();
-        await ack('Прогресс полностью сброшен!', true);
+      if (data === 'adm:reset_ask' || data === 'adm:reset_confirm') {
+        await ack('Сброс отключён в админ-панели.', true);
         await render(await buildAdminHomeScreenFromStore(), { preferEdit: true });
         return;
       }

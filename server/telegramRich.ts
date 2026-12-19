@@ -1169,13 +1169,12 @@ export function buildAdminHomeRich(params: {
     ),
     btnRow(
       btn('⚙️ Синхр. Bot API', { cb: 'adm:sync_bot' }),
-      btn('🧨 Сбросить всё', { cb: 'adm:reset_ask', style: 'danger' })
+      btn('🔄 Обновить', { cb: 'adm:home' })
     ),
     btnRow(
       ...(params.publicAppUrl
         ? [btn('🌐 Веб-админка', { webAppUrl: params.publicAppUrl })]
         : []),
-      btn('🔄 Обновить', { cb: 'adm:home' }),
       btn('🏠 Меню', { cb: 'nav:home' })
     ),
   ];
