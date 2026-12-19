@@ -404,6 +404,49 @@ async function callTelegramApi<T>(
   return data.result;
 }
 
+const syncedMenuChats = new Map<number, number>();
+const MENU_SYNC_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const MENU_BUTTON_TEXT = 'Играть';
+
+function getPublicAppUrl(): string {
+  const raw = (process.env.PUBLIC_APP_URL || '').trim();
+  if (!raw) return '';
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:') return '';
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
+async function syncPrivateChatMenuButton(token: string, chatId: number): Promise<void> {
+  const url = getPublicAppUrl();
+  if (!url || !Number.isFinite(chatId)) return;
+  const now = Date.now();
+  const last = syncedMenuChats.get(chatId) ?? 0;
+  if (now - last < MENU_SYNC_INTERVAL_MS) return;
+  syncedMenuChats.set(chatId, now);
+  if (syncedMenuChats.size > 5000) {
+    for (const key of syncedMenuChats.keys()) {
+      syncedMenuChats.delete(key);
+      if (syncedMenuChats.size <= 4000) break;
+    }
+  }
+  try {
+    await callTelegramApi(token, 'setChatMenuButton', {
+      chat_id: chatId,
+      menu_button: {
+        type: 'web_app',
+        text: MENU_BUTTON_TEXT,
+        web_app: { url },
+      },
+    });
+  } catch {
+    // Ignore per-chat menu button sync failures
+  }
+}
+
 async function resolveCardImageBuffer(
   imageUrl: string
 ): Promise<{ buffer: Buffer; mime: string; filename: string } | null> {
@@ -974,12 +1017,22 @@ async function startTelegramBotPolling(): Promise<void> {
             void (async () => {
               try {
                 if (upd.my_chat_member) {
+                  if (upd.my_chat_member.chat.type === 'private') {
+                    void syncPrivateChatMenuButton(token, upd.my_chat_member.chat.id);
+                  }
                   await handleMyChatMemberUpdate(upd.my_chat_member, token);
                 }
                 if (upd.message) {
+                  if (upd.message.chat.type === 'private') {
+                    void syncPrivateChatMenuButton(token, upd.message.chat.id);
+                  }
                   await handleIncomingTelegramMessage(upd.message, token);
                 }
                 if (upd.callback_query) {
+                  const callbackChat = upd.callback_query.message?.chat;
+                  if (callbackChat?.type === 'private') {
+                    void syncPrivateChatMenuButton(token, callbackChat.id);
+                  }
                   await handleIncomingCallbackQuery(upd.callback_query, token);
                 }
               } catch (handlerErr) {
