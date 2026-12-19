@@ -140,6 +140,12 @@ const PORT = Number(process.env.PORT) || 3000;
 const HOST = (process.env.HOST || '0.0.0.0').trim() || '0.0.0.0';
 const BOT_USERNAME = (process.env.TELEGRAM_BOT_USERNAME || 'CardsDF_bot').replace(/^@/, '');
 const ADMIN_USERNAME = (process.env.ADMIN_USERNAME || '').trim().toLowerCase();
+const ADMIN_TELEGRAM_IDS = new Set(
+  (process.env.ADMIN_TELEGRAM_IDS || '')
+    .split(',')
+    .map((id) => id.trim())
+    .filter((id) => /^\d{1,20}$/.test(id))
+);
 const SESSION_SECRET =
   (process.env.SESSION_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
 
@@ -288,7 +294,11 @@ function resolveRequestAuth(
   let isAdmin = false;
   let adminReason: RequestAuthInfo['adminReason'] = null;
 
-  if (tgUser && ADMIN_USERNAME && tgUser.username.toLowerCase() === ADMIN_USERNAME) {
+  if (
+    tgUser &&
+    ((ADMIN_USERNAME && tgUser.username.toLowerCase() === ADMIN_USERNAME) ||
+      ADMIN_TELEGRAM_IDS.has(tgUser.id))
+  ) {
     isAdmin = true;
     adminReason = 'telegram';
   } else if (tgUser && users[tgUser.id]?.isAdminUnlocked === true) {
