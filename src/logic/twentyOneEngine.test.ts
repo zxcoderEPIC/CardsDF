@@ -29,8 +29,8 @@ const lowCard: CardDefinition = {
   createdAt: 1,
 };
 
-test('all 34 starter cards map to valid 21 point values between 2 and 11', () => {
-  assert.equal(STARTER_CARDS.length, 34);
+test('all 39 starter cards map to valid 21 point values between 2 and 11', () => {
+  assert.equal(STARTER_CARDS.length, 39);
   for (const card of STARTER_CARDS) {
     const info = getCardTwentyOneInfo(card);
     assert.ok(info.baseValue >= 2 && info.baseValue <= 11, `${card.name} value out of range: ${info.baseValue}`);

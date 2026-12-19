@@ -127,8 +127,8 @@ test('getCardIncomePerSecond and calculateTotalIncomePerSecond compute balanced 
   assert.equal(total, 0.285);
 });
 
-test('STARTER_CARDS includes all 34 verified cards with correct IDs and properties', () => {
-  assert.equal(STARTER_CARDS.length, 34);
+test('STARTER_CARDS includes all 39 verified cards with correct IDs and properties', () => {
+  assert.equal(STARTER_CARDS.length, 39);
   const ids = STARTER_CARDS.map((c) => c.id);
   assert.ok(ids.includes('starter-epic'));
   assert.ok(ids.includes('starter-epik-ss'));
@@ -372,6 +372,42 @@ test('STARTER_CARDS includes all 34 verified cards with correct IDs and properti
   assert.equal(aleksandr.collection, 'Александр');
   assert.equal(aleksandr.imageUrl, '/assets/aistudio/IMG_20261219_115841_800_8321150c.jpg');
   assert.match(aleksandr.ability ?? '', /Ангел хранитель/);
+
+  const kosmoSvin = STARTER_CARDS.find((c) => c.id === 'starter-kristalnyy-kosmo-svin');
+  assert.ok(kosmoSvin);
+  assert.equal(kosmoSvin.stars, 5);
+  assert.equal(kosmoSvin.damage, 5);
+  assert.equal(kosmoSvin.defense, 5);
+  assert.equal(kosmoSvin.maxSupply, 10);
+  assert.equal(kosmoSvin.imageUrl, '/assets/aistudio/IMG_20261219_205416_824_fdb04706.jpg');
+
+  const reklama = STARTER_CARDS.find((c) => c.id === 'starter-reklama');
+  assert.ok(reklama);
+  assert.equal(reklama.stars, 1);
+  assert.equal(reklama.damage, 0);
+  assert.equal(reklama.defense, 1);
+  assert.equal(reklama.collection, 'реклама');
+
+  const pamladshe = STARTER_CARDS.find((c) => c.id === 'starter-eto-ti-no-pamladshe');
+  assert.ok(pamladshe);
+  assert.equal(pamladshe.stars, 3);
+  assert.equal(pamladshe.damage, 1);
+  assert.equal(pamladshe.defense, 1);
+  assert.equal(pamladshe.collection, 'жук');
+
+  const etaTi = STARTER_CARDS.find((c) => c.id === 'starter-eta-ti-no-pizdec');
+  assert.ok(etaTi);
+  assert.equal(etaTi.stars, 5);
+  assert.equal(etaTi.damage, 2);
+  assert.equal(etaTi.defense, 5);
+  assert.equal(etaTi.collection, 'жук');
+
+  const matriks = STARTER_CARDS.find((c) => c.id === 'starter-matriks');
+  assert.ok(matriks);
+  assert.equal(matriks.stars, 3);
+  assert.equal(matriks.damage, 1);
+  assert.equal(matriks.defense, 2);
+  assert.equal(matriks.collection, 'реклама');
 });
 
 test('performGachaPull never drops isHiddenInGacha cards even on pity or sole matching roll', () => {
