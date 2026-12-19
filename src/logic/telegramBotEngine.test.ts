@@ -174,7 +174,7 @@ test('Telegram bot /shop shows only Епик and supports buying for 10 stars or
   assert.equal(shopReply.photoCard?.id, 'starter-epik-ss');
   assert.match(shopReply.text, /Епик/);
   assert.match(shopReply.text, /10 звёзд/);
-  assert.match(shopReply.text, /85 000 кр\./);
+  assert.match(shopReply.text, /25 000 кр\./);
   assert.ok(shopReply.inlineKeyboard?.flat().some((b) => b.callback_data === 'shop_buy:stars'));
   assert.ok(shopReply.inlineKeyboard?.flat().some((b) => b.callback_data === 'shop_buy:credits'));
 
@@ -189,7 +189,7 @@ test('Telegram bot /shop shows only Епик and supports buying for 10 stars or
   assert.equal(failStars.user.ownedCounts['starter-epik-ss'] ?? 0, 0);
 
   const failCredits = processBotShopPurchase({
-    existingUser: { ...shopReply.user, credits: 84999 },
+    existingUser: { ...shopReply.user, credits: 24999 },
     identity: { telegramId: '6006' },
     currency: 'credits',
     allCards: STARTER_CARDS,
@@ -209,8 +209,8 @@ test('Telegram bot /shop shows only Епик and supports buying for 10 stars or
   assert.equal(buyStars.user.starsCurrency, 2);
   assert.equal(buyStars.user.ownedCounts['starter-epik-ss'], 1);
 
-  // Success with 85,000 credits
-  const richCredits = { ...buyStars.user, credits: 86000 };
+  // Success with 25,000 credits
+  const richCredits = { ...buyStars.user, credits: 26000 };
   const buyCredits = processBotShopPurchase({
     existingUser: richCredits,
     identity: { telegramId: '6006' },
@@ -220,6 +220,26 @@ test('Telegram bot /shop shows only Епик and supports buying for 10 stars or
   assert.equal(buyCredits.ok, true);
   assert.equal(buyCredits.user.credits, 1000);
   assert.equal(buyCredits.user.ownedCounts['starter-epik-ss'], 2);
+});
+
+test('processDailyClaim enforces 24h cooldown and builds streak up to 500 credits', async () => {
+  const { createNewBotUser, processDailyClaim, DAILY_COOLDOWN_MS } = await import(
+    './telegramBotEngine.ts'
+  );
+  const t0 = 1_700_000_000_000;
+  const u = createNewBotUser({ telegramId: '888', firstName: 'Дейли' }, t0);
+  const c1 = processDailyClaim(u, t0);
+  assert.equal(c1.ok, true);
+  assert.equal(c1.reward, 300);
+  assert.equal(c1.streak, 1);
+
+  const tooSoon = processDailyClaim(c1.user, t0 + 3_600_000);
+  assert.equal(tooSoon.ok, false);
+
+  const c2 = processDailyClaim(c1.user, t0 + DAILY_COOLDOWN_MS + 1000);
+  assert.equal(c2.ok, true);
+  assert.equal(c2.reward, 350);
+  assert.equal(c2.streak, 2);
 });
 
 test('Telegram bot supports /cardsdf with 3s cooldown, /balance, @bot suffixes, and group welcome', () => {
@@ -557,4 +577,39 @@ test('pull5 blocks rapid duplicate trigger even when nextPullAllowedAt is missin
   });
   assert.equal(promoReply.user.ownedCounts['starter-simpson'], 1);
   assert.equal(promoReply.user.lastFarmClaimAt, t0 + 10_000);
+});
+
+test('checkpointBotUserIncome prevents retroactive farm inflation and resetEpoch clears stale income', async () => {
+  const { accrueBotUserIncome, checkpointBotUserIncome, createNewBotUser } = await import(
+    './telegramBotEngine.ts'
+  );
+  const oneStarCard = STARTER_CARDS.find((c) => c.stars === 1)!;
+  const fiveStarCard = STARTER_CARDS.find((c) => c.stars === 5)!;
+  const t0 = 1_700_000_000_000;
+
+  const user = {
+    ...createNewBotUser({ telegramId: '777', firstName: 'Тест' }, t0, 100),
+    ownedCounts: { [oneStarCard.id]: 1 },
+    lastFarmClaimAt: t0,
+  };
+  // After 100s at 0.095/s -> 9 credits earned
+  const cp = checkpointBotUserIncome(user, STARTER_CARDS, t0 + 100_000, 100);
+  assert.equal(cp.pendingFarmCredits, 9);
+  assert.equal(cp.lastFarmClaimAt, t0 + 100_000);
+
+  // Immediately gets a 5★ card (+0.95/s). Claiming right away MUST yield only 9, NOT 104!
+  const withLegend = { ...cp, ownedCounts: { ...cp.ownedCounts, [fiveStarCard.id]: 1 } };
+  const claimNow = accrueBotUserIncome(withLegend, STARTER_CARDS, t0 + 100_000, 100);
+  assert.equal(claimNow.farmedCredits, 9);
+  assert.equal(claimNow.updatedUser.pendingFarmCredits, 0);
+
+  // If resetEpoch advances, stale pre-reset farm credits & timestamp MUST be discarded
+  const afterReset = accrueBotUserIncome(
+    { ...cp, pendingFarmCredits: 500, resetEpoch: 100 },
+    STARTER_CARDS,
+    t0 + 200_000,
+    200
+  );
+  assert.equal(afterReset.farmedCredits, 0);
+  assert.equal(afterReset.updatedUser.resetEpoch, 200);
 });

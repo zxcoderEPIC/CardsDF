@@ -27,6 +27,8 @@ export interface BotUserRecord {
   startedAt: number;
   lastActiveAt: number;
   lastFarmClaimAt: number;
+  pendingFarmCredits?: number;
+  resetEpoch?: number;
   credits: number;
   starsCurrency: number;
   totalPulls: number;
@@ -38,6 +40,8 @@ export interface BotUserRecord {
   commandCount: number;
   lastCommand: string;
   bonusClaimed?: boolean;
+  lastDailyClaimAt?: number;
+  dailyStreak?: number;
   lastGroupPullAt?: number;
   lastPullAt?: number;
   nextPullAllowedAt?: number;
@@ -65,10 +69,62 @@ export interface InlineKeyboardButton {
 
 export const SHOP_EPIK_CARD_ID = 'starter-epik-ss';
 export const SHOP_EPIK_COST_STARS = 10;
-export const SHOP_EPIK_COST_CREDITS = 85000;
+export const SHOP_EPIK_COST_CREDITS = 25000;
+export const DAILY_BASE_CREDITS = 300;
+export const DAILY_STREAK_STEP = 50;
+export const DAILY_MAX_CREDITS = 500;
+export const DAILY_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+export const DAILY_STREAK_WINDOW_MS = 48 * 60 * 60 * 1000;
 export const CARDSDF_COOLDOWN_MS = 1500;
 export const PULL5_COOLDOWN_MS = 2000;
 export const FARM_COOLDOWN_MS = 1500;
+
+export function getDailyRewardStatus(
+  user: Pick<BotUserRecord, 'lastDailyClaimAt' | 'dailyStreak'>,
+  now: number = Date.now()
+): { available: boolean; waitMs: number; nextReward: number; nextStreak: number } {
+  const last =
+    typeof user.lastDailyClaimAt === 'number' &&
+    Number.isFinite(user.lastDailyClaimAt) &&
+    user.lastDailyClaimAt > 0
+      ? Math.min(user.lastDailyClaimAt, now)
+      : 0;
+  const elapsed = now - last;
+  if (last > 0 && elapsed < DAILY_COOLDOWN_MS) {
+    return {
+      available: false,
+      waitMs: DAILY_COOLDOWN_MS - elapsed,
+      nextReward: Math.min(DAILY_MAX_CREDITS, DAILY_BASE_CREDITS + Math.max(0, (user.dailyStreak ?? 1) - 1) * DAILY_STREAK_STEP),
+      nextStreak: user.dailyStreak ?? 1,
+    };
+  }
+  const keepStreak = last > 0 && elapsed <= DAILY_STREAK_WINDOW_MS;
+  const nextStreak = keepStreak ? (user.dailyStreak ?? 0) + 1 : 1;
+  const nextReward = Math.min(
+    DAILY_MAX_CREDITS,
+    DAILY_BASE_CREDITS + (nextStreak - 1) * DAILY_STREAK_STEP
+  );
+  return { available: true, waitMs: 0, nextReward, nextStreak };
+}
+
+export function processDailyClaim(
+  user: BotUserRecord,
+  now: number = Date.now()
+): { ok: boolean; user: BotUserRecord; reward: number; streak: number; waitMs: number } {
+  const status = getDailyRewardStatus(user, now);
+  if (!status.available) {
+    return { ok: false, user, reward: 0, streak: user.dailyStreak ?? 0, waitMs: status.waitMs };
+  }
+  const updatedUser: BotUserRecord = {
+    ...user,
+    credits: user.credits + status.nextReward,
+    lastDailyClaimAt: now,
+    dailyStreak: status.nextStreak,
+    lastActiveAt: now,
+    lastCommand: '/daily',
+  };
+  return { ok: true, user: updatedUser, reward: status.nextReward, streak: status.nextStreak, waitMs: 0 };
+}
 
 export function getGroupWelcomeText(): string {
   return (
@@ -78,7 +134,7 @@ export function getGroupWelcomeText(): string {
     `• /balance — твой баланс, звёзды, доход и гарант\n` +
     `• /cards — список твоих открытых карт\n` +
     `• /farm — собрать накопленный фарм с карт\n` +
-    `• /shop — магазин (Епик 5★ за 10 зв. или 85 000 кр.)\n` +
+    `• /shop — магазин (Епик 5★ за 10 зв. или 25 000 кр.)\n` +
     `• /market — рынок игроков (карты от 4★)\n` +
     `• /sell — выставить карту 4★+ на рынок\n` +
     `• /promo <код> — активировать промокод\n` +
@@ -112,7 +168,11 @@ export function getBotKeyboard(bonusClaimed: boolean): string[][] {
 
 export const BOT_KEYBOARD = getBotKeyboard(false);
 
-export function createNewBotUser(identity: TelegramIdentity, now: number = Date.now()): BotUserRecord {
+export function createNewBotUser(
+  identity: TelegramIdentity,
+  now: number = Date.now(),
+  resetEpoch: number = 0
+): BotUserRecord {
   return {
     telegramId: String(identity.telegramId),
     username: (identity.username ?? '').trim().slice(0, 64),
@@ -121,6 +181,8 @@ export function createNewBotUser(identity: TelegramIdentity, now: number = Date.
     startedAt: now,
     lastActiveAt: now,
     lastFarmClaimAt: now,
+    pendingFarmCredits: 0,
+    resetEpoch,
     credits: 600,
     starsCurrency: 0,
     totalPulls: 0,
@@ -137,41 +199,156 @@ export function createNewBotUser(identity: TelegramIdentity, now: number = Date.
 
 export const MAX_OFFLINE_FARM_SECONDS = 60 * 60; // 1 hour max offline stash
 
+export function sanitizeUserResetEpoch(
+  user: BotUserRecord,
+  now: number,
+  currentResetEpoch?: number
+): BotUserRecord {
+  if (
+    typeof currentResetEpoch === 'number' &&
+    Number.isFinite(currentResetEpoch) &&
+    currentResetEpoch > 0 &&
+    (user.resetEpoch ?? 0) < currentResetEpoch
+  ) {
+    return {
+      ...user,
+      lastFarmClaimAt: now,
+      pendingFarmCredits: 0,
+      resetEpoch: currentResetEpoch,
+    };
+  }
+  return user;
+}
+
+export function getPendingFarmPreview(
+  user: BotUserRecord,
+  allCards: CardDefinition[],
+  now: number = Date.now(),
+  currentResetEpoch?: number
+): { pendingCredits: number; incomePerSecond: number; cappedSeconds: number } {
+  const safeUser = sanitizeUserResetEpoch(user, now, currentResetEpoch);
+  const incomePerSecond = calculateTotalIncomePerSecond(allCards, safeUser.ownedCounts);
+  const banked =
+    typeof safeUser.pendingFarmCredits === 'number' && Number.isFinite(safeUser.pendingFarmCredits)
+      ? Math.max(0, Math.floor(safeUser.pendingFarmCredits))
+      : 0;
+  if (incomePerSecond <= 0) {
+    return { pendingCredits: banked, incomePerSecond: 0, cappedSeconds: 0 };
+  }
+  const safeLastClaim =
+    typeof safeUser.lastFarmClaimAt === 'number' &&
+    Number.isFinite(safeUser.lastFarmClaimAt) &&
+    safeUser.lastFarmClaimAt > 0
+      ? Math.min(safeUser.lastFarmClaimAt, now)
+      : now;
+  const elapsedSec = Math.max(0, Math.floor((now - safeLastClaim) / 1000));
+  const cappedElapsedSec = Math.min(elapsedSec, MAX_OFFLINE_FARM_SECONDS);
+  const newlyAccrued = Math.max(0, Math.floor(incomePerSecond * cappedElapsedSec + 1e-9));
+  return {
+    pendingCredits: banked + newlyAccrued,
+    incomePerSecond,
+    cappedSeconds: cappedElapsedSec,
+  };
+}
+
+/**
+ * Bank any currently accrued farm credits at the user's OLD income rate before
+ * mutating ownedCounts, so newly obtained cards never retroactively multiply old
+ * elapsed time (and stale pre-reset anchors are discarded).
+ */
+export function checkpointBotUserIncome(
+  user: BotUserRecord,
+  allCards: CardDefinition[],
+  now: number = Date.now(),
+  currentResetEpoch?: number
+): BotUserRecord {
+  const safeUser = sanitizeUserResetEpoch(user, now, currentResetEpoch);
+  const incomePerSecond = calculateTotalIncomePerSecond(allCards, safeUser.ownedCounts);
+  const banked =
+    typeof safeUser.pendingFarmCredits === 'number' && Number.isFinite(safeUser.pendingFarmCredits)
+      ? Math.max(0, Math.floor(safeUser.pendingFarmCredits))
+      : 0;
+
+  if (incomePerSecond <= 0) {
+    return {
+      ...safeUser,
+      lastFarmClaimAt: now,
+      pendingFarmCredits: banked,
+      ...(typeof currentResetEpoch === 'number' ? { resetEpoch: currentResetEpoch } : {}),
+    };
+  }
+
+  const safeLastClaim =
+    typeof safeUser.lastFarmClaimAt === 'number' &&
+    Number.isFinite(safeUser.lastFarmClaimAt) &&
+    safeUser.lastFarmClaimAt > 0
+      ? Math.min(safeUser.lastFarmClaimAt, now)
+      : now;
+  const elapsedSec = Math.max(0, Math.floor((now - safeLastClaim) / 1000));
+  const cappedElapsedSec = Math.min(elapsedSec, MAX_OFFLINE_FARM_SECONDS);
+  const newlyAccrued = Math.max(0, Math.floor(incomePerSecond * cappedElapsedSec + 1e-9));
+  const maxBank = Math.max(banked, Math.ceil(incomePerSecond * MAX_OFFLINE_FARM_SECONDS));
+
+  const nextBanked = newlyAccrued > 0 ? Math.min(maxBank + banked, banked + newlyAccrued) : banked;
+  const shouldAdvanceAnchor = newlyAccrued > 0 || safeLastClaim !== safeUser.lastFarmClaimAt;
+
+  return {
+    ...safeUser,
+    pendingFarmCredits: nextBanked,
+    lastFarmClaimAt: shouldAdvanceAnchor ? now : safeLastClaim,
+    ...(typeof currentResetEpoch === 'number' ? { resetEpoch: currentResetEpoch } : {}),
+  };
+}
+
 export function accrueBotUserIncome(
   user: BotUserRecord,
   allCards: CardDefinition[],
-  now: number = Date.now()
+  now: number = Date.now(),
+  currentResetEpoch?: number
 ): { updatedUser: BotUserRecord; farmedCredits: number; incomePerSecond: number } {
-  const incomePerSecond = calculateTotalIncomePerSecond(allCards, user.ownedCounts);
+  const safeUser = sanitizeUserResetEpoch(user, now, currentResetEpoch);
+  const incomePerSecond = calculateTotalIncomePerSecond(allCards, safeUser.ownedCounts);
+  const banked =
+    typeof safeUser.pendingFarmCredits === 'number' && Number.isFinite(safeUser.pendingFarmCredits)
+      ? Math.max(0, Math.floor(safeUser.pendingFarmCredits))
+      : 0;
+
   if (incomePerSecond <= 0) {
     return {
       updatedUser: {
-        ...user,
+        ...safeUser,
+        credits: safeUser.credits + banked,
+        pendingFarmCredits: 0,
         lastFarmClaimAt: now,
+        ...(typeof currentResetEpoch === 'number' ? { resetEpoch: currentResetEpoch } : {}),
       },
-      farmedCredits: 0,
+      farmedCredits: banked,
       incomePerSecond: 0,
     };
   }
 
   const safeLastClaim =
-    typeof user.lastFarmClaimAt === 'number' &&
-    Number.isFinite(user.lastFarmClaimAt) &&
-    user.lastFarmClaimAt > 0
-      ? Math.min(user.lastFarmClaimAt, now)
+    typeof safeUser.lastFarmClaimAt === 'number' &&
+    Number.isFinite(safeUser.lastFarmClaimAt) &&
+    safeUser.lastFarmClaimAt > 0
+      ? Math.min(safeUser.lastFarmClaimAt, now)
       : now;
 
   const elapsedSec = Math.max(0, Math.floor((now - safeLastClaim) / 1000));
   const cappedElapsedSec = Math.min(elapsedSec, MAX_OFFLINE_FARM_SECONDS);
-  const farmedCredits = Math.max(0, Math.floor(incomePerSecond * cappedElapsedSec + 1e-9));
+  const newlyAccrued = Math.max(0, Math.floor(incomePerSecond * cappedElapsedSec + 1e-9));
+  const farmedCredits = banked + newlyAccrued;
 
-  const shouldResetAnchor = farmedCredits > 0 || safeLastClaim !== user.lastFarmClaimAt;
+  const shouldResetAnchor =
+    farmedCredits > 0 || safeLastClaim !== safeUser.lastFarmClaimAt || banked > 0;
 
   return {
     updatedUser: {
-      ...user,
-      credits: user.credits + farmedCredits,
+      ...safeUser,
+      credits: safeUser.credits + farmedCredits,
+      pendingFarmCredits: 0,
       lastFarmClaimAt: shouldResetAnchor ? now : safeLastClaim,
+      ...(typeof currentResetEpoch === 'number' ? { resetEpoch: currentResetEpoch } : {}),
     },
     farmedCredits,
     incomePerSecond,
@@ -270,6 +447,7 @@ export function processBotTextMessage(params: {
   limitedMinted?: Record<string, number>;
   marketListings?: MarketListing[];
   promoCodes?: PromoCodeRecord[];
+  resetEpoch?: number;
   checkSecretUnlock?: (rawCode: string) => boolean;
   now?: number;
   rng?: () => number;
@@ -282,13 +460,14 @@ export function processBotTextMessage(params: {
     limitedMinted,
     marketListings,
     promoCodes,
+    resetEpoch,
     checkSecretUnlock,
     now = Date.now(),
     rng = Math.random,
   } = params;
   const workingMinted: Record<string, number> = { ...(limitedMinted ?? {}) };
   const isNewStart = !existingUser;
-  const baseUser: BotUserRecord = existingUser
+  const rawBaseUser: BotUserRecord = existingUser
     ? {
         ...existingUser,
         username: (identity.username ?? existingUser.username).trim().slice(0, 64),
@@ -296,7 +475,8 @@ export function processBotTextMessage(params: {
         lastName: (identity.lastName ?? existingUser.lastName).trim().slice(0, 64),
         ownedSerials: existingUser.ownedSerials ?? {},
       }
-    : createNewBotUser(identity, now);
+    : createNewBotUser(identity, now, resetEpoch ?? 0);
+  const baseUser = sanitizeUserResetEpoch(rawBaseUser, now, resetEpoch);
 
   const incomePerSecond = calculateTotalIncomePerSecond(allCards, baseUser.ownedCounts);
 
@@ -408,22 +588,25 @@ export function processBotTextMessage(params: {
       nextSerials = addSerial(nextSerials, item.card.id, item.serialNumber);
     }
 
+    const checkpointed = checkpointBotUserIncome(user, allCards, now, resetEpoch);
+    const creditsBefore = checkpointed.credits;
+    const creditsAfter = Math.max(0, creditsBefore - result.spentCredits + result.refundedCredits);
     const nextOwned = {
-      ...user.ownedCounts,
-      [item.card.id]: (user.ownedCounts[item.card.id] ?? 0) + 1,
+      ...checkpointed.ownedCounts,
+      [item.card.id]: (checkpointed.ownedCounts[item.card.id] ?? 0) + 1,
     };
 
     user = {
-      ...user,
-      credits: Math.max(0, user.credits - result.spentCredits + result.refundedCredits),
-      totalPulls: user.totalPulls + 1,
+      ...checkpointed,
+      credits: creditsAfter,
+      totalPulls: checkpointed.totalPulls + 1,
       pityCounter: result.newPityCounter,
       ownedCounts: nextOwned,
       ownedSerials: nextSerials,
       lastGroupPullAt: now,
       lastPullAt: now,
       nextPullAllowedAt: now + CARDSDF_COOLDOWN_MS,
-      lastFarmClaimAt: incomePerSecond === 0 ? now : user.lastFarmClaimAt,
+      lastFarmClaimAt: incomePerSecond === 0 ? now : checkpointed.lastFarmClaimAt,
     };
 
     const nextIncome = calculateTotalIncomePerSecond(allCards, user.ownedCounts);
@@ -437,6 +620,7 @@ export function processBotTextMessage(params: {
       ? `НОВАЯ · +${cardIncome}/с`
       : `дубль (+${item.duplicateRefund} кр.)`;
     const abilityPart = item.card.ability ? `\n✨ ${item.card.ability}` : '';
+    const refundNote = result.refundedCredits > 0 ? ` + ${result.refundedCredits}` : '';
 
     return {
       isNewStart,
@@ -456,7 +640,7 @@ export function processBotTextMessage(params: {
         `🎴 /cardsdf (-${result.spentCredits} кр.):\n\n` +
         `[${stars}] ${item.card.name}${serialTag} — ${tag}\n` +
         `⚔️ ${item.card.damage} | 🛡️ ${item.card.defense} | 📦 ${item.card.collection}${abilityPart}\n\n` +
-        `💳 Кредиты: ${user.credits} кр. | ⭐ Звёзды: ${user.starsCurrency ?? 0}\n` +
+        `💳 Кредиты: ${user.credits} кр. (было ${creditsBefore} − ${result.spentCredits}${refundNote}) | ⭐ Звёзды: ${user.starsCurrency ?? 0}\n` +
         `⚡ Доход: +${nextIncome} кр./с | 🎯 Гарант: ${user.pityCounter}/${PITY_THRESHOLD}${
           result.pityResetByStars !== undefined
             ? ` (сброшен после ${result.pityResetByStars}★)`
@@ -512,8 +696,11 @@ export function processBotTextMessage(params: {
       rng,
     });
 
-    const nextOwned = { ...user.ownedCounts };
-    let nextSerials = { ...(user.ownedSerials ?? {}) };
+    const checkpointed = checkpointBotUserIncome(user, allCards, now, resetEpoch);
+    const creditsBefore = checkpointed.credits;
+    const creditsAfter = Math.max(0, creditsBefore - result.spentCredits + result.refundedCredits);
+    const nextOwned = { ...checkpointed.ownedCounts };
+    let nextSerials = { ...(checkpointed.ownedSerials ?? {}) };
     for (const item of result.items) {
       nextOwned[item.card.id] = (nextOwned[item.card.id] ?? 0) + 1;
       if (typeof item.serialNumber === 'number') {
@@ -523,16 +710,16 @@ export function processBotTextMessage(params: {
     }
 
     user = {
-      ...user,
-      credits: Math.max(0, user.credits - result.spentCredits + result.refundedCredits),
-      totalPulls: user.totalPulls + count,
+      ...checkpointed,
+      credits: creditsAfter,
+      totalPulls: checkpointed.totalPulls + count,
       pityCounter: result.newPityCounter,
       ownedCounts: nextOwned,
       ownedSerials: nextSerials,
       lastGroupPullAt: now,
       lastPullAt: now,
       nextPullAllowedAt: now + cooldownMs,
-      lastFarmClaimAt: incomePerSecond === 0 ? now : user.lastFarmClaimAt,
+      lastFarmClaimAt: incomePerSecond === 0 ? now : checkpointed.lastFarmClaimAt,
     };
 
     const nextIncome = calculateTotalIncomePerSecond(allCards, user.ownedCounts);
@@ -559,6 +746,7 @@ export function processBotTextMessage(params: {
           ? ` (сброшен после ${result.pityResetByStars}★, +${result.newPityCounter} к следующему)`
           : ` (сброшен после ${result.pityResetByStars}★)`
         : '';
+    const refundNote = result.refundedCredits > 0 ? ` + ${result.refundedCredits}` : '';
 
     return {
       isNewStart,
@@ -569,7 +757,7 @@ export function processBotTextMessage(params: {
       text:
         `🎁 Открытие ×${count} (-${result.spentCredits} кр.):\n\n` +
         `${lines.join('\n\n')}\n\n` +
-        `💳 Кредиты: ${user.credits} кр. | ⭐ Звёзды: ${user.starsCurrency ?? 0}\n` +
+        `💳 Кредиты: ${user.credits} кр. (было ${creditsBefore} − ${result.spentCredits}${refundNote}) | ⭐ Звёзды: ${user.starsCurrency ?? 0}\n` +
         `⚡ Доход: +${nextIncome} кр./с\n` +
         `🎯 Гарант редкой карты: ${user.pityCounter}/${PITY_THRESHOLD}${pityResetNote}`,
     };
@@ -640,7 +828,12 @@ export function processBotTextMessage(params: {
       };
     }
 
-    const { updatedUser: farmedUser, farmedCredits } = accrueBotUserIncome(user, allCards, now);
+    const { updatedUser: farmedUser, farmedCredits } = accrueBotUserIncome(
+      user,
+      allCards,
+      now,
+      resetEpoch
+    );
     user = {
       ...farmedUser,
       lastFarmCommandAt: now,
@@ -711,7 +904,7 @@ export function processBotTextMessage(params: {
       ],
       [
         {
-          text: '💰 Купить за 85 000 кр.',
+          text: '💰 Купить за 25 000 кр.',
           callback_data: 'shop_buy:credits',
         },
       ],
@@ -739,7 +932,7 @@ export function processBotTextMessage(params: {
         `🎒 В наличии: ${ownedQty} шт.\n\n` +
         `Цена:\n` +
         `• ⭐ ${SHOP_EPIK_COST_STARS} звёзд\n` +
-        `• 💰 85 000 кр.\n\n` +
+        `• 💰 25 000 кр.\n\n` +
         `Твой баланс: ${user.credits} кр. | ⭐ ${user.starsCurrency ?? 0} зв.`,
     };
   }
@@ -882,14 +1075,15 @@ export function processBotTextMessage(params: {
       };
     }
 
-    const nextOwned = { ...user.ownedCounts };
+    const checkpointed = checkpointBotUserIncome(user, allCards, now, resetEpoch);
+    const nextOwned = { ...checkpointed.ownedCounts };
     const nextQty = Math.max(0, (nextOwned[matchedCard.id] ?? 0) - 1);
     if (nextQty > 0) nextOwned[matchedCard.id] = nextQty;
     else delete nextOwned[matchedCard.id];
 
-    const nextSerials = removeOneSerial(user.ownedSerials, matchedCard.id, check.serialNumber);
+    const nextSerials = removeOneSerial(checkpointed.ownedSerials, matchedCard.id, check.serialNumber);
     const listings = [...(marketListings ?? [])];
-    const sellerName = user.username ? `@${user.username}` : user.firstName;
+    const sellerName = checkpointed.username ? `@${checkpointed.username}` : checkpointed.firstName;
     const newListing: MarketListing = {
       id: `m-${now.toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
       shortCode: nextShortCode(listings),
@@ -897,7 +1091,7 @@ export function processBotTextMessage(params: {
       cardName: matchedCard.name,
       stars: matchedCard.stars,
       ...(check.serialNumber !== undefined ? { serialNumber: check.serialNumber } : {}),
-      sellerId: `tg:${user.telegramId}`,
+      sellerId: `tg:${checkpointed.telegramId}`,
       sellerName,
       price: check.price,
       createdAt: now,
@@ -906,7 +1100,7 @@ export function processBotTextMessage(params: {
     listings.unshift(newListing);
 
     user = {
-      ...user,
+      ...checkpointed,
       ownedCounts: nextOwned,
       ownedSerials: nextSerials,
     };
@@ -1000,13 +1194,14 @@ export function processBotTextMessage(params: {
     const nextListings = (marketListings ?? []).map((l) =>
       l.id === target.id ? { ...l, status: 'cancelled' as const } : l
     );
+    const checkpointed = checkpointBotUserIncome(user, allCards, now, resetEpoch);
     const nextOwned = {
-      ...user.ownedCounts,
-      [target.cardId]: (user.ownedCounts[target.cardId] ?? 0) + 1,
+      ...checkpointed.ownedCounts,
+      [target.cardId]: (checkpointed.ownedCounts[target.cardId] ?? 0) + 1,
     };
-    const nextSerials = addSerial(user.ownedSerials, target.cardId, target.serialNumber);
+    const nextSerials = addSerial(checkpointed.ownedSerials, target.cardId, target.serialNumber);
     user = {
-      ...user,
+      ...checkpointed,
       ownedCounts: nextOwned,
       ownedSerials: nextSerials,
     };
@@ -1131,16 +1326,17 @@ export function processBotTextMessage(params: {
       workingMinted[card.id] = serialNumber;
     }
 
+    const checkpointed = checkpointBotUserIncome(user, allCards, now, resetEpoch);
     const nextOwned = {
-      ...user.ownedCounts,
-      [card.id]: (user.ownedCounts[card.id] ?? 0) + 1,
+      ...checkpointed.ownedCounts,
+      [card.id]: (checkpointed.ownedCounts[card.id] ?? 0) + 1,
     };
-    const nextSerials = addSerial(user.ownedSerials, card.id, serialNumber);
+    const nextSerials = addSerial(checkpointed.ownedSerials, card.id, serialNumber);
     user = {
-      ...user,
+      ...checkpointed,
       ownedCounts: nextOwned,
       ownedSerials: nextSerials,
-      lastFarmClaimAt: incomePerSecond === 0 ? now : user.lastFarmClaimAt,
+      lastFarmClaimAt: incomePerSecond === 0 ? now : checkpointed.lastFarmClaimAt,
     };
     const serialTag =
       typeof serialNumber === 'number'
@@ -1174,7 +1370,7 @@ export function processBotTextMessage(params: {
       `• /pull5 — открыть 5 карт (450 кр.)\n` +
       `• /cards — список ваших карт\n` +
       `• /farm — собрать накопленный фарм\n` +
-      `• /shop — магазин (карта Епик 5★ за 10 зв. или 85 000 кр.)\n` +
+      `• /shop — магазин (карта Епик 5★ за 10 зв. или 25 000 кр.)\n` +
       `• /market — рынок игроков (карты от 4★)\n` +
       `• /sell <название> <цена> — продать карту 4★+\n` +
       `• /promo <код> — активировать промокод\n` +
@@ -1190,16 +1386,18 @@ export function processBotShopPurchase(params: {
   currency: 'stars' | 'credits';
   allCards: CardDefinition[];
   now?: number;
+  resetEpoch?: number;
 }): { ok: boolean; text: string; user: BotUserRecord; card?: CardDefinition } {
-  const { existingUser, identity, currency, allCards, now = Date.now() } = params;
-  const baseUser: BotUserRecord = existingUser
+  const { existingUser, identity, currency, allCards, now = Date.now(), resetEpoch } = params;
+  const rawBaseUser: BotUserRecord = existingUser
     ? {
         ...existingUser,
         username: (identity.username ?? existingUser.username).trim().slice(0, 64),
         firstName: (identity.firstName ?? existingUser.firstName).trim().slice(0, 64) || 'Игрок',
         lastName: (identity.lastName ?? existingUser.lastName).trim().slice(0, 64),
       }
-    : createNewBotUser(identity, now);
+    : createNewBotUser(identity, now, resetEpoch ?? 0);
+  const baseUser = sanitizeUserResetEpoch(rawBaseUser, now, resetEpoch);
 
   const epikCard =
     allCards.find((c) => c.id === SHOP_EPIK_CARD_ID) ??
@@ -1234,18 +1432,19 @@ export function processBotShopPurchase(params: {
       card: epikCard,
       text:
         `⚠️ Недостаточно кредитов для покупки «${epikCard.name}».\n` +
-        `Нужно: 85 000 кр., у тебя: ${currentCredits} кр.`,
+        `Нужно: 25 000 кр., у тебя: ${currentCredits} кр.`,
     };
   }
 
   const prevIncome = calculateTotalIncomePerSecond(allCards, baseUser.ownedCounts);
+  const checkpointed = checkpointBotUserIncome(baseUser, allCards, now, resetEpoch);
   const nextOwned = {
-    ...baseUser.ownedCounts,
-    [epikCard.id]: (baseUser.ownedCounts[epikCard.id] ?? 0) + 1,
+    ...checkpointed.ownedCounts,
+    [epikCard.id]: (checkpointed.ownedCounts[epikCard.id] ?? 0) + 1,
   };
 
   const updatedUser: BotUserRecord = {
-    ...baseUser,
+    ...checkpointed,
     lastActiveAt: now,
     lastCommand: `shop_buy:${currency}`,
     starsCurrency:
@@ -1253,11 +1452,11 @@ export function processBotShopPurchase(params: {
     credits:
       currency === 'credits' ? Math.max(0, currentCredits - SHOP_EPIK_COST_CREDITS) : currentCredits,
     ownedCounts: nextOwned,
-    lastFarmClaimAt: prevIncome === 0 ? now : baseUser.lastFarmClaimAt,
+    lastFarmClaimAt: prevIncome === 0 ? now : checkpointed.lastFarmClaimAt,
   };
 
   const nextIncome = calculateTotalIncomePerSecond(allCards, updatedUser.ownedCounts);
-  const paidText = currency === 'stars' ? `⭐ ${SHOP_EPIK_COST_STARS} звёзд` : '💰 85 000 кр.';
+  const paidText = currency === 'stars' ? `⭐ ${SHOP_EPIK_COST_STARS} звёзд` : '💰 25 000 кр.';
   const qty = updatedUser.ownedCounts[epikCard.id] ?? 1;
 
   return {
@@ -1373,19 +1572,20 @@ export function processBotMarketPurchase(params: {
   }
 
   const prevIncome = calculateTotalIncomePerSecond(allCards, buyer.ownedCounts);
+  const checkpointedBuyer = checkpointBotUserIncome(buyer, allCards, now);
   const nextBuyerOwned = {
-    ...buyer.ownedCounts,
-    [listing.cardId]: (buyer.ownedCounts[listing.cardId] ?? 0) + 1,
+    ...checkpointedBuyer.ownedCounts,
+    [listing.cardId]: (checkpointedBuyer.ownedCounts[listing.cardId] ?? 0) + 1,
   };
-  const nextBuyerSerials = addSerial(buyer.ownedSerials, listing.cardId, listing.serialNumber);
+  const nextBuyerSerials = addSerial(checkpointedBuyer.ownedSerials, listing.cardId, listing.serialNumber);
 
   const updatedBuyer: BotUserRecord = {
-    ...buyer,
-    credits: Math.max(0, buyer.credits - listing.price),
+    ...checkpointedBuyer,
+    credits: Math.max(0, checkpointedBuyer.credits - listing.price),
     ownedCounts: nextBuyerOwned,
     ownedSerials: nextBuyerSerials,
     lastActiveAt: now,
-    lastFarmClaimAt: prevIncome === 0 ? now : buyer.lastFarmClaimAt,
+    lastFarmClaimAt: prevIncome === 0 ? now : checkpointedBuyer.lastFarmClaimAt,
   };
 
   const buyerName = buyer.username ? `@${buyer.username}` : buyer.firstName;

@@ -5,6 +5,7 @@ import { eq } from 'drizzle-orm';
 import type { CardDefinition, MarketListing, PromoCodeRecord } from '../src/types/gacha.ts';
 import type { BotUserRecord } from '../src/logic/telegramBotEngine.ts';
 import type { TwentyOneMatchRecord, TwentyOneProfile } from '../src/logic/twentyOneEngine.ts';
+import { INITIAL_RATING } from '../src/logic/twentyOneEngine.ts';
 import { db, isSqlConfigured } from '../src/db/index.ts';
 import { botStoreState } from '../src/db/schema.ts';
 
@@ -85,6 +86,10 @@ function normalizeStore(raw: unknown): PersistedBotStore {
     return createEmptyStore();
   }
   const parsed = raw as Partial<PersistedBotStore>;
+  const storeResetEpoch =
+    typeof parsed.resetEpoch === 'number' && Number.isFinite(parsed.resetEpoch)
+      ? parsed.resetEpoch
+      : 0;
   const rawUsers = parsed.users && typeof parsed.users === 'object' ? parsed.users : {};
   const normalizedUsers: Record<string, BotUserRecord> = {};
   const readNow = Date.now();
@@ -100,12 +105,24 @@ function normalizeStore(raw: unknown): PersistedBotStore {
           }
         }
       }
-      const safeLastFarmClaimAt =
-        typeof rawUser.lastFarmClaimAt === 'number' &&
-        Number.isFinite(rawUser.lastFarmClaimAt) &&
-        rawUser.lastFarmClaimAt > 0
-          ? Math.min(rawUser.lastFarmClaimAt, readNow)
-          : readNow;
+      const userEpoch =
+        typeof rawUser.resetEpoch === 'number' && Number.isFinite(rawUser.resetEpoch)
+          ? rawUser.resetEpoch
+          : 0;
+      const staleFromReset = storeResetEpoch > 0 && userEpoch < storeResetEpoch;
+      const safeLastFarmClaimAt = staleFromReset
+        ? readNow
+        : typeof rawUser.lastFarmClaimAt === 'number' &&
+          Number.isFinite(rawUser.lastFarmClaimAt) &&
+          rawUser.lastFarmClaimAt > 0
+        ? Math.min(rawUser.lastFarmClaimAt, readNow)
+        : readNow;
+      const safePendingFarm = staleFromReset
+        ? 0
+        : typeof rawUser.pendingFarmCredits === 'number' &&
+          Number.isFinite(rawUser.pendingFarmCredits)
+        ? Math.max(0, Math.floor(rawUser.pendingFarmCredits))
+        : 0;
       normalizedUsers[id] = {
         ...user,
         credits:
@@ -117,11 +134,54 @@ function normalizeStore(raw: unknown): PersistedBotStore {
             ? Math.max(0, Math.floor(rawUser.starsCurrency))
             : 0,
         lastFarmClaimAt: safeLastFarmClaimAt,
+        pendingFarmCredits: safePendingFarm,
+        resetEpoch: staleFromReset ? storeResetEpoch : userEpoch,
         ownedCounts: normalizedOwned,
         ownedSerials: rawSerials && typeof rawSerials === 'object' ? rawSerials : {},
       };
     }
   }
+  const normalizedProfiles: Record<string, TwentyOneProfile> =
+    parsed.twentyOneProfiles && typeof parsed.twentyOneProfiles === 'object'
+      ? parsed.twentyOneProfiles
+      : {};
+
+  // Reconcile 21 profiles <-> bot user records (fixes Bug #3 where existing TG users had undefined rating)
+  for (const [profileKey, profile] of Object.entries(normalizedProfiles)) {
+    if (!profile || typeof profile !== 'object') continue;
+    const pid = typeof profile.playerId === 'string' ? profile.playerId : profileKey;
+    if (!pid.startsWith('tg:')) continue;
+    const tgId = pid.slice(3);
+    const user = normalizedUsers[tgId];
+    if (!user) continue;
+    const pPlayed =
+      Math.max(0, Math.floor(profile.wins ?? 0)) +
+      Math.max(0, Math.floor(profile.losses ?? 0)) +
+      Math.max(0, Math.floor(profile.draws ?? 0));
+    const uPlayed =
+      Math.max(0, Math.floor(user.twentyOneWins ?? 0)) +
+      Math.max(0, Math.floor(user.twentyOneLosses ?? 0)) +
+      Math.max(0, Math.floor(user.twentyOneDraws ?? 0));
+    if (pPlayed > uPlayed || (typeof user.rating !== 'number' && typeof profile.rating === 'number')) {
+      user.rating = Math.max(0, Math.floor(profile.rating ?? INITIAL_RATING));
+      user.twentyOneWins = Math.max(0, Math.floor(profile.wins ?? 0));
+      user.twentyOneLosses = Math.max(0, Math.floor(profile.losses ?? 0));
+      user.twentyOneDraws = Math.max(0, Math.floor(profile.draws ?? 0));
+      user.twentyOneStreak = Math.max(0, Math.floor(profile.streak ?? 0));
+      user.twentyOneBestStreak = Math.max(0, Math.floor(profile.bestStreak ?? 0));
+    } else if (uPlayed > pPlayed) {
+      normalizedProfiles[profileKey] = {
+        ...profile,
+        rating: Math.max(0, Math.floor(user.rating ?? INITIAL_RATING)),
+        wins: Math.max(0, Math.floor(user.twentyOneWins ?? 0)),
+        losses: Math.max(0, Math.floor(user.twentyOneLosses ?? 0)),
+        draws: Math.max(0, Math.floor(user.twentyOneDraws ?? 0)),
+        streak: Math.max(0, Math.floor(user.twentyOneStreak ?? 0)),
+        bestStreak: Math.max(0, Math.floor(user.twentyOneBestStreak ?? 0)),
+      };
+    }
+  }
+
   return {
     users: normalizedUsers,
     customCards: Array.isArray(parsed.customCards) ? parsed.customCards : [],
@@ -139,11 +199,8 @@ function normalizeStore(raw: unknown): PersistedBotStore {
       typeof parsed.totalMessagesProcessed === 'number' ? parsed.totalMessagesProcessed : 0,
     lastUpdateId: typeof parsed.lastUpdateId === 'number' ? parsed.lastUpdateId : 0,
     lastPollAt: typeof parsed.lastPollAt === 'number' ? parsed.lastPollAt : null,
-    resetEpoch: typeof parsed.resetEpoch === 'number' ? parsed.resetEpoch : 0,
-    twentyOneProfiles:
-      parsed.twentyOneProfiles && typeof parsed.twentyOneProfiles === 'object'
-        ? parsed.twentyOneProfiles
-        : {},
+    resetEpoch: storeResetEpoch,
+    twentyOneProfiles: normalizedProfiles,
     twentyOneMatches:
       parsed.twentyOneMatches && typeof parsed.twentyOneMatches === 'object'
         ? parsed.twentyOneMatches

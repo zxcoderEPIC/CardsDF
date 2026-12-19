@@ -6,19 +6,63 @@ import path from 'node:path';
 import express from 'express';
 import { STARTER_CARDS } from './src/catalog/starterCards.ts';
 import {
+  PITY_THRESHOLD,
+  PULL_COST_FIVE,
+  PULL_COST_SINGLE,
   calculateTotalIncomePerSecond,
+  isCardSoldOut,
+  performGachaPull,
   validateNewCardInput,
 } from './src/logic/gachaEngine.ts';
 import {
+  CARDSDF_COOLDOWN_MS,
+  PULL5_COOLDOWN_MS,
+  FARM_COOLDOWN_MS,
+  SHOP_EPIK_CARD_ID,
+  accrueBotUserIncome,
   buildBotCardInspection,
+  checkpointBotUserIncome,
   createNewBotUser,
   getGroupWelcomeText,
+  getPendingFarmPreview,
   processBotMarketCancel,
   processBotMarketPurchase,
   processBotShopPurchase,
   processBotTextMessage,
+  processDailyClaim,
+  sanitizeUserResetEpoch,
+  type BotUserRecord,
   type TelegramIdentity,
 } from './src/logic/telegramBotEngine.ts';
+import {
+  buildAdminHomeRich,
+  buildAdminPromosRich,
+  buildAdminResetConfirmRich,
+  buildAdminUsersRich,
+  buildCardInspectRich,
+  buildCardListRich,
+  buildDailyRich,
+  buildFarmRich,
+  buildGuestWelcomeRich,
+  buildHelpRich,
+  buildHomeMenuRich,
+  buildLeaderboardRich,
+  buildMarketRich,
+  buildMultiPullRich,
+  buildNoticeRich,
+  buildProfileRich,
+  buildShopRich,
+  buildSinglePullRich,
+  btn,
+  extractLegacyInlineKeyboard,
+  fmtCredits,
+  fmtIncome,
+  fmtStars,
+  fmtUserLabel,
+  formatPlainFallback,
+  starsStr,
+  type InputRichMessage,
+} from './server/telegramRich.ts';
 import {
   addSerial,
   nextShortCode,
@@ -34,7 +78,9 @@ import {
   buildLeaderboard,
   formatBotLeaderboardText,
   getLeaderboardInlineKeyboard,
+  mergeUsersWithTwentyOneProfiles,
   normalizeLeaderboardMetric,
+  type LeaderboardMetric,
 } from './src/logic/leaderboardEngine.ts';
 import type {
   CardDefinition,
@@ -55,6 +101,7 @@ import {
   INITIAL_RATING,
   applyMatchResultToProfile,
   buildShuffledDeckIds,
+  calculateCreditReward,
   calculateRatingDelta,
   drawNextCardId,
   normalizeTwentyOneDifficulty,
@@ -65,19 +112,28 @@ import {
   type TwentyOneProfile,
 } from './src/logic/twentyOneEngine.ts';
 
+interface TelegramApiUser {
+  id: number;
+  is_bot?: boolean;
+  first_name?: string;
+  last_name?: string;
+  username?: string;
+}
+
 interface TelegramApiMessage {
   message_id: number;
   text?: string;
-  chat: {
+  chat?: {
     id: number;
     type: string;
   };
-  from?: {
+  from?: TelegramApiUser;
+  guest_query_id?: string;
+  guest_bot_caller_user?: TelegramApiUser;
+  guest_bot_caller_chat?: {
     id: number;
-    is_bot?: boolean;
-    first_name?: string;
-    last_name?: string;
-    username?: string;
+    type: string;
+    title?: string;
   };
   new_chat_members?: Array<{
     id: number;
@@ -85,6 +141,14 @@ interface TelegramApiMessage {
     first_name?: string;
     username?: string;
   }>;
+}
+
+interface TelegramApiInlineQuery {
+  id: string;
+  from: TelegramApiUser;
+  query: string;
+  offset?: string;
+  chat_type?: string;
 }
 
 interface TelegramApiChatMemberUpdated {
@@ -112,13 +176,7 @@ interface TelegramApiChatMemberUpdated {
 
 interface TelegramApiCallbackQuery {
   id: string;
-  from: {
-    id: number;
-    is_bot?: boolean;
-    first_name?: string;
-    last_name?: string;
-    username?: string;
-  };
+  from: TelegramApiUser;
   message?: {
     message_id: number;
     chat: {
@@ -126,12 +184,21 @@ interface TelegramApiCallbackQuery {
       type: string;
     };
   };
+  inline_message_id?: string;
   data?: string;
 }
 
 interface TelegramApiUpdate {
   update_id: number;
   message?: TelegramApiMessage;
+  guest_message?: TelegramApiMessage;
+  inline_query?: TelegramApiInlineQuery;
+  chosen_inline_result?: {
+    result_id: string;
+    from: TelegramApiUser;
+    query: string;
+    inline_message_id?: string;
+  };
   callback_query?: TelegramApiCallbackQuery;
   my_chat_member?: TelegramApiChatMemberUpdated;
 }
@@ -332,6 +399,8 @@ interface BotRuntimeState {
   online: boolean;
   botUsername: string;
   botUserId: number | null;
+  inlineEnabled: boolean;
+  guestEnabled: boolean;
   lastError: string | null;
   lastPollAt: number | null;
 }
@@ -341,11 +410,117 @@ const botRuntime: BotRuntimeState = {
   online: false,
   botUsername: BOT_USERNAME,
   botUserId: null,
+  inlineEnabled: false,
+  guestEnabled: false,
   lastError: null,
   lastPollAt: null,
 };
 
 const cardPhotoFileIdCache = new Map<string, string>();
+const userActionQueues = new Map<string, Promise<void>>();
+const consumedPullNonces = new Map<string, number>();
+const adminPromptSessions = new Map<string, { mode: 'grant' | 'promo'; expiresAt: number }>();
+
+function enqueueUserAction(userId: string, fn: () => Promise<void>): Promise<void> {
+  const key = userId || 'anon';
+  const prev = userActionQueues.get(key) ?? Promise.resolve();
+  const next = prev.then(fn, fn).finally(() => {
+    if (userActionQueues.get(key) === next) {
+      userActionQueues.delete(key);
+    }
+  });
+  userActionQueues.set(key, next);
+  return next;
+}
+
+function claimPullNonce(nonce: string | undefined): boolean {
+  if (!nonce) return true;
+  const now = Date.now();
+  if (consumedPullNonces.size > 1500) {
+    for (const [k, exp] of consumedPullNonces.entries()) {
+      if (exp <= now) consumedPullNonces.delete(k);
+    }
+  }
+  if (consumedPullNonces.has(nonce)) return false;
+  consumedPullNonces.set(nonce, now + 30 * 60 * 1000);
+  return true;
+}
+
+function makePullNonce(): string {
+  return crypto.randomBytes(4).toString('hex');
+}
+
+function isBotAdminIdentity(
+  identity: { telegramId: string; username?: string },
+  userRecord?: BotUserRecord
+): boolean {
+  if (ADMIN_TELEGRAM_IDS.has(String(identity.telegramId))) return true;
+  const uname = (identity.username || userRecord?.username || '').trim().toLowerCase();
+  if (ADMIN_USERNAME && uname === ADMIN_USERNAME) return true;
+  if (userRecord?.isAdminUnlocked === true) return true;
+  return false;
+}
+
+function hydrateUserWithTwentyOne(
+  store: { users: Record<string, BotUserRecord>; twentyOneProfiles: Record<string, TwentyOneProfile>; resetEpoch: number },
+  tgId: string,
+  identity: TelegramIdentity
+): BotUserRecord {
+  const now = Date.now();
+  const existing = store.users[tgId];
+  let user: BotUserRecord = existing
+    ? {
+        ...existing,
+        username: (identity.username ?? existing.username).trim().slice(0, 64),
+        firstName: (identity.firstName ?? existing.firstName).trim().slice(0, 64) || 'Игрок',
+        lastName: (identity.lastName ?? existing.lastName).trim().slice(0, 64),
+        ownedSerials: existing.ownedSerials ?? {},
+      }
+    : createNewBotUser(identity, now, store.resetEpoch ?? 0);
+
+  user = sanitizeUserResetEpoch(user, now, store.resetEpoch ?? 0);
+
+  const profile = store.twentyOneProfiles?.[`tg:${tgId}`];
+  if (profile) {
+    const pPlayed = (profile.wins ?? 0) + (profile.losses ?? 0) + (profile.draws ?? 0);
+    const uPlayed = (user.twentyOneWins ?? 0) + (user.twentyOneLosses ?? 0) + (user.twentyOneDraws ?? 0);
+    if (pPlayed > uPlayed || typeof user.rating !== 'number') {
+      user.rating = Math.max(0, Math.floor(profile.rating ?? INITIAL_RATING));
+      user.twentyOneWins = Math.max(0, Math.floor(profile.wins ?? 0));
+      user.twentyOneLosses = Math.max(0, Math.floor(profile.losses ?? 0));
+      user.twentyOneDraws = Math.max(0, Math.floor(profile.draws ?? 0));
+      user.twentyOneStreak = Math.max(0, Math.floor(profile.streak ?? 0));
+      user.twentyOneBestStreak = Math.max(0, Math.floor(profile.bestStreak ?? 0));
+    }
+  }
+  return user;
+}
+
+function getMergedUsers(
+  store: { users: Record<string, BotUserRecord>; twentyOneProfiles: Record<string, TwentyOneProfile> }
+): BotUserRecord[] {
+  return mergeUsersWithTwentyOneProfiles(Object.values(store.users), store.twentyOneProfiles);
+}
+
+function toTelegramIdentity(u: TelegramApiUser): TelegramIdentity {
+  return {
+    telegramId: String(u.id),
+    username: u.username,
+    firstName: u.first_name,
+    lastName: u.last_name,
+  };
+}
+
+function resolvePublicAssetUrl(imageUrl: string): string | null {
+  const base = getPublicAppUrl();
+  if (!base) return null;
+  if (!imageUrl.startsWith('/assets/')) return null;
+  try {
+    return new URL(imageUrl, base).toString();
+  } catch {
+    return null;
+  }
+}
 
 const recentGroupWelcomes = new Map<number, number>();
 const processedUpdateIds = new Map<number, number>();
@@ -379,16 +554,21 @@ function claimMessageKey(key: string): boolean {
   return true;
 }
 
-async function sendGroupWelcomeIfNeeded(token: string, chatId: number): Promise<void> {
+async function syncGroupWelcomeOrSend(token: string, chatId: number): Promise<void> {
   const now = Date.now();
   const lastSent = recentGroupWelcomes.get(chatId) ?? 0;
   if (now - lastSent < 15_000) return;
   recentGroupWelcomes.set(chatId, now);
 
-  await callTelegramApi(token, 'sendMessage', {
-    chat_id: chatId,
-    text: getGroupWelcomeText(),
-  });
+  await sendRichOrFallback(
+    token,
+    chatId,
+    buildGuestWelcomeRich(botRuntime.botUsername, getPublicAppUrl())
+  );
+}
+
+async function sendGroupWelcomeIfNeeded(token: string, chatId: number): Promise<void> {
+  return syncGroupWelcomeOrSend(token, chatId);
 }
 
 async function callTelegramApi<T>(
@@ -499,6 +679,1439 @@ async function resolveCardImageBuffer(
   return null;
 }
 
+async function callTelegramApiMultipart<T>(
+  token: string,
+  method: string,
+  payload: Record<string, unknown>,
+  fileField?: { name: string; buffer: Buffer; mime: string; filename: string }
+): Promise<{ ok: boolean; result?: T; description?: string; errorCode?: number }> {
+  const form = new FormData();
+  for (const [k, v] of Object.entries(payload)) {
+    if (v === undefined || v === null) continue;
+    if (typeof v === 'object') {
+      form.append(k, JSON.stringify(v));
+    } else {
+      form.append(k, String(v));
+    }
+  }
+  if (fileField) {
+    form.append(
+      fileField.name,
+      new Blob([new Uint8Array(fileField.buffer)], { type: fileField.mime }),
+      fileField.filename
+    );
+  }
+  const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+    method: 'POST',
+    body: form,
+  });
+  const data = (await response.json()) as {
+    ok: boolean;
+    result?: T;
+    description?: string;
+    error_code?: number;
+  };
+  return {
+    ok: Boolean(response.ok && data.ok),
+    result: data.result,
+    description: data.description,
+    errorCode: data.error_code ?? response.status,
+  };
+}
+
+function extractFileIdFromRichResult(res: unknown): string | undefined {
+  if (!res || typeof res !== 'object') return undefined;
+  const obj = res as {
+    photo?: Array<{ file_id?: string }>;
+    rich_message?: { blocks?: Array<{ type?: string; photo?: { file_id?: string } | Array<{ file_id?: string }> }> };
+  };
+  if (Array.isArray(obj.photo) && obj.photo.length > 0) {
+    return obj.photo[obj.photo.length - 1]?.file_id;
+  }
+  if (Array.isArray(obj.rich_message?.blocks)) {
+    for (const block of obj.rich_message.blocks) {
+      if (block.type === 'photo') {
+        if (Array.isArray(block.photo) && block.photo.length > 0) {
+          return block.photo[block.photo.length - 1]?.file_id;
+        }
+        if (block.photo && typeof block.photo === 'object' && 'file_id' in block.photo) {
+          return (block.photo as { file_id?: string }).file_id;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+async function ensureCardPhotoFileId(token: string, card: CardDefinition): Promise<string | undefined> {
+  const cached = cardPhotoFileIdCache.get(card.imageUrl);
+  if (cached) return cached;
+  return undefined;
+}
+
+async function sendRichOrFallback(
+  token: string,
+  chatId: number,
+  rich: InputRichMessage,
+  opts?: {
+    replyToMessageId?: number;
+    editMessageId?: number;
+    cardForPhoto?: CardDefinition;
+    attachFile?: { buffer: Buffer; mime: string; filename: string };
+    removeReplyKeyboard?: boolean;
+  }
+): Promise<number | null> {
+  const editMsgId = opts?.editMessageId;
+  const attach = opts?.attachFile;
+
+  const trySend = async (method: 'sendRichMessage' | 'editMessageText'): Promise<{ ok: boolean; msgId: number | null; desc: string; result?: unknown }> => {
+    const payload: Record<string, unknown> =
+      method === 'editMessageText'
+        ? { chat_id: chatId, message_id: editMsgId, rich_message: rich }
+        : {
+            chat_id: chatId,
+            rich_message: rich,
+            ...(opts?.replyToMessageId ? { reply_to_message_id: opts.replyToMessageId } : {}),
+          };
+
+    try {
+      if (attach) {
+        const res = await callTelegramApiMultipart<{ message_id?: number }>(token, method, payload, {
+          name: 'card_img',
+          buffer: attach.buffer,
+          mime: attach.mime,
+          filename: attach.filename,
+        });
+        return {
+          ok: res.ok,
+          msgId: typeof res.result?.message_id === 'number' ? res.result.message_id : null,
+          desc: res.description ?? '',
+          result: res.result,
+        };
+      }
+      const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = (await response.json()) as {
+        ok: boolean;
+        result?: { message_id?: number };
+        description?: string;
+      };
+      return {
+        ok: Boolean(response.ok && data.ok),
+        msgId: typeof data.result?.message_id === 'number' ? data.result.message_id : null,
+        desc: data.description ?? '',
+        result: data.result,
+      };
+    } catch (err) {
+      return { ok: false, msgId: null, desc: err instanceof Error ? err.message : '' };
+    }
+  };
+
+  if (editMsgId) {
+    const edited = await trySend('editMessageText');
+    if (edited.ok) {
+      if (opts?.cardForPhoto) {
+        const fid = extractFileIdFromRichResult(edited.result);
+        if (fid) cardPhotoFileIdCache.set(opts.cardForPhoto.imageUrl, fid);
+      }
+      return edited.msgId ?? editMsgId;
+    }
+    if (/not modified/i.test(edited.desc)) {
+      return editMsgId;
+    }
+    // Fall through to sending a fresh RichMessage if editing failed (e.g. photo -> rich or deleted msg)
+  }
+
+  const sent = await trySend('sendRichMessage');
+  if (sent.ok) {
+    if (opts?.cardForPhoto) {
+      const fid = extractFileIdFromRichResult(sent.result);
+      if (fid) cardPhotoFileIdCache.set(opts.cardForPhoto.imageUrl, fid);
+    }
+    if (editMsgId && sent.msgId && sent.msgId !== editMsgId) {
+      callTelegramApi(token, 'deleteMessage', { chat_id: chatId, message_id: editMsgId }).catch(() => undefined);
+    }
+    return sent.msgId;
+  }
+
+  // Fallback to classic Telegram API so users never get silence if a rich block is rejected
+  console.warn('[telegramRich] RichMessage rejected, falling back:', sent.desc);
+  const plainText = formatPlainFallback(rich);
+  const legacyKb = extractLegacyInlineKeyboard(rich);
+  const replyMarkup =
+    legacyKb.length > 0
+      ? { inline_keyboard: legacyKb }
+      : opts?.removeReplyKeyboard
+      ? { remove_keyboard: true }
+      : undefined;
+
+  if (opts?.cardForPhoto) {
+    await sendTelegramCardPhoto(
+      token,
+      chatId,
+      opts.cardForPhoto,
+      plainText.slice(0, 1000),
+      replyMarkup,
+      opts?.replyToMessageId
+    );
+    return null;
+  }
+  const msg = await callTelegramApi<{ message_id?: number }>(token, 'sendMessage', {
+    chat_id: chatId,
+    text: plainText,
+    ...(opts?.replyToMessageId ? { reply_to_message_id: opts.replyToMessageId } : {}),
+    ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+  });
+  return typeof msg.message_id === 'number' ? msg.message_id : null;
+}
+
+async function editInlineRichOrFallback(
+  token: string,
+  inlineMessageId: string,
+  rich: InputRichMessage
+): Promise<void> {
+  try {
+    const response = await fetch(`https://api.telegram.org/bot${token}/editMessageText`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        inline_message_id: inlineMessageId,
+        rich_message: rich,
+      }),
+    });
+    const data = (await response.json()) as { ok: boolean; description?: string };
+    if (response.ok && data.ok) return;
+    if (/not modified/i.test(data.description ?? '')) return;
+  } catch {
+    // Fallback below
+  }
+  const legacyKb = extractLegacyInlineKeyboard(rich);
+  await callTelegramApi(token, 'editMessageText', {
+    inline_message_id: inlineMessageId,
+    text: formatPlainFallback(rich),
+    ...(legacyKb.length > 0 ? { reply_markup: { inline_keyboard: legacyKb } } : {}),
+  }).catch(() => undefined);
+}
+
+async function prepareCardPhotoForRich(
+  card: CardDefinition,
+  allowAttach: boolean
+): Promise<{
+  media?: string;
+  attachFile?: { buffer: Buffer; mime: string; filename: string };
+}> {
+  const cached = cardPhotoFileIdCache.get(card.imageUrl);
+  if (cached) {
+    return { media: cached };
+  }
+  if (!allowAttach) return {};
+  const buf = await resolveCardImageBuffer(card.imageUrl);
+  if (!buf) return {};
+  return {
+    media: 'attach://card_img',
+    attachFile: buf,
+  };
+}
+
+async function executeUserPull(
+  store: Awaited<ReturnType<typeof readStore>>,
+  identity: TelegramIdentity,
+  count: 1 | 5,
+  now: number = Date.now()
+): Promise<
+  | {
+      ok: true;
+      user: BotUserRecord;
+      result: ReturnType<typeof performGachaPull>;
+      creditsBefore: number;
+      allCards: CardDefinition[];
+    }
+  | {
+      ok: false;
+      title: string;
+      body: string;
+      waitSec?: string;
+    }
+> {
+  const allCards = [...STARTER_CARDS, ...store.customCards];
+  const baseUser = hydrateUserWithTwentyOne(store, identity.telegramId, identity);
+  const cost = count === 5 ? PULL_COST_FIVE : PULL_COST_SINGLE;
+  const cooldownMs = count === 5 ? PULL5_COOLDOWN_MS : CARDSDF_COOLDOWN_MS;
+  const blockedUntil = Math.max(
+    baseUser.nextPullAllowedAt ?? 0,
+    (baseUser.lastGroupPullAt ?? 0) + CARDSDF_COOLDOWN_MS,
+    (baseUser.lastPullAt ?? 0) + CARDSDF_COOLDOWN_MS
+  );
+  if (now < blockedUntil) {
+    const waitSec = Math.max(0.1, (blockedUntil - now) / 1000).toFixed(1);
+    return {
+      ok: false,
+      title: '⏳ Подожди секунду',
+      body: `Не спамь открытиями! Можно снова через ${waitSec} сек.`,
+      waitSec,
+    };
+  }
+  if (baseUser.credits < cost) {
+    const farm = getPendingFarmPreview(baseUser, allCards, now, store.resetEpoch);
+    const farmHint =
+      farm.pendingCredits > 0
+        ? `\n💰 На ферме уже готово к сбору: +${fmtCredits(farm.pendingCredits)}!`
+        : '';
+    const bonusHint = baseUser.bonusClaimed ? '' : '\n🎁 Доступен разовый бонус +500 кр.!';
+    return {
+      ok: false,
+      title: '⚠️ Недостаточно кредитов',
+      body: `Нужно ${fmtCredits(cost)}, а у тебя ${fmtCredits(baseUser.credits)}.${farmHint}${bonusHint}`,
+    };
+  }
+
+  const workingMinted = { ...(store.limitedMinted ?? {}) };
+  const gachaPool = allCards.filter((c) => !c.isHiddenInGacha && !isCardSoldOut(c, workingMinted));
+  const result = performGachaPull({
+    pool: gachaPool,
+    count,
+    currentCredits: baseUser.credits,
+    ownedCounts: baseUser.ownedCounts,
+    pityCounter: baseUser.pityCounter,
+    limitedMinted: workingMinted,
+  });
+
+  // Checkpoint old-rate farm BEFORE changing ownedCounts (fixes Bug #1)
+  const checkpointed = checkpointBotUserIncome(baseUser, allCards, now, store.resetEpoch);
+  const prevIncome = calculateTotalIncomePerSecond(allCards, checkpointed.ownedCounts);
+  const creditsBefore = checkpointed.credits;
+  const creditsAfter = Math.max(0, creditsBefore - result.spentCredits + result.refundedCredits);
+  const nextOwned = { ...checkpointed.ownedCounts };
+  let nextSerials = { ...(checkpointed.ownedSerials ?? {}) };
+
+  for (const item of result.items) {
+    nextOwned[item.card.id] = (nextOwned[item.card.id] ?? 0) + 1;
+    if (typeof item.serialNumber === 'number') {
+      workingMinted[item.card.id] = Math.max(workingMinted[item.card.id] ?? 0, item.serialNumber);
+      nextSerials = addSerial(nextSerials, item.card.id, item.serialNumber);
+    }
+  }
+
+  const updatedUser: BotUserRecord = {
+    ...checkpointed,
+    credits: creditsAfter,
+    totalPulls: checkpointed.totalPulls + count,
+    pityCounter: result.newPityCounter,
+    ownedCounts: nextOwned,
+    ownedSerials: nextSerials,
+    lastActiveAt: now,
+    lastGroupPullAt: now,
+    lastPullAt: now,
+    nextPullAllowedAt: now + cooldownMs,
+    lastCommand: count === 5 ? '/pull5' : '/cardsdf',
+    lastFarmClaimAt: prevIncome === 0 ? now : checkpointed.lastFarmClaimAt,
+    commandCount: checkpointed.commandCount + 1,
+  };
+
+  store.users[identity.telegramId] = updatedUser;
+  store.limitedMinted = workingMinted;
+  store.totalMessagesProcessed += 1;
+
+  return { ok: true, user: updatedUser, result, creditsBefore, allCards };
+}
+
+async function registerBotSettingsAndCommands(token: string): Promise<{ inlineOk: boolean; guestOk: boolean; guestError?: string }> {
+  let inlineOk = botRuntime.inlineEnabled;
+  let guestOk = botRuntime.guestEnabled;
+  let guestError: string | undefined;
+
+  // 1. Enable inline mode separately so guest-mode requirements never block it
+  try {
+    await callTelegramApi(token, 'setMySettings', {
+      supports_inline_queries: true,
+      inline_query_placeholder: 'Карта, профиль, топ, рынок...',
+    });
+    inlineOk = true;
+  } catch (err) {
+    console.warn('[setMySettings inline] failed:', err instanceof Error ? err.message : err);
+  }
+
+  // 2. Try enabling guest mode (Telegram requires a Fragment username for bots)
+  try {
+    await callTelegramApi(token, 'setMySettings', {
+      supports_guest_queries: true,
+    });
+    guestOk = true;
+  } catch (err) {
+    guestError = err instanceof Error ? err.message : String(err);
+    guestOk = false;
+    console.warn('[setMySettings guest] not enabled:', guestError);
+  }
+
+  try {
+    const me = await callTelegramApi<{
+      id?: number;
+      username?: string;
+      supports_inline_queries?: boolean;
+      supports_guest_queries?: boolean;
+    }>(token, 'getMe');
+    if (typeof me.id === 'number') botRuntime.botUserId = me.id;
+    if (me.username) botRuntime.botUsername = me.username;
+    if (typeof me.supports_inline_queries === 'boolean') inlineOk = me.supports_inline_queries;
+    if (typeof me.supports_guest_queries === 'boolean') guestOk = me.supports_guest_queries;
+  } catch {
+    // ignore
+  }
+
+  botRuntime.inlineEnabled = inlineOk;
+  botRuntime.guestEnabled = guestOk;
+
+  const privateCommands = [
+    { command: 'start', description: 'Меню с кнопками и профиль' },
+    { command: 'daily', description: 'Ежедневный бонус +300–500 кр.' },
+    { command: 'cardsdf', description: 'Открыть 1 карту (100 кр.)' },
+    { command: 'balance', description: 'Профиль, доход и рейтинг 21' },
+    { command: 'farm', description: 'Собрать накопленный фарм' },
+    { command: 'cards', description: 'Мои открытые карты' },
+    { command: 'shop', description: 'Магазин (Епик 5★)' },
+    { command: 'market', description: 'Рынок игроков (4★+)' },
+    { command: 'top', description: 'Таблица лидеров' },
+    { command: 'help', description: 'Справка и режимы' },
+  ];
+  const groupCommands = [
+    { command: 'cardsdf', description: 'Открыть 1 карту (100 кр.)' },
+    { command: 'balance', description: 'Профиль и рейтинг 21' },
+    { command: 'farm', description: 'Собрать фарм' },
+    { command: 'top', description: 'Таблица лидеров' },
+    { command: 'market', description: 'Рынок (4★+)' },
+    { command: 'help', description: 'Помощь' },
+  ];
+  const adminCommands = [
+    ...privateCommands,
+    { command: 'admin', description: 'Админ-панель бота' },
+  ];
+
+  await callTelegramApi(token, 'setMyCommands', {
+    commands: privateCommands,
+    scope: { type: 'default' },
+  }).catch(() => undefined);
+  await callTelegramApi(token, 'setMyCommands', {
+    commands: groupCommands,
+    scope: { type: 'all_group_chats' },
+  }).catch(() => undefined);
+  for (const adminId of ADMIN_TELEGRAM_IDS) {
+    await callTelegramApi(token, 'setMyCommands', {
+      commands: adminCommands,
+      scope: { type: 'chat', chat_id: Number(adminId) },
+    }).catch(() => undefined);
+  }
+
+  return { inlineOk, guestOk, guestError };
+}
+
+async function buildAdminHomeScreenFromStore(): Promise<InputRichMessage> {
+  const store = await readStore();
+  const merged = getMergedUsers(store);
+  const allCards = [...STARTER_CARDS, ...store.customCards];
+  void allCards;
+  const users = Object.values(store.users);
+  return buildAdminHomeRich({
+    botUsername: botRuntime.botUsername,
+    inlineEnabled: botRuntime.inlineEnabled,
+    guestEnabled: botRuntime.guestEnabled,
+    publicAppUrl: getPublicAppUrl(),
+    usersCount: users.length,
+    totalCredits: users.reduce((s, u) => s + (u.credits ?? 0), 0),
+    totalStars: users.reduce((s, u) => s + (u.starsCurrency ?? 0), 0),
+    totalPulls: users.reduce((s, u) => s + (u.totalPulls ?? 0), 0),
+    promosCount: store.promoCodes.length,
+    activeListingsCount: store.marketListings.filter((l) => l.status === 'active').length,
+    twentyOneCount: merged.filter((u) => (u.twentyOneWins ?? 0) + (u.twentyOneLosses ?? 0) + (u.twentyOneDraws ?? 0) > 0).length,
+    lastPollAt: botRuntime.lastPollAt ?? store.lastPollAt,
+  });
+}
+
+async function handleAdminTextPrompt(
+  token: string,
+  chatId: number,
+  identity: TelegramIdentity,
+  rawText: string
+): Promise<boolean> {
+  const session = adminPromptSessions.get(identity.telegramId);
+  if (!session || session.expiresAt < Date.now()) {
+    adminPromptSessions.delete(identity.telegramId);
+    return false;
+  }
+  const trimmed = rawText.trim();
+  if (trimmed.toLowerCase() === 'отмена' || trimmed.toLowerCase() === '/cancel') {
+    adminPromptSessions.delete(identity.telegramId);
+    await sendRichOrFallback(token, chatId, await buildAdminHomeScreenFromStore());
+    return true;
+  }
+
+  if (session.mode === 'grant') {
+    // Format: "@username 1000" | "123456 1000" | "@username 10 stars"
+    const m = /^(@?[a-zA-Z0-9_]{3,64})\s+(\d+)(?:\s+(stars?|зв(?:ёзд|езд|ёзды|\.)?))?$/i.exec(trimmed);
+    if (!m) {
+      await sendRichOrFallback(
+        token,
+        chatId,
+        buildNoticeRich({
+          title: '💰 Выдача валюты',
+          body: 'Формат: @username 1000 (кредиты) или @username 10 зв\nЛибо напиши «отмена».',
+          buttons: [btn('🔙 Админка', { cb: 'adm:home' })],
+        })
+      );
+      return true;
+    }
+    const targetRef = m[1].replace(/^@/, '').toLowerCase();
+    const amount = Math.max(1, Math.min(10_000_000, Number(m[2])));
+    const isStars = Boolean(m[3]);
+    const res = await mutateStore((store) => {
+      const target =
+        store.users[targetRef] ??
+        Object.values(store.users).find((u) => u.username?.toLowerCase() === targetRef);
+      if (!target) return null;
+      if (isStars) {
+        target.starsCurrency = Math.max(0, (target.starsCurrency ?? 0) + amount);
+      } else {
+        target.credits = Math.max(0, target.credits + amount);
+      }
+      store.users[target.telegramId] = target;
+      return target;
+    });
+    adminPromptSessions.delete(identity.telegramId);
+    if (!res) {
+      await sendRichOrFallback(
+        token,
+        chatId,
+        buildNoticeRich({
+          title: '❌ Игрок не найден',
+          body: `Не нашёл игрока «${m[1]}» в базе бота.`,
+          buttons: [btn('🔄 Попробовать ещё', { cb: 'adm:grant' }), btn('🔙 Админка', { cb: 'adm:home' })],
+        })
+      );
+      return true;
+    }
+    await sendRichOrFallback(
+      token,
+      chatId,
+      buildNoticeRich({
+        title: '✅ Выдано!',
+        body: `Игрок: ${fmtUserLabel(res)}\nНачислено: +${isStars ? fmtStars(amount) : fmtCredits(amount)}\nНовый баланс: ${fmtCredits(res.credits)} · ${fmtStars(res.starsCurrency ?? 0)}`,
+        buttons: [btn('💰 Выдать ещё', { cb: 'adm:grant' }), btn('🔙 Админка', { cb: 'adm:home' })],
+      })
+    );
+    return true;
+  }
+
+  if (session.mode === 'promo') {
+    // Format: "CODE credits 1000 [maxUses]" | "CODE stars 5 [maxUses]" | "CODE card <название> [maxUses]"
+    const parts = trimmed.split(/\s+/);
+    if (parts.length < 3) {
+      await sendRichOrFallback(
+        token,
+        chatId,
+        buildNoticeRich({
+          title: '🎟 Создание промокода',
+          body: 'Формат:\n• BONUS1000 кредиты 1000 [лимит]\n• VIPSTARS звезды 5 [лимит]\n• GIFT карта Епик [лимит]\nИли «отмена».',
+          buttons: [btn('🔙 Промокоды', { cb: 'adm:promos:0' })],
+        })
+      );
+      return true;
+    }
+    const rawCode = parts[0];
+    const kindRaw = parts[1].toLowerCase();
+    const rewardType: PromoRewardType =
+      kindRaw.startsWith('зв') || kindRaw.startsWith('star')
+        ? 'stars'
+        : kindRaw.startsWith('карт') || kindRaw.startsWith('card')
+        ? 'card'
+        : 'credits';
+    const createdBy = identity.username ? `@${identity.username}` : identity.firstName || 'admin';
+    const outcome = await mutateStore((store) => {
+      const allCards = [...STARTER_CARDS, ...store.customCards];
+      let creditsAmount: number | undefined;
+      let starsAmount: number | undefined;
+      let cardId: string | undefined;
+      let maxUses: number | null = null;
+      if (rewardType === 'card') {
+        const last = parts[parts.length - 1];
+        let nameParts = parts.slice(2);
+        if (nameParts.length > 1 && /^\d+$/.test(last)) {
+          maxUses = Number(last);
+          nameParts = nameParts.slice(0, -1);
+        }
+        const q = nameParts.join(' ').trim().toLowerCase();
+        const card =
+          allCards.find((c) => c.name.trim().toLowerCase() === q) ??
+          allCards.find((c) => c.name.toLowerCase().includes(q));
+        cardId = card?.id;
+      } else {
+        const amount = Number(parts[2]);
+        if (rewardType === 'stars') starsAmount = amount;
+        else creditsAmount = amount;
+        if (parts[3] && /^\d+$/.test(parts[3])) {
+          maxUses = Number(parts[3]);
+        }
+      }
+      const validation = validateNewPromoInput({
+        code: rawCode,
+        rewardType,
+        creditsAmount,
+        starsAmount,
+        cardId,
+        allCards,
+        maxUses,
+        expiresAt: null,
+      });
+      if (!validation.valid) {
+        return { ok: false as const, error: validation.error || 'Некорректный промокод.' };
+      }
+      if (store.promoCodes.some((p) => normalizePromoCode(p.code) === validation.normalizedCode)) {
+        return { ok: false as const, error: 'Такой промокод уже существует.' };
+      }
+      const promo: PromoCodeRecord = {
+        id: `pr-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
+        code: validation.normalizedCode,
+        rewardType,
+        ...(rewardType === 'credits' ? { creditsAmount: validation.creditsAmount } : {}),
+        ...(rewardType === 'stars' ? { starsAmount: validation.starsAmount } : {}),
+        ...(rewardType === 'card' && validation.card
+          ? { cardId: validation.card.id, cardName: validation.card.name }
+          : {}),
+        ...(validation.maxUses !== undefined ? { maxUses: validation.maxUses } : {}),
+        usedBy: [],
+        expiresAt: null,
+        createdAt: Date.now(),
+        createdBy,
+      };
+      store.promoCodes.unshift(promo);
+      return { ok: true as const, promo };
+    });
+    adminPromptSessions.delete(identity.telegramId);
+    if (!outcome.ok) {
+      await sendRichOrFallback(
+        token,
+        chatId,
+        buildNoticeRich({
+          title: '❌ Ошибка создания',
+          body: outcome.error,
+          buttons: [btn('➕ Повторить', { cb: 'adm:pnew' }), btn('🔙 Промокоды', { cb: 'adm:promos:0' })],
+        })
+      );
+      return true;
+    }
+    const storeNow = await readStore();
+    await sendRichOrFallback(token, chatId, buildAdminPromosRich({ promos: storeNow.promoCodes, page: 0 }));
+    return true;
+  }
+
+  return false;
+}
+
+async function handleIncomingTelegramMessage(msg: TelegramApiMessage, token: string): Promise<void> {
+  if (!msg.chat) return;
+  const chatId = msg.chat.id;
+  const isGroup = msg.chat.type === 'group' || msg.chat.type === 'supergroup';
+  const isPrivate = msg.chat.type === 'private';
+
+  if (isGroup && Array.isArray(msg.new_chat_members) && msg.new_chat_members.length > 0) {
+    const botJoined = msg.new_chat_members.some(
+      (member) =>
+        (botRuntime.botUserId !== null && member.id === botRuntime.botUserId) ||
+        (member.is_bot &&
+          member.username &&
+          member.username.toLowerCase() === botRuntime.botUsername.toLowerCase())
+    );
+    if (botJoined) {
+      await sendGroupWelcomeIfNeeded(token, chatId);
+    }
+  }
+
+  if (!isPrivate && !isGroup) return;
+  if (!msg.from || msg.from.is_bot) return;
+  if (!claimMessageKey(`msg:${chatId}:${msg.message_id}`)) return;
+  const text = typeof msg.text === 'string' ? msg.text : '';
+  if (!text.trim()) return;
+
+  if (isGroup) {
+    const trimmed = text.trim();
+    if (!trimmed.startsWith('/')) return;
+    const firstToken = trimmed.split(/\s+/)[0] ?? '';
+    const mentionIndex = firstToken.indexOf('@');
+    if (mentionIndex !== -1) {
+      const targetBot = firstToken.slice(mentionIndex + 1).toLowerCase();
+      if (targetBot && targetBot !== botRuntime.botUsername.toLowerCase()) {
+        return;
+      }
+    }
+  }
+
+  const identity = toTelegramIdentity(msg.from);
+  await enqueueUserAction(identity.telegramId, async () => {
+    const lowerText = text.trim().toLowerCase();
+    const firstWord = lowerText.split(/\s+/)[0]?.split('@')[0] ?? '';
+
+    // Check active admin text prompt in DM
+    if (isPrivate && !firstWord.startsWith('/')) {
+      const snapshotForAdmin = await readStore();
+      const userRec = snapshotForAdmin.users[identity.telegramId];
+      if (isBotAdminIdentity(identity, userRec)) {
+        const handled = await handleAdminTextPrompt(token, chatId, identity, text);
+        if (handled) return;
+      }
+    }
+
+    // /admin command (strictly private DM & admin verified)
+    if (firstWord === '/admin') {
+      const snapshot = await readStore();
+      const userRec = snapshot.users[identity.telegramId];
+      if (!isPrivate || !isBotAdminIdentity(identity, userRec)) {
+        await sendRichOrFallback(
+          token,
+          chatId,
+          buildNoticeRich({
+            title: '⛔ Доступ ограничен',
+            body: isPrivate
+              ? 'Админ-панель доступна только администраторам.'
+              : 'Открой админ-панель командой /admin в личных сообщениях с ботом.',
+            buttons: [btn('🏠 Меню', { cb: 'nav:home' })],
+          }),
+          { replyToMessageId: isGroup ? msg.message_id : undefined }
+        );
+        return;
+      }
+      await sendRichOrFallback(token, chatId, await buildAdminHomeScreenFromStore());
+      return;
+    }
+
+    // /start / /menu / меню -> clean RichMessage hub with buttons inside text
+    if (firstWord === '/start' || firstWord === '/menu' || lowerText === 'меню' || lowerText === 'старт' || lowerText === 'начать') {
+      const outcome = await mutateStore((store) => {
+        const isNewStart = !store.users[identity.telegramId];
+        const user = hydrateUserWithTwentyOne(store, identity.telegramId, identity);
+        user.lastActiveAt = Date.now();
+        user.commandCount += 1;
+        user.lastCommand = '/start';
+        store.users[identity.telegramId] = user;
+        store.totalMessagesProcessed += 1;
+        return {
+          user,
+          isNewStart,
+          allCards: [...STARTER_CARDS, ...store.customCards],
+          resetEpoch: store.resetEpoch,
+          isAdmin: isBotAdminIdentity(identity, user),
+        };
+      });
+      await sendRichOrFallback(
+        token,
+        chatId,
+        buildHomeMenuRich({
+          user: outcome.user,
+          allCards: outcome.allCards,
+          isNewStart: outcome.isNewStart,
+          isAdmin: outcome.isAdmin,
+          isGroup,
+          publicAppUrl: getPublicAppUrl(),
+          resetEpoch: outcome.resetEpoch,
+        }),
+        { replyToMessageId: isGroup ? msg.message_id : undefined, removeReplyKeyboard: isPrivate }
+      );
+      return;
+    }
+
+    // /balance / /profile
+    if (firstWord === '/balance' || firstWord === '/profile' || lowerText === 'баланс' || lowerText === 'профиль') {
+      const snapshot = await readStore();
+      const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
+      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      const lb = buildLeaderboard(getMergedUsers(snapshot), allCards, 'rating', Math.max(Object.keys(snapshot.users).length, 10));
+      const pos = lb.find((e) => e.telegramId === identity.telegramId)?.rank;
+      await sendRichOrFallback(
+        token,
+        chatId,
+        buildProfileRich({
+          user,
+          allCards,
+          rankPos: pos,
+          totalPlayers: lb.length,
+          publicAppUrl: getPublicAppUrl(),
+          resetEpoch: snapshot.resetEpoch,
+        }),
+        { replyToMessageId: isGroup ? msg.message_id : undefined }
+      );
+      return;
+    }
+
+    // /top / /leaders / /leaderboard
+    if (
+      firstWord === '/top' ||
+      firstWord === '/leaders' ||
+      firstWord === '/leaderboard' ||
+      lowerText === 'топ' ||
+      lowerText === 'лидеры' ||
+      lowerText === 'рейтинг' ||
+      lowerText.includes('таблица лидеров')
+    ) {
+      const argPart = lowerText.split(/\s+/).slice(1).join(' ');
+      const metric = normalizeLeaderboardMetric(argPart);
+      const snapshot = await readStore();
+      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      await sendRichOrFallback(
+        token,
+        chatId,
+        buildLeaderboardRich({
+          users: getMergedUsers(snapshot),
+          allCards,
+          metric,
+          viewerTelegramId: identity.telegramId,
+        }),
+        { replyToMessageId: isGroup ? msg.message_id : undefined }
+      );
+      return;
+    }
+
+    // /cardsdf / /pull / /pull5 -> RichMessage with embedded card photo & exact balance math
+    const isPull5 =
+      firstWord === '/pull5' || lowerText.includes('открыть 5') || lowerText.includes('крутить 5') || lowerText === '5';
+    const isPull1 =
+      firstWord === '/cardsdf' ||
+      firstWord === '/pull' ||
+      lowerText.includes('открыть 1') ||
+      lowerText.includes('крутить 1') ||
+      lowerText === 'открыть' ||
+      lowerText === '1';
+
+    if (isPull1 || isPull5) {
+      const count: 1 | 5 = isPull5 ? 5 : 1;
+      const pullOutcome = await mutateStore((store) => executeUserPull(store, identity, count));
+      if (!pullOutcome.ok) {
+        await sendRichOrFallback(
+          token,
+          chatId,
+          buildNoticeRich({
+            title: pullOutcome.title,
+            body: pullOutcome.body,
+            buttons: [
+              btn('💰 Фарм', { cb: 'act:farm', style: 'success' }),
+              btn('🏠 Меню', { cb: 'nav:home' }),
+            ],
+          }),
+          { replyToMessageId: isGroup ? msg.message_id : undefined }
+        );
+        return;
+      }
+      const nextNonce = makePullNonce();
+      if (count === 1) {
+        const card = pullOutcome.result.items[0].card;
+        const photo = await prepareCardPhotoForRich(card, true);
+        await sendRichOrFallback(
+          token,
+          chatId,
+          buildSinglePullRich({
+            user: pullOutcome.user,
+            allCards: pullOutcome.allCards,
+            result: pullOutcome.result,
+            creditsBefore: pullOutcome.creditsBefore,
+            photoMedia: photo.media,
+            label: firstWord === '/cardsdf' ? '🎴 /cardsdf' : '🎴 Открытие ×1',
+            nextNonce,
+          }),
+          {
+            replyToMessageId: isGroup ? msg.message_id : undefined,
+            cardForPhoto: card,
+            attachFile: photo.attachFile,
+          }
+        );
+      } else {
+        await sendRichOrFallback(
+          token,
+          chatId,
+          buildMultiPullRich({
+            user: pullOutcome.user,
+            allCards: pullOutcome.allCards,
+            result: pullOutcome.result,
+            creditsBefore: pullOutcome.creditsBefore,
+            nextNonce,
+          }),
+          { replyToMessageId: isGroup ? msg.message_id : undefined }
+        );
+      }
+      return;
+    }
+
+    // /daily
+    if (firstWord === '/daily' || lowerText === 'дейли' || lowerText === 'ежедневка' || lowerText === 'ежедневный бонус') {
+      const outcome = await mutateStore((store) => {
+        const user = hydrateUserWithTwentyOne(store, identity.telegramId, identity);
+        const res = processDailyClaim(user, Date.now());
+        if (res.ok) {
+          store.users[identity.telegramId] = res.user;
+          store.totalMessagesProcessed += 1;
+        }
+        return res;
+      });
+      await sendRichOrFallback(
+        token,
+        chatId,
+        buildDailyRich(outcome),
+        { replyToMessageId: isGroup ? msg.message_id : undefined }
+      );
+      return;
+    }
+
+    // /farm
+    if (firstWord === '/farm' || lowerText.includes('собрать фарм') || lowerText === 'фарм') {
+      const outcome = await mutateStore((store) => {
+        const user = hydrateUserWithTwentyOne(store, identity.telegramId, identity);
+        const now = Date.now();
+        const safeLastCmd =
+          typeof user.lastFarmCommandAt === 'number' && Number.isFinite(user.lastFarmCommandAt) && user.lastFarmCommandAt > 0
+            ? Math.min(user.lastFarmCommandAt, now)
+            : 0;
+        if (now - safeLastCmd < FARM_COOLDOWN_MS) {
+          const waitSec = Math.max(0.1, (FARM_COOLDOWN_MS - (now - safeLastCmd)) / 1000).toFixed(1);
+          return { cooldown: waitSec };
+        }
+        const allCards = [...STARTER_CARDS, ...store.customCards];
+        const accrued = accrueBotUserIncome(user, allCards, now, store.resetEpoch);
+        const nextUser: BotUserRecord = {
+          ...accrued.updatedUser,
+          lastActiveAt: now,
+          lastFarmCommandAt: now,
+          lastCommand: '/farm',
+          commandCount: user.commandCount + 1,
+        };
+        store.users[identity.telegramId] = nextUser;
+        store.totalMessagesProcessed += 1;
+        return {
+          user: nextUser,
+          farmedCredits: accrued.farmedCredits,
+          incomePerSecond: accrued.incomePerSecond,
+        };
+      });
+      if ('cooldown' in outcome) {
+        await sendRichOrFallback(
+          token,
+          chatId,
+          buildNoticeRich({
+            title: '⏳ Подожди секунду',
+            body: `Не спамь фармом! Попробуй снова через ${outcome.cooldown} сек.`,
+            buttons: [btn('🏠 Меню', { cb: 'nav:home' })],
+          }),
+          { replyToMessageId: isGroup ? msg.message_id : undefined }
+        );
+        return;
+      }
+      await sendRichOrFallback(
+        token,
+        chatId,
+        buildFarmRich({
+          user: outcome.user,
+          farmedCredits: outcome.farmedCredits,
+          incomePerSecond: outcome.incomePerSecond,
+        }),
+        { replyToMessageId: isGroup ? msg.message_id : undefined }
+      );
+      return;
+    }
+
+    // /cards
+    if (firstWord === '/cards' || firstWord === '/album' || lowerText.includes('мои карты') || lowerText === 'карты' || lowerText === 'альбом') {
+      const snapshot = await readStore();
+      const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
+      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      await sendRichOrFallback(
+        token,
+        chatId,
+        buildCardListRich({ user, allCards, page: 0 }),
+        { replyToMessageId: isGroup ? msg.message_id : undefined }
+      );
+      return;
+    }
+
+    // /shop
+    if (firstWord === '/shop' || lowerText.includes('магазин') || lowerText.includes('лавка')) {
+      const snapshot = await readStore();
+      const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
+      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      const epik =
+        allCards.find((c) => c.id === SHOP_EPIK_CARD_ID) ??
+        allCards.find((c) => c.name.trim().toLowerCase() === 'епик');
+      const photo = epik ? await prepareCardPhotoForRich(epik, true) : {};
+      await sendRichOrFallback(
+        token,
+        chatId,
+        buildShopRich({ user, epikCard: epik, photoMedia: photo.media }),
+        {
+          replyToMessageId: isGroup ? msg.message_id : undefined,
+          cardForPhoto: epik,
+          attachFile: photo.attachFile,
+        }
+      );
+      return;
+    }
+
+    // /market
+    if (firstWord === '/market' || lowerText.includes('рынок')) {
+      const snapshot = await readStore();
+      const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
+      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      await sendRichOrFallback(
+        token,
+        chatId,
+        buildMarketRich({
+          user,
+          allCards,
+          listings: snapshot.marketListings,
+          page: 0,
+          publicAppUrl: getPublicAppUrl(),
+        }),
+        { replyToMessageId: isGroup ? msg.message_id : undefined }
+      );
+      return;
+    }
+
+    // /help
+    if (firstWord === '/help' || lowerText.includes('помощь')) {
+      const snapshot = await readStore();
+      const user = snapshot.users[identity.telegramId];
+      await sendRichOrFallback(
+        token,
+        chatId,
+        buildHelpRich({
+          botUsername: botRuntime.botUsername,
+          isAdmin: isBotAdminIdentity(identity, user),
+          isGroup,
+          publicAppUrl: getPublicAppUrl(),
+        }),
+        { replyToMessageId: isGroup ? msg.message_id : undefined }
+      );
+      return;
+    }
+
+    // Remaining commands (/sell, /buy, /cancel, /promo, /bonus) via processBotTextMessage -> wrapped in RichMessage
+    const reply = await mutateStore((store) => {
+      const existing = store.users[identity.telegramId]
+        ? hydrateUserWithTwentyOne(store, identity.telegramId, identity)
+        : undefined;
+      const allCards = [...STARTER_CARDS, ...store.customCards];
+      const outcome = processBotTextMessage({
+        existingUser: existing,
+        identity,
+        rawText: text,
+        allCards,
+        limitedMinted: store.limitedMinted,
+        marketListings: store.marketListings,
+        promoCodes: store.promoCodes,
+        resetEpoch: store.resetEpoch,
+        checkSecretUnlock: checkSecretAdminCode,
+      });
+      store.users[identity.telegramId] = outcome.user;
+      if (outcome.updatedLimitedMinted) store.limitedMinted = outcome.updatedLimitedMinted;
+      if (outcome.updatedListings) store.marketListings = outcome.updatedListings;
+      if (outcome.updatedPromoCodes) store.promoCodes = outcome.updatedPromoCodes;
+      store.totalMessagesProcessed += 1;
+      return outcome;
+    });
+
+    if (reply.photoCard) {
+      const photo = await prepareCardPhotoForRich(reply.photoCard, true);
+      await sendRichOrFallback(
+        token,
+        chatId,
+        buildCardInspectRich({
+          card: reply.photoCard,
+          user: reply.user,
+          photoMedia: photo.media,
+        }),
+        {
+          replyToMessageId: isGroup ? msg.message_id : undefined,
+          cardForPhoto: reply.photoCard,
+          attachFile: photo.attachFile,
+        }
+      );
+      return;
+    }
+
+    await sendRichOrFallback(
+      token,
+      chatId,
+      buildNoticeRich({
+        title: '🎮 DroneflamesBruh',
+        body: reply.text,
+        buttons: [
+          btn('🏪 Рынок', { cb: 'nav:market:0' }),
+          btn('🏠 Меню', { cb: 'nav:home' }),
+        ],
+      }),
+      { replyToMessageId: isGroup ? msg.message_id : undefined }
+    );
+  });
+}
+
+async function handleGuestMessage(msg: TelegramApiMessage, token: string): Promise<void> {
+  const guestQueryId = typeof msg.guest_query_id === 'string' ? msg.guest_query_id.trim() : '';
+  const caller = msg.guest_bot_caller_user ?? msg.from;
+  if (!guestQueryId || !caller || caller.is_bot) return;
+  if (!claimMessageKey(`guest:${guestQueryId}`)) return;
+
+  const identity = toTelegramIdentity(caller);
+  const rawText = (msg.text ?? '')
+    .replace(new RegExp(`@${botRuntime.botUsername}\\b`, 'gi'), '')
+    .trim();
+  const lower = rawText.toLowerCase();
+
+  let rich: InputRichMessage;
+
+  if (!lower || lower === 'help' || lower === 'помощь' || lower === 'меню' || lower === 'menu') {
+    rich = buildGuestWelcomeRich(botRuntime.botUsername, getPublicAppUrl());
+  } else if (lower.startsWith('топ') || lower.startsWith('top') || lower.startsWith('рейтинг') || lower.startsWith('rating')) {
+    const arg = lower.split(/\s+/).slice(1).join(' ');
+    const metric = normalizeLeaderboardMetric(arg);
+    const snapshot = await readStore();
+    const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+    rich = buildLeaderboardRich({
+      users: getMergedUsers(snapshot),
+      allCards,
+      metric,
+      viewerTelegramId: identity.telegramId,
+    });
+  } else if (lower === 'профиль' || lower === 'profile' || lower === 'баланс' || lower === 'balance') {
+    const snapshot = await readStore();
+    const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
+    const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+    const lb = buildLeaderboard(getMergedUsers(snapshot), allCards, 'rating', Math.max(Object.keys(snapshot.users).length, 10));
+    const pos = lb.find((e) => e.telegramId === identity.telegramId)?.rank;
+    rich = buildProfileRich({
+      user,
+      allCards,
+      rankPos: pos,
+      totalPlayers: lb.length,
+      isInline: true,
+      publicAppUrl: getPublicAppUrl(),
+      resetEpoch: snapshot.resetEpoch,
+    });
+  } else if (lower === 'карты' || lower === 'cards' || lower === 'альбом') {
+    const snapshot = await readStore();
+    const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
+    const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+    rich = buildCardListRich({ user, allCards, page: 0 });
+  } else if (lower === 'рынок' || lower === 'market') {
+    const snapshot = await readStore();
+    const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
+    const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+    rich = buildMarketRich({
+      user,
+      allCards,
+      listings: snapshot.marketListings,
+      page: 0,
+      publicAppUrl: getPublicAppUrl(),
+    });
+  } else if (lower === 'фарм' || lower === 'farm') {
+    const outcome = await mutateStore((store) => {
+      const user = hydrateUserWithTwentyOne(store, identity.telegramId, identity);
+      const allCards = [...STARTER_CARDS, ...store.customCards];
+      const accrued = accrueBotUserIncome(user, allCards, Date.now(), store.resetEpoch);
+      const nextUser: BotUserRecord = { ...accrued.updatedUser, lastActiveAt: Date.now(), lastCommand: 'guest:farm' };
+      store.users[identity.telegramId] = nextUser;
+      store.totalMessagesProcessed += 1;
+      return { user: nextUser, ...accrued };
+    });
+    rich = buildFarmRich({
+      user: outcome.user,
+      farmedCredits: outcome.farmedCredits,
+      incomePerSecond: outcome.incomePerSecond,
+    });
+  } else if (
+    lower === 'открыть' ||
+    lower === 'крутить' ||
+    lower === 'pull' ||
+    lower === '/cardsdf' ||
+    lower === 'cardsdf'
+  ) {
+    const pullOutcome = await mutateStore((store) => executeUserPull(store, identity, 1));
+    if (!pullOutcome.ok) {
+      rich = buildNoticeRich({
+        title: pullOutcome.title,
+        body: pullOutcome.body,
+        buttons: [btn('💰 Фарм', { cb: 'act:farm' }), btn('👤 Профиль', { cb: 'nav:profile' })],
+      });
+    } else {
+      const card = pullOutcome.result.items[0].card;
+      const photoMedia = await ensureCardPhotoFileId(token, card);
+      rich = buildSinglePullRich({
+        user: pullOutcome.user,
+        allCards: pullOutcome.allCards,
+        result: pullOutcome.result,
+        creditsBefore: pullOutcome.creditsBefore,
+        photoMedia,
+        label: '🎴 Гостевой дроп',
+        nextNonce: makePullNonce(),
+      });
+    }
+  } else {
+    // Card search by name or query
+    const queryClean = lower.replace(/^(?:карта|card)\s+/i, '').trim();
+    const snapshot = await readStore();
+    const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+    const match =
+      allCards.find((c) => c.name.trim().toLowerCase() === queryClean) ??
+      allCards.find((c) => c.name.toLowerCase().includes(queryClean));
+    if (match) {
+      const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
+      const photoMedia = await ensureCardPhotoFileId(token, match);
+      rich = buildCardInspectRich({
+        card: match,
+        user,
+        limitedMinted: snapshot.limitedMinted,
+        photoMedia,
+        isInline: true,
+      });
+    } else {
+      rich = buildGuestWelcomeRich(botRuntime.botUsername, getPublicAppUrl());
+    }
+  }
+
+  try {
+    await callTelegramApi(token, 'answerGuestQuery', {
+      guest_query_id: guestQueryId,
+      result: {
+        type: 'article',
+        id: `guest-${Date.now().toString(36)}`,
+        title: 'DroneflamesBruh',
+        input_message_content: {
+          rich_message: rich,
+        },
+      },
+    });
+  } catch (err) {
+    // Fallback to plain text guest reply if RichMessage fails
+    console.warn('[answerGuestQuery] Rich failed, falling back:', err instanceof Error ? err.message : err);
+    await callTelegramApi(token, 'answerGuestQuery', {
+      guest_query_id: guestQueryId,
+      result: {
+        type: 'article',
+        id: `guest-fb-${Date.now().toString(36)}`,
+        title: 'DroneflamesBruh',
+        input_message_content: {
+          message_text: formatPlainFallback(rich),
+        },
+      },
+    }).catch(() => undefined);
+  }
+}
+
+async function handleInlineQuery(iq: TelegramApiInlineQuery, token: string): Promise<void> {
+  if (!iq.id || iq.from.is_bot) return;
+  const identity = toTelegramIdentity(iq.from);
+  const rawQuery = (iq.query ?? '').trim();
+  const q = rawQuery.toLowerCase();
+
+  const snapshot = await readStore();
+  const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+  const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
+  const mergedUsers = getMergedUsers(snapshot);
+  const publicAppUrl = getPublicAppUrl();
+  const thumbFallback = resolvePublicAssetUrl('/assets/df/icon.png') || undefined;
+
+  const lbRating = buildLeaderboard(mergedUsers, allCards, 'rating', Math.max(mergedUsers.length, 10));
+  const myRatingPos = lbRating.find((e) => e.telegramId === identity.telegramId)?.rank;
+  const profileRich = buildProfileRich({
+    user,
+    allCards,
+    rankPos: myRatingPos,
+    totalPlayers: lbRating.length,
+    isInline: true,
+    publicAppUrl,
+    resetEpoch: snapshot.resetEpoch,
+  });
+
+  const results: Array<Record<string, unknown>> = [];
+
+  const profileResult = {
+    type: 'article',
+    id: `profile-${identity.telegramId}`,
+    title: `👤 Мой профиль (${fmtCredits(user.credits)})`,
+    description: `⚡ ${fmtIncome(calculateTotalIncomePerSecond(allCards, user.ownedCounts))} · ♠ ${Math.floor(user.rating ?? INITIAL_RATING)} RP · 🃏 ${allCards.filter((c) => (user.ownedCounts[c.id] ?? 0) > 0).length}/${allCards.length}`,
+    ...(thumbFallback ? { thumbnail_url: thumbFallback } : {}),
+    input_message_content: {
+      rich_message: profileRich,
+    },
+  };
+
+  const openerResult = {
+    type: 'article',
+    id: 'action-pull-card',
+    title: `🎴 Открыть карту (${PULL_COST_SINGLE} кр.)`,
+    description: 'Отправить кнопку быстрого открытия карты прямо в чат',
+    ...(thumbFallback ? { thumbnail_url: thumbFallback } : {}),
+    input_message_content: {
+      rich_message: buildNoticeRich({
+        title: '🎴 DroneflamesBruh · Быстрое открытие',
+        body: 'Жми кнопку ниже, чтобы выбить случайную карту (списывается у того, кто нажал)!',
+        buttons: [
+          btn(`🎴 Открыть ×1 (${PULL_COST_SINGLE})`, { cb: 'act:pull1', style: 'success' }),
+          btn(`📦 ×5 (${PULL_COST_FIVE})`, { cb: 'act:pull5', style: 'primary' }),
+        ],
+      }),
+    },
+  };
+
+  const makeTopResult = (metric: LeaderboardMetric, title: string, desc: string) => ({
+    type: 'article',
+    id: `top-${metric}`,
+    title,
+    description: desc,
+    ...(thumbFallback ? { thumbnail_url: thumbFallback } : {}),
+    input_message_content: {
+      rich_message: buildLeaderboardRich({
+        users: mergedUsers,
+        allCards,
+        metric,
+        viewerTelegramId: identity.telegramId,
+      }),
+    },
+  });
+
+  const marketResult = {
+    type: 'article',
+    id: 'market-active',
+    title: `🏪 Рынок карт (${snapshot.marketListings.filter((l) => l.status === 'active').length} лотов)`,
+    description: 'Активные предложения редких карт 4★–5★',
+    ...(thumbFallback ? { thumbnail_url: thumbFallback } : {}),
+    input_message_content: {
+      rich_message: buildMarketRich({
+        user,
+        allCards,
+        listings: snapshot.marketListings,
+        page: 0,
+        publicAppUrl,
+      }),
+    },
+  };
+
+  const isTopQuery = /^(?:топ|top|рейтинг|rating|лидер|доход|карты)/i.test(q);
+  const isMarketQuery = /^(?:рынок|market|лот)/i.test(q);
+  const isProfileQuery = /^(?:профиль|profile|баланс|balance|мой|me|stat)/i.test(q);
+
+  if (isTopQuery) {
+    const metric = normalizeLeaderboardMetric(q.replace(/^(?:топ|top)\s*/i, ''));
+    results.push(
+      makeTopResult(metric, `🏆 Таблица лидеров (${metric === 'rating' ? '21 RP' : metric === 'income' ? 'доход' : metric === 'cards' ? 'карты' : 'деньги'})`, 'Актуальный топ игроков с кнопками переключения'),
+      makeTopResult('rating', '♠ Топ рейтинга 21', 'Лучшие игроки в 21 на картах'),
+      makeTopResult('credits', '💰 Топ по деньгам', 'Самые богатые игроки')
+    );
+  } else if (isMarketQuery) {
+    results.push(marketResult, profileResult);
+  } else if (isProfileQuery) {
+    results.push(profileResult, openerResult, makeTopResult('rating', '🏆 Топ рейтинга 21', 'Сравнить свой RP с лидерами'));
+  } else if (!q) {
+    results.push(
+      profileResult,
+      openerResult,
+      makeTopResult('rating', '🏆 Топ рейтинга 21', 'Лучшие игроки в 21 на картах'),
+      makeTopResult('credits', '💰 Топ по кредитам', 'Лидеры по балансу'),
+      marketResult
+    );
+  }
+
+  // Card results (filtered by name / class / collection / stars)
+  const starMatch = /^([1-5])\s*★?$/.exec(q);
+  const matchingCards = allCards.filter((c) => {
+    if (!q || isTopQuery || isMarketQuery || isProfileQuery) return true;
+    if (starMatch) return c.stars === Number(starMatch[1]);
+    return (
+      c.name.toLowerCase().includes(q) ||
+      c.collection.toLowerCase().includes(q) ||
+      c.cardClass.toLowerCase().includes(q) ||
+      (c.ability ?? '').toLowerCase().includes(q)
+    );
+  });
+
+  // Sort user's owned cards & higher rarity first
+  const sortedCards = [...matchingCards].sort((a, b) => {
+    const aOwned = (user.ownedCounts[a.id] ?? 0) > 0 ? 1 : 0;
+    const bOwned = (user.ownedCounts[b.id] ?? 0) > 0 ? 1 : 0;
+    if (bOwned !== aOwned) return bOwned - aOwned;
+    return b.stars - a.stars;
+  });
+
+  for (const card of sortedCards.slice(0, Math.max(0, 20 - results.length))) {
+    const cachedFileId = cardPhotoFileIdCache.get(card.imageUrl);
+    const ownedQty = user.ownedCounts[card.id] ?? 0;
+    const caption =
+      `🃏 ${card.name} (${starsStr(card.stars)})\n` +
+      `⚔️ ${card.damage} | 🛡️ ${card.defense} | 📦 ${card.collection}\n` +
+      `⚡ +${calculateTotalIncomePerSecond([card], { [card.id]: 1 })} кр./с` +
+      (card.ability ? `\n✨ ${card.ability}` : '') +
+      (ownedQty > 0 ? `\n🎒 У меня: ${ownedQty} шт.` : '');
+
+    if (cachedFileId) {
+      results.push({
+        type: 'photo',
+        id: `card-${card.id}`,
+        photo_file_id: cachedFileId,
+        title: `${starsStr(card.stars)} ${card.name}`,
+        description: `${card.collection}${ownedQty > 0 ? ` · есть ×${ownedQty}` : ''}`,
+        caption: caption.slice(0, 1024),
+        reply_markup: {
+          inline_keyboard: [[{ text: '🎴 Открыть карту', callback_data: 'act:pull1' }]],
+        },
+      });
+    } else {
+      const cardPhotoUrl = resolvePublicAssetUrl(card.imageUrl);
+      const isJpeg = cardPhotoUrl && /\.(jpe?g)$/i.test(cardPhotoUrl);
+      if (isJpeg && cardPhotoUrl) {
+        results.push({
+          type: 'photo',
+          id: `card-${card.id}`,
+          photo_url: cardPhotoUrl,
+          thumbnail_url: cardPhotoUrl,
+          title: `${starsStr(card.stars)} ${card.name}`,
+          description: `${card.collection}${ownedQty > 0 ? ` · есть ×${ownedQty}` : ''}`,
+          caption: caption.slice(0, 1024),
+          reply_markup: {
+            inline_keyboard: [[{ text: '🎴 Открыть карту', callback_data: 'act:pull1' }]],
+          },
+        });
+      } else {
+        results.push({
+          type: 'article',
+          id: `card-${card.id}`,
+          title: `${starsStr(card.stars)} ${card.name}`,
+          description: `${card.collection}${ownedQty > 0 ? ` · есть ×${ownedQty}` : ''}`,
+          ...(thumbFallback ? { thumbnail_url: thumbFallback } : {}),
+          input_message_content: {
+            rich_message: buildCardInspectRich({
+              card,
+              user,
+              limitedMinted: snapshot.limitedMinted,
+              isInline: true,
+            }),
+          },
+        });
+      }
+    }
+  }
+
+  const payload: Record<string, unknown> = {
+    inline_query_id: iq.id,
+    results: results.slice(0, 25),
+    cache_time: 5,
+    is_personal: true,
+  };
+  if (publicAppUrl) {
+    payload.button = {
+      text: '🎮 Открыть DroneflamesBruh',
+      web_app: { url: publicAppUrl },
+    };
+  }
+
+  await callTelegramApi(token, 'answerInlineQuery', payload).catch((err) => {
+    console.warn('[answerInlineQuery] failed:', err instanceof Error ? err.message : err);
+  });
+}
+
 async function sendTelegramCardPhoto(
   token: string,
   chatId: number,
@@ -584,139 +2197,6 @@ async function sendTelegramCardPhoto(
   }
 }
 
-async function handleIncomingTelegramMessage(msg: TelegramApiMessage, token: string): Promise<void> {
-  const isGroup = msg.chat.type === 'group' || msg.chat.type === 'supergroup';
-  const isPrivate = msg.chat.type === 'private';
-
-  if (isGroup && Array.isArray(msg.new_chat_members) && msg.new_chat_members.length > 0) {
-    const botJoined = msg.new_chat_members.some(
-      (member) =>
-        (botRuntime.botUserId !== null && member.id === botRuntime.botUserId) ||
-        (member.is_bot &&
-          member.username &&
-          member.username.toLowerCase() === botRuntime.botUsername.toLowerCase())
-    );
-    if (botJoined) {
-      await sendGroupWelcomeIfNeeded(token, msg.chat.id);
-    }
-  }
-
-  if (!isPrivate && !isGroup) return;
-  if (!msg.from || msg.from.is_bot) return;
-  if (!claimMessageKey(`msg:${msg.chat.id}:${msg.message_id}`)) return;
-  const text = typeof msg.text === 'string' ? msg.text : '';
-  if (!text.trim()) return;
-
-  if (isGroup) {
-    const trimmed = text.trim();
-    if (!trimmed.startsWith('/')) return;
-    const firstToken = trimmed.split(/\s+/)[0] ?? '';
-    const mentionIndex = firstToken.indexOf('@');
-    if (mentionIndex !== -1) {
-      const targetBot = firstToken.slice(mentionIndex + 1).toLowerCase();
-      if (targetBot && targetBot !== botRuntime.botUsername.toLowerCase()) {
-        return;
-      }
-    }
-  }
-
-  const identity: TelegramIdentity = {
-    telegramId: String(msg.from.id),
-    username: msg.from.username,
-    firstName: msg.from.first_name,
-    lastName: msg.from.last_name,
-  };
-
-  const lowerText = text.trim().toLowerCase();
-  const firstWord = lowerText.split(/\s+/)[0]?.split('@')[0] ?? '';
-  const isTopCommand =
-    firstWord === '/top' ||
-    firstWord === '/leaders' ||
-    firstWord === '/leaderboard' ||
-    lowerText === 'топ' ||
-    lowerText === 'лидеры' ||
-    lowerText === 'рейтинг' ||
-    lowerText.includes('таблица лидеров');
-
-  if (isTopCommand) {
-    const argPart = lowerText.split(/\s+/).slice(1).join(' ');
-    const metric = normalizeLeaderboardMetric(argPart);
-    const snapshot = await readStore();
-    const allCards = [...STARTER_CARDS, ...snapshot.customCards];
-    const lbText = formatBotLeaderboardText({
-      users: Object.values(snapshot.users),
-      allCards,
-      metric,
-      viewerTelegramId: identity.telegramId,
-    });
-    await callTelegramApi(token, 'sendMessage', {
-      chat_id: msg.chat.id,
-      text: lbText,
-      ...(isGroup ? { reply_to_message_id: msg.message_id } : {}),
-      reply_markup: {
-        inline_keyboard: getLeaderboardInlineKeyboard(metric),
-      },
-    });
-    return;
-  }
-
-  const reply = await mutateStore((store) => {
-    const existing = store.users[identity.telegramId];
-    const allCards = [...STARTER_CARDS, ...store.customCards];
-    const outcome = processBotTextMessage({
-      existingUser: existing,
-      identity,
-      rawText: text,
-      allCards,
-      limitedMinted: store.limitedMinted,
-      marketListings: store.marketListings,
-      promoCodes: store.promoCodes,
-      checkSecretUnlock: checkSecretAdminCode,
-    });
-    store.users[identity.telegramId] = outcome.user;
-    if (outcome.updatedLimitedMinted) {
-      store.limitedMinted = outcome.updatedLimitedMinted;
-    }
-    if (outcome.updatedListings) {
-      store.marketListings = outcome.updatedListings;
-    }
-    if (outcome.updatedPromoCodes) {
-      store.promoCodes = outcome.updatedPromoCodes;
-    }
-    store.totalMessagesProcessed += 1;
-    return outcome;
-  });
-
-  const replyMarkup =
-    reply.inlineKeyboard && reply.inlineKeyboard.length > 0
-      ? { inline_keyboard: reply.inlineKeyboard }
-      : isPrivate
-      ? {
-          keyboard: reply.keyboard.map((row) => row.map((label) => ({ text: label }))),
-          resize_keyboard: true,
-        }
-      : undefined;
-
-  if (reply.photoCard) {
-    await sendTelegramCardPhoto(
-      token,
-      msg.chat.id,
-      reply.photoCard,
-      reply.text,
-      replyMarkup,
-      isGroup ? msg.message_id : undefined
-    );
-    return;
-  }
-
-  await callTelegramApi(token, 'sendMessage', {
-    chat_id: msg.chat.id,
-    text: reply.text,
-    ...(isGroup ? { reply_to_message_id: msg.message_id } : {}),
-    ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
-  });
-}
-
 async function handleMyChatMemberUpdate(
   update: TelegramApiChatMemberUpdated,
   token: string
@@ -738,193 +2218,634 @@ async function handleIncomingCallbackQuery(
 ): Promise<void> {
   const data = typeof cb.data === 'string' ? cb.data.trim() : '';
   const chatId = cb.message?.chat.id;
+  const messageId = cb.message?.message_id;
+  const inlineMessageId = typeof cb.inline_message_id === 'string' ? cb.inline_message_id.trim() : '';
+  const isGroup = cb.message?.chat.type === 'group' || cb.message?.chat.type === 'supergroup';
+  const isPrivate = cb.message?.chat.type === 'private';
 
-  try {
-    await callTelegramApi(token, 'answerCallbackQuery', {
-      callback_query_id: cb.id,
-    });
-  } catch {
-    // Ignore expired callback query ack errors
-  }
-
-  if (!chatId || cb.from.is_bot) return;
-  if (!claimMessageKey(`cb:${cb.id}`)) return;
-
-  if (data === 'shop_buy:stars' || data === 'shop_buy:credits') {
-    const currency: 'stars' | 'credits' = data === 'shop_buy:stars' ? 'stars' : 'credits';
-    const identity: TelegramIdentity = {
-      telegramId: String(cb.from.id),
-      username: cb.from.username,
-      firstName: cb.from.first_name,
-      lastName: cb.from.last_name,
-    };
-
-    const purchase = await mutateStore((store) => {
-      const existing = store.users[identity.telegramId];
-      const allCards = [...STARTER_CARDS, ...store.customCards];
-      const outcome = processBotShopPurchase({
-        existingUser: existing,
-        identity,
-        currency,
-        allCards,
+  const ack = async (text?: string, showAlert = false) => {
+    try {
+      await callTelegramApi(token, 'answerCallbackQuery', {
+        callback_query_id: cb.id,
+        ...(text ? { text: text.slice(0, 190), show_alert: showAlert } : {}),
       });
-      store.users[identity.telegramId] = outcome.user;
-      return outcome;
-    });
-
-    await callTelegramApi(token, 'sendMessage', {
-      chat_id: chatId,
-      text: purchase.text,
-    });
-    return;
-  }
-
-  if (data.startsWith('market_buy:')) {
-    const listingId = data.slice('market_buy:'.length).trim();
-    const identity: TelegramIdentity = {
-      telegramId: String(cb.from.id),
-      username: cb.from.username,
-      firstName: cb.from.first_name,
-      lastName: cb.from.last_name,
-    };
-
-    const tx = await mutateStore((store) => {
-      const buyer = store.users[identity.telegramId] ?? createNewBotUser(identity);
-      const listing = store.marketListings.find((l) => l.id === listingId);
-      if (!listing) {
-        return { ok: false, text: '❌ Лот не найден.', notifySellerId: undefined as string | undefined, notifySellerText: '' };
-      }
-      const sellerTgId = listing.sellerId.startsWith('tg:') ? listing.sellerId.slice(3) : undefined;
-      const seller = sellerTgId ? store.users[sellerTgId] : undefined;
-      const allCards = [...STARTER_CARDS, ...store.customCards];
-      const outcome = processBotMarketPurchase({
-        buyer,
-        seller,
-        listing,
-        allCards,
-      });
-      if (outcome.ok) {
-        store.users[identity.telegramId] = outcome.buyer;
-        store.marketListings = store.marketListings.map((l) =>
-          l.id === listing.id ? outcome.listing : l
-        );
-        if (sellerTgId && outcome.seller) {
-          store.users[sellerTgId] = outcome.seller;
-        } else if (outcome.creditWebSellerId) {
-          store.pendingPayouts[outcome.creditWebSellerId] =
-            (store.pendingPayouts[outcome.creditWebSellerId] ?? 0) + listing.price;
-        }
-      } else {
-        store.users[identity.telegramId] = outcome.buyer;
-      }
-      return {
-        ok: outcome.ok,
-        text: outcome.text,
-        notifySellerId: outcome.ok && sellerTgId ? sellerTgId : undefined,
-        notifySellerText:
-          `💰 Твой лот #${listing.shortCode} (${listing.cardName}) куплен игроком ${outcome.listing.buyerName || 'игрок'}!\n` +
-          `Начислено: +${listing.price.toLocaleString('ru-RU')} кр.`,
-      };
-    });
-
-    await callTelegramApi(token, 'sendMessage', {
-      chat_id: chatId,
-      text: tx.text,
-    });
-    if (tx.notifySellerId) {
-      try {
-        await callTelegramApi(token, 'sendMessage', {
-          chat_id: Number(tx.notifySellerId),
-          text: tx.notifySellerText,
-        });
-      } catch {
-        // Seller may have blocked bot DMs
-      }
+    } catch {
+      // Ignore expired callback query ack errors
     }
+  };
+
+  if (cb.from.is_bot || (!chatId && !inlineMessageId)) {
+    await ack();
+    return;
+  }
+  if (!claimMessageKey(`cb:${cb.id}`)) {
+    await ack();
     return;
   }
 
-  if (data.startsWith('market_cancel:')) {
-    const listingId = data.slice('market_cancel:'.length).trim();
-    const identity: TelegramIdentity = {
-      telegramId: String(cb.from.id),
-      username: cb.from.username,
-      firstName: cb.from.first_name,
-      lastName: cb.from.last_name,
-    };
+  const identity = toTelegramIdentity(cb.from);
+  const render = async (
+    rich: InputRichMessage,
+    opts?: {
+      preferEdit?: boolean;
+      cardForPhoto?: CardDefinition;
+      attachFile?: { buffer: Buffer; mime: string; filename: string };
+    }
+  ) => {
+    if (inlineMessageId && !chatId) {
+      await editInlineRichOrFallback(token, inlineMessageId, rich);
+      return;
+    }
+    if (!chatId) return;
+    await sendRichOrFallback(token, chatId, rich, {
+      editMessageId: opts?.preferEdit && typeof messageId === 'number' ? messageId : undefined,
+      cardForPhoto: opts?.cardForPhoto,
+      attachFile: opts?.attachFile,
+    });
+  };
 
-    const resCancel = await mutateStore((store) => {
-      const requester = store.users[identity.telegramId] ?? createNewBotUser(identity);
-      const listing = store.marketListings.find((l) => l.id === listingId);
-      if (!listing) {
-        return { ok: false, text: '❌ Лот не найден.' };
+  await enqueueUserAction(identity.telegramId, async () => {
+    // 1. Navigation screens (home, profile, cards, market, shop, help, sell_help)
+    if (data === 'nav:home') {
+      await ack();
+      const snapshot = await readStore();
+      const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
+      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      await render(
+        buildHomeMenuRich({
+          user,
+          allCards,
+          isAdmin: isPrivate && isBotAdminIdentity(identity, user),
+          isGroup,
+          isInline: Boolean(inlineMessageId && !chatId),
+          publicAppUrl: getPublicAppUrl(),
+          resetEpoch: snapshot.resetEpoch,
+        }),
+        { preferEdit: true }
+      );
+      return;
+    }
+
+    if (data === 'nav:profile') {
+      await ack();
+      const snapshot = await readStore();
+      const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
+      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      const merged = getMergedUsers(snapshot);
+      const lb = buildLeaderboard(merged, allCards, 'rating', Math.max(merged.length, 10));
+      const pos = lb.find((e) => e.telegramId === identity.telegramId)?.rank;
+      await render(
+        buildProfileRich({
+          user,
+          allCards,
+          rankPos: pos,
+          totalPlayers: lb.length,
+          isInline: Boolean(inlineMessageId && !chatId),
+          publicAppUrl: getPublicAppUrl(),
+          resetEpoch: snapshot.resetEpoch,
+        }),
+        { preferEdit: true }
+      );
+      return;
+    }
+
+    if (data.startsWith('nav:cards:')) {
+      await ack();
+      const page = Number(data.slice('nav:cards:'.length)) || 0;
+      const snapshot = await readStore();
+      const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
+      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      await render(buildCardListRich({ user, allCards, page }), { preferEdit: true });
+      return;
+    }
+
+    if (data === 'nav:shop') {
+      await ack();
+      const snapshot = await readStore();
+      const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
+      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      const epik =
+        allCards.find((c) => c.id === SHOP_EPIK_CARD_ID) ??
+        allCards.find((c) => c.name.trim().toLowerCase() === 'епик');
+      const allowAttach = Boolean(chatId);
+      const photo = epik ? await prepareCardPhotoForRich(epik, allowAttach) : {};
+      await render(buildShopRich({ user, epikCard: epik, photoMedia: photo.media }), {
+        preferEdit: false,
+        cardForPhoto: epik,
+        attachFile: photo.attachFile,
+      });
+      return;
+    }
+
+    if (data.startsWith('nav:market:')) {
+      await ack();
+      const page = Number(data.slice('nav:market:'.length)) || 0;
+      const snapshot = await readStore();
+      const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
+      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      await render(
+        buildMarketRich({
+          user,
+          allCards,
+          listings: snapshot.marketListings,
+          page,
+          publicAppUrl: getPublicAppUrl(),
+        }),
+        { preferEdit: true }
+      );
+      return;
+    }
+
+    if (data === 'nav:sell_help') {
+      await ack();
+      const snapshot = await readStore();
+      const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
+      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      const eligible = allCards.filter((c) => c.stars >= 4 && (user.ownedCounts[c.id] ?? 0) > 0);
+      const body =
+        eligible.length === 0
+          ? 'На рынке можно продавать только карты 4★ и 5★. У тебя пока нет таких карт.'
+          : `Твои карты 4★+:\n${eligible.map((c) => `• ${c.name} (${starsStr(c.stars)}) ×${user.ownedCounts[c.id] ?? 0}`).join('\n')}\n\nЧтобы выставить, напиши:\n/sell <название> <цена>\nНапример: /sell ${eligible[0].name} 5000`;
+      await render(
+        buildNoticeRich({
+          title: '🏷 Продажа карт 4★+',
+          body,
+          buttons: [btn('🏪 К рынку', { cb: 'nav:market:0' }), btn('🏠 Меню', { cb: 'nav:home' })],
+        }),
+        { preferEdit: true }
+      );
+      return;
+    }
+
+    if (data === 'nav:help') {
+      await ack();
+      const snapshot = await readStore();
+      const user = snapshot.users[identity.telegramId];
+      await render(
+        buildHelpRich({
+          botUsername: botRuntime.botUsername,
+          isAdmin: isPrivate && isBotAdminIdentity(identity, user),
+          isGroup,
+          publicAppUrl: getPublicAppUrl(),
+        }),
+        { preferEdit: true }
+      );
+      return;
+    }
+
+    // 2. Gameplay actions (pull1, pull5 with nonce protection, farm, bonus)
+    if (data.startsWith('act:pull1') || data.startsWith('act:pull5')) {
+      const parts = data.split(':');
+      const count: 1 | 5 = parts[1] === 'pull5' ? 5 : 1;
+      const nonce = parts[2];
+      if (nonce && !claimPullNonce(`${identity.telegramId}:${nonce}`)) {
+        await ack('Это открытие уже выполнено!', true);
+        return;
       }
-      const outcome = processBotMarketCancel({ requester, listing });
-      if (outcome.ok) {
-        store.users[identity.telegramId] = outcome.requester;
-        store.marketListings = store.marketListings.map((l) =>
-          l.id === listing.id ? outcome.listing : l
+      const pullOutcome = await mutateStore((store) => executeUserPull(store, identity, count));
+      if (!pullOutcome.ok) {
+        await ack(pullOutcome.waitSec ? `Подожди ${pullOutcome.waitSec} сек.` : 'Недостаточно кредитов', true);
+        await render(
+          buildNoticeRich({
+            title: pullOutcome.title,
+            body: pullOutcome.body,
+            buttons: [btn('💰 Фарм', { cb: 'act:farm', style: 'success' }), btn('🏠 Меню', { cb: 'nav:home' })],
+          }),
+          { preferEdit: false }
+        );
+        return;
+      }
+      await ack(count === 5 ? 'Открыто 5 карт!' : `Выпала карта: ${pullOutcome.result.items[0].card.name}`);
+      const nextNonce = makePullNonce();
+      if (count === 1) {
+        const card = pullOutcome.result.items[0].card;
+        const photo = await prepareCardPhotoForRich(card, Boolean(chatId));
+        await render(
+          buildSinglePullRich({
+            user: pullOutcome.user,
+            allCards: pullOutcome.allCards,
+            result: pullOutcome.result,
+            creditsBefore: pullOutcome.creditsBefore,
+            photoMedia: photo.media,
+            nextNonce,
+          }),
+          {
+            preferEdit: Boolean(inlineMessageId && !chatId),
+            cardForPhoto: card,
+            attachFile: photo.attachFile,
+          }
+        );
+      } else {
+        await render(
+          buildMultiPullRich({
+            user: pullOutcome.user,
+            allCards: pullOutcome.allCards,
+            result: pullOutcome.result,
+            creditsBefore: pullOutcome.creditsBefore,
+            nextNonce,
+          }),
+          { preferEdit: Boolean(inlineMessageId && !chatId) }
         );
       }
-      return outcome;
-    });
+      return;
+    }
 
-    await callTelegramApi(token, 'sendMessage', {
-      chat_id: chatId,
-      text: resCancel.text,
-    });
-    return;
-  }
+    if (data === 'act:farm') {
+      const outcome = await mutateStore((store) => {
+        const user = hydrateUserWithTwentyOne(store, identity.telegramId, identity);
+        const now = Date.now();
+        const safeLastCmd =
+          typeof user.lastFarmCommandAt === 'number' && Number.isFinite(user.lastFarmCommandAt) && user.lastFarmCommandAt > 0
+            ? Math.min(user.lastFarmCommandAt, now)
+            : 0;
+        if (now - safeLastCmd < FARM_COOLDOWN_MS) {
+          return { cooldown: Math.max(0.1, (FARM_COOLDOWN_MS - (now - safeLastCmd)) / 1000).toFixed(1) };
+        }
+        const allCards = [...STARTER_CARDS, ...store.customCards];
+        const accrued = accrueBotUserIncome(user, allCards, now, store.resetEpoch);
+        const nextUser: BotUserRecord = {
+          ...accrued.updatedUser,
+          lastActiveAt: now,
+          lastFarmCommandAt: now,
+          lastCommand: '/farm',
+          commandCount: user.commandCount + 1,
+        };
+        store.users[identity.telegramId] = nextUser;
+        store.totalMessagesProcessed += 1;
+        return { user: nextUser, ...accrued };
+      });
+      if ('cooldown' in outcome) {
+        await ack(`Подожди ${outcome.cooldown} сек.`, true);
+        return;
+      }
+      await ack(outcome.farmedCredits > 0 ? `+${outcome.farmedCredits} кр. собрано!` : 'Фарм ещё копится');
+      await render(
+        buildFarmRich({
+          user: outcome.user,
+          farmedCredits: outcome.farmedCredits,
+          incomePerSecond: outcome.incomePerSecond,
+        }),
+        { preferEdit: true }
+      );
+      return;
+    }
 
-  if (data.startsWith('top:')) {
-    const metric = normalizeLeaderboardMetric(data.slice('top:'.length));
-    const snapshot = await readStore();
-    const allCards = [...STARTER_CARDS, ...snapshot.customCards];
-    const lbText = formatBotLeaderboardText({
-      users: Object.values(snapshot.users),
-      allCards,
-      metric,
-      viewerTelegramId: String(cb.from.id),
-    });
-    const inlineKeyboard = getLeaderboardInlineKeyboard(metric);
-    const messageId = cb.message?.message_id;
-    if (typeof messageId === 'number') {
-      try {
-        await callTelegramApi(token, 'editMessageText', {
-          chat_id: chatId,
-          message_id: messageId,
-          text: lbText,
-          reply_markup: { inline_keyboard: inlineKeyboard },
+    if (data === 'act:daily') {
+      const outcome = await mutateStore((store) => {
+        const user = hydrateUserWithTwentyOne(store, identity.telegramId, identity);
+        const res = processDailyClaim(user, Date.now());
+        if (res.ok) {
+          store.users[identity.telegramId] = res.user;
+          store.totalMessagesProcessed += 1;
+        }
+        return res;
+      });
+      await ack(
+        outcome.ok ? `+${outcome.reward} кр. (день ${outcome.streak})!` : 'Сегодня уже получено!',
+        !outcome.ok
+      );
+      await render(buildDailyRich(outcome), { preferEdit: true });
+      return;
+    }
+
+    if (data === 'act:bonus') {
+      const outcome = await mutateStore((store) => {
+        const user = hydrateUserWithTwentyOne(store, identity.telegramId, identity);
+        if (user.bonusClaimed) return { already: true as const, user };
+        const nextUser: BotUserRecord = {
+          ...user,
+          credits: user.credits + 500,
+          bonusClaimed: true,
+          lastActiveAt: Date.now(),
+          lastCommand: '/bonus',
+        };
+        store.users[identity.telegramId] = nextUser;
+        return { already: false as const, user: nextUser };
+      });
+      await ack(outcome.already ? 'Бонус уже получен!' : '+500 кр. начислено!', outcome.already);
+      await render(
+        buildNoticeRich({
+          title: outcome.already ? '🎁 Бонус уже получен' : '🎉 Бонус +500 кр. начислен!',
+          body: `Твой баланс: ${fmtCredits(outcome.user.credits)} · ${fmtStars(outcome.user.starsCurrency ?? 0)}`,
+          buttons: [
+            btn(`🎴 Открыть ×1 (${PULL_COST_SINGLE})`, { cb: 'act:pull1', style: 'success' }),
+            btn('🏠 Меню', { cb: 'nav:home' }),
+          ],
+        }),
+        { preferEdit: true }
+      );
+      return;
+    }
+
+    // 3. Leaderboard tabs
+    if (data.startsWith('top:')) {
+      await ack();
+      const metric = normalizeLeaderboardMetric(data.slice('top:'.length));
+      const snapshot = await readStore();
+      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      await render(
+        buildLeaderboardRich({
+          users: getMergedUsers(snapshot),
+          allCards,
+          metric,
+          viewerTelegramId: identity.telegramId,
+        }),
+        { preferEdit: true }
+      );
+      return;
+    }
+
+    // 4. Card inspect
+    if (data.startsWith('inspect:')) {
+      await ack();
+      const cardId = data.slice('inspect:'.length).trim();
+      const store = await readStore();
+      const allCards = [...STARTER_CARDS, ...store.customCards];
+      const card = allCards.find((c) => c.id === cardId);
+      if (!card) {
+        await render(buildNoticeRich({ title: '❌ Карта не найдена', body: 'Карта была удалена.' }));
+        return;
+      }
+      const user = store.users[identity.telegramId]
+        ? hydrateUserWithTwentyOne(store, identity.telegramId, identity)
+        : undefined;
+      const photo = await prepareCardPhotoForRich(card, Boolean(chatId));
+      await render(
+        buildCardInspectRich({
+          card,
+          user,
+          limitedMinted: store.limitedMinted,
+          photoMedia: photo.media,
+          isInline: Boolean(inlineMessageId && !chatId),
+        }),
+        {
+          preferEdit: Boolean(inlineMessageId && !chatId),
+          cardForPhoto: card,
+          attachFile: photo.attachFile,
+        }
+      );
+      return;
+    }
+
+    // 5. Shop purchases
+    if (data === 'shop_buy:stars' || data === 'shop_buy:credits') {
+      const currency: 'stars' | 'credits' = data === 'shop_buy:stars' ? 'stars' : 'credits';
+      const purchase = await mutateStore((store) => {
+        const existing = store.users[identity.telegramId]
+          ? hydrateUserWithTwentyOne(store, identity.telegramId, identity)
+          : undefined;
+        const allCards = [...STARTER_CARDS, ...store.customCards];
+        const outcome = processBotShopPurchase({
+          existingUser: existing,
+          identity,
+          currency,
+          allCards,
+          resetEpoch: store.resetEpoch,
+        });
+        store.users[identity.telegramId] = outcome.user;
+        return outcome;
+      });
+      await ack(purchase.ok ? 'Покупка успешна!' : 'Недостаточно средств', !purchase.ok);
+      await render(
+        buildNoticeRich({
+          title: purchase.ok ? '🛍 Покупка успешна!' : '⚠️ Не удалось купить',
+          body: purchase.text,
+          buttons: [btn('🛍 Магазин', { cb: 'nav:shop' }), btn('🏠 Меню', { cb: 'nav:home' })],
+        }),
+        { preferEdit: false }
+      );
+      return;
+    }
+
+    // 6. Market buy/cancel
+    if (data.startsWith('market_buy:')) {
+      const listingId = data.slice('market_buy:'.length).trim();
+      const tx = await mutateStore((store) => {
+        const buyer = hydrateUserWithTwentyOne(store, identity.telegramId, identity);
+        const listing = store.marketListings.find((l) => l.id === listingId);
+        if (!listing) {
+          return { ok: false, text: '❌ Лот не найден.', notifySellerId: undefined as string | undefined, notifySellerText: '' };
+        }
+        const sellerTgId = listing.sellerId.startsWith('tg:') ? listing.sellerId.slice(3) : undefined;
+        const seller = sellerTgId ? store.users[sellerTgId] : undefined;
+        const allCards = [...STARTER_CARDS, ...store.customCards];
+        const outcome = processBotMarketPurchase({ buyer, seller, listing, allCards });
+        store.users[identity.telegramId] = outcome.buyer;
+        if (outcome.ok) {
+          store.marketListings = store.marketListings.map((l) =>
+            l.id === listing.id ? outcome.listing : l
+          );
+          if (sellerTgId && outcome.seller) {
+            store.users[sellerTgId] = outcome.seller;
+          } else if (outcome.creditWebSellerId) {
+            store.pendingPayouts[outcome.creditWebSellerId] =
+              (store.pendingPayouts[outcome.creditWebSellerId] ?? 0) + listing.price;
+          }
+        }
+        return {
+          ok: outcome.ok,
+          text: outcome.text,
+          notifySellerId: outcome.ok && sellerTgId ? sellerTgId : undefined,
+          notifySellerText:
+            `💰 Твой лот #${listing.shortCode} (${listing.cardName}) куплен игроком ${outcome.listing.buyerName || 'игрок'}!\n` +
+            `Начислено: +${fmtCredits(listing.price)}`,
+        };
+      });
+      await ack(tx.ok ? 'Лот куплен!' : 'Не удалось купить', !tx.ok);
+      await render(
+        buildNoticeRich({
+          title: tx.ok ? '✅ Покупка на рынке' : '⚠️ Рынок',
+          body: tx.text,
+          buttons: [btn('🏪 К рынку', { cb: 'nav:market:0' }), btn('🏠 Меню', { cb: 'nav:home' })],
+        }),
+        { preferEdit: true }
+      );
+      if (tx.notifySellerId) {
+        await sendRichOrFallback(
+          token,
+          Number(tx.notifySellerId),
+          buildNoticeRich({
+            title: '💰 Продажа на рынке!',
+            body: tx.notifySellerText,
+            buttons: [btn('🏪 Рынок', { cb: 'nav:market:0' }), btn('🏠 Меню', { cb: 'nav:home' })],
+          })
+        ).catch(() => undefined);
+      }
+      return;
+    }
+
+    if (data.startsWith('market_cancel:')) {
+      const listingId = data.slice('market_cancel:'.length).trim();
+      const resCancel = await mutateStore((store) => {
+        const allCards = [...STARTER_CARDS, ...store.customCards];
+        const requester = checkpointBotUserIncome(
+          hydrateUserWithTwentyOne(store, identity.telegramId, identity),
+          allCards,
+          Date.now(),
+          store.resetEpoch
+        );
+        const listing = store.marketListings.find((l) => l.id === listingId);
+        if (!listing) return { ok: false, text: '❌ Лот не найден.' };
+        const outcome = processBotMarketCancel({ requester, listing });
+        if (outcome.ok) {
+          store.users[identity.telegramId] = outcome.requester;
+          store.marketListings = store.marketListings.map((l) =>
+            l.id === listing.id ? outcome.listing : l
+          );
+        }
+        return outcome;
+      });
+      await ack(resCancel.ok ? 'Лот снят!' : 'Ошибка', !resCancel.ok);
+      await render(
+        buildNoticeRich({
+          title: resCancel.ok ? '✅ Лот снят' : '⚠️ Ошибка',
+          body: resCancel.text,
+          buttons: [btn('🏪 К рынку', { cb: 'nav:market:0' }), btn('🏠 Меню', { cb: 'nav:home' })],
+        }),
+        { preferEdit: true }
+      );
+      return;
+    }
+
+    // 7. Admin panel callbacks (STRICTLY private DM + verified admin only!)
+    if (data.startsWith('adm:')) {
+      const snapshot = await readStore();
+      const userRec = snapshot.users[identity.telegramId];
+      if (!isPrivate || !isBotAdminIdentity(identity, userRec)) {
+        await ack('⛔ Доступ запрещён', true);
+        return;
+      }
+
+      if (data === 'adm:home') {
+        adminPromptSessions.delete(identity.telegramId);
+        await ack();
+        await render(await buildAdminHomeScreenFromStore(), { preferEdit: true });
+        return;
+      }
+
+      if (data.startsWith('adm:users:')) {
+        await ack();
+        const page = Number(data.slice('adm:users:'.length)) || 0;
+        const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+        await render(buildAdminUsersRich({ users: getMergedUsers(snapshot).filter((u) => !u.telegramId.startsWith('web:')), allCards, page }), {
+          preferEdit: true,
         });
         return;
-      } catch {
-        // Fallback to sending a new message if editMessageText rejects unchanged text
+      }
+
+      if (data.startsWith('adm:gc:') || data.startsWith('adm:gs:')) {
+        const parts = data.split(':');
+        const isStars = parts[1] === 'gs';
+        const targetId = parts[2];
+        const amount = Math.max(1, Math.min(100000, Number(parts[3]) || 0));
+        const updated = await mutateStore((store) => {
+          const target = store.users[targetId];
+          if (!target) return null;
+          if (isStars) target.starsCurrency = Math.max(0, (target.starsCurrency ?? 0) + amount);
+          else target.credits = Math.max(0, target.credits + amount);
+          store.users[targetId] = target;
+          return target;
+        });
+        await ack(updated ? `+${amount} ${isStars ? 'зв.' : 'кр.'} → ${fmtUserLabel(updated)}` : 'Игрок не найден', !updated);
+        const fresh = await readStore();
+        const allCards = [...STARTER_CARDS, ...fresh.customCards];
+        await render(buildAdminUsersRich({ users: getMergedUsers(fresh).filter((u) => !u.telegramId.startsWith('web:')), allCards, page: 0 }), {
+          preferEdit: true,
+        });
+        return;
+      }
+
+      if (data === 'adm:grant') {
+        adminPromptSessions.set(identity.telegramId, { mode: 'grant', expiresAt: Date.now() + 5 * 60_000 });
+        await ack();
+        await render(
+          buildNoticeRich({
+            title: '💰 Выдача валюты',
+            body: 'Отправь сообщение в формате:\n• @username 1000 — выдать кредиты\n• @username 10 зв — выдать звёзды\n• 123456789 500 — по Telegram ID\n\nДля отмены напиши «отмена».',
+            buttons: [btn('🔙 Админка', { cb: 'adm:home' })],
+          }),
+          { preferEdit: true }
+        );
+        return;
+      }
+
+      if (data.startsWith('adm:promos:')) {
+        adminPromptSessions.delete(identity.telegramId);
+        await ack();
+        const page = Number(data.slice('adm:promos:'.length)) || 0;
+        await render(buildAdminPromosRich({ promos: snapshot.promoCodes, page }), { preferEdit: true });
+        return;
+      }
+
+      if (data === 'adm:pnew') {
+        adminPromptSessions.set(identity.telegramId, { mode: 'promo', expiresAt: Date.now() + 5 * 60_000 });
+        await ack();
+        await render(
+          buildNoticeRich({
+            title: '➕ Новый промокод',
+            body: 'Отправь сообщение в одном из форматов:\n• BONUS1000 кредиты 1000 [лимит]\n• VIPSTARS звезды 5 [лимит]\n• GIFT карта Епик [лимит]\n\nДля отмены напиши «отмена».',
+            buttons: [btn('🔙 Промокоды', { cb: 'adm:promos:0' })],
+          }),
+          { preferEdit: true }
+        );
+        return;
+      }
+
+      if (data.startsWith('adm:pdel:')) {
+        const promoId = data.slice('adm:pdel:'.length).trim();
+        await mutateStore((store) => {
+          store.promoCodes = store.promoCodes.filter((p) => p.id !== promoId);
+        });
+        await ack('Промокод удалён');
+        const fresh = await readStore();
+        await render(buildAdminPromosRich({ promos: fresh.promoCodes, page: 0 }), { preferEdit: true });
+        return;
+      }
+
+      if (data === 'adm:sync_bot') {
+        const res = await registerBotSettingsAndCommands(token);
+        const guestMsg = res.guestOk
+          ? 'Guest: ON'
+          : /FRAGMENT/i.test(res.guestError ?? '')
+          ? 'Guest: нужен Fragment-юзернейм'
+          : 'Guest: OFF';
+        await ack(`Inline: ${res.inlineOk ? 'ON' : 'OFF'} · ${guestMsg}`, !res.guestOk);
+        await render(await buildAdminHomeScreenFromStore(), { preferEdit: true });
+        return;
+      }
+
+      if (data === 'adm:reset_ask') {
+        await ack();
+        await render(buildAdminResetConfirmRich(), { preferEdit: true });
+        return;
+      }
+
+      if (data === 'adm:reset_confirm') {
+        const newResetEpoch = Date.now();
+        await mutateStore((store) => {
+          store.users = {};
+          store.customCards = [];
+          store.limitedMinted = {};
+          store.marketListings = [];
+          store.pendingPayouts = {};
+          store.promoCodes = [];
+          store.twentyOneProfiles = {};
+          store.twentyOneMatches = {};
+          store.totalMessagesProcessed = 0;
+          store.resetEpoch = newResetEpoch;
+        });
+        processedMessageKeys.clear();
+        recentGroupWelcomes.clear();
+        consumedPullNonces.clear();
+        adminPromptSessions.clear();
+        await ack('Прогресс полностью сброшен!', true);
+        await render(await buildAdminHomeScreenFromStore(), { preferEdit: true });
+        return;
       }
     }
-    await callTelegramApi(token, 'sendMessage', {
-      chat_id: chatId,
-      text: lbText,
-      reply_markup: { inline_keyboard: inlineKeyboard },
-    });
-    return;
-  }
 
-  if (data.startsWith('inspect:')) {
-    const cardId = data.slice('inspect:'.length).trim();
-    const store = await readStore();
-    const allCards = [...STARTER_CARDS, ...store.customCards];
-    const user = store.users[String(cb.from.id)];
-    const inspection = buildBotCardInspection(user, cardId, allCards, store.limitedMinted);
-
-    if (inspection.found && inspection.card) {
-      await sendTelegramCardPhoto(token, chatId, inspection.card, inspection.caption);
-    } else {
-      await callTelegramApi(token, 'sendMessage', {
-        chat_id: chatId,
-        text: inspection.caption,
-      });
-    }
-  }
+    await ack();
+  });
 }
 
 let pollingActive = false;
@@ -969,25 +2890,7 @@ async function startTelegramBotPolling(): Promise<void> {
       botRuntime.botUsername = me.username;
     }
     await callTelegramApi(token, 'deleteWebhook', { drop_pending_updates: false });
-    try {
-      await callTelegramApi(token, 'setMyCommands', {
-        commands: [
-          { command: 'cardsdf', description: 'Открыть 1 карту (раз в 1.5 сек.)' },
-          { command: 'balance', description: 'Баланс, звёзды, доход и гарант' },
-          { command: 'cards', description: 'Мои открытые карты' },
-          { command: 'farm', description: 'Собрать накопленный фарм' },
-          { command: 'shop', description: 'Магазин (Епик 5★)' },
-          { command: 'market', description: 'Рынок игроков (карты от 4★)' },
-          { command: 'sell', description: 'Выставить карту 4★+ на рынок' },
-          { command: 'promo', description: 'Активировать промокод' },
-          { command: 'top', description: 'Таблица лидеров' },
-          { command: 'bonus', description: 'Единоразовый бонус +500 кр.' },
-          { command: 'help', description: 'Справка по командам' },
-        ],
-      });
-    } catch {
-      // Ignore command menu registration error
-    }
+    await registerBotSettingsAndCommands(token);
     botRuntime.online = true;
     botRuntime.lastError = null;
   } catch (err) {
@@ -1005,7 +2908,14 @@ async function startTelegramBotPolling(): Promise<void> {
         const updates = await callTelegramApi<TelegramApiUpdate[]>(token, 'getUpdates', {
           offset,
           timeout: 20,
-          allowed_updates: ['message', 'callback_query', 'my_chat_member'],
+          allowed_updates: [
+            'message',
+            'guest_message',
+            'inline_query',
+            'chosen_inline_result',
+            'callback_query',
+            'my_chat_member',
+          ],
         });
 
         botRuntime.lastPollAt = Date.now();
@@ -1014,7 +2924,6 @@ async function startTelegramBotPolling(): Promise<void> {
           for (const upd of updates) {
             if (!claimUpdateId(upd.update_id)) continue;
 
-            // Advance lastUpdateId in memory + single atomic write inside poll loop
             const isFresh = await mutateStore((store) => {
               store.lastPollAt = botRuntime.lastPollAt;
               if (upd.update_id <= store.lastUpdateId) return false;
@@ -1023,7 +2932,7 @@ async function startTelegramBotPolling(): Promise<void> {
             });
             if (!isFresh) continue;
 
-            // Dispatch non-blocking so one user's photo upload never stalls other users
+            // Dispatch non-blocking across users; per-user mutations stay strictly ordered
             void (async () => {
               try {
                 if (upd.my_chat_member) {
@@ -1032,7 +2941,13 @@ async function startTelegramBotPolling(): Promise<void> {
                   }
                   await handleMyChatMemberUpdate(upd.my_chat_member, token);
                 }
-                if (upd.message) {
+                if (upd.guest_message) {
+                  await handleGuestMessage(upd.guest_message, token);
+                }
+                if (upd.inline_query) {
+                  await handleInlineQuery(upd.inline_query, token);
+                }
+                if (upd.message?.chat) {
                   if (upd.message.chat.type === 'private') {
                     void syncPrivateChatMenuButton(token, upd.message.chat.id);
                   }
@@ -1084,13 +2999,13 @@ async function createServer() {
     const store = await readStore();
     const auth = resolveRequestAuth(req, store.users);
     if (auth.tgUser) {
-      const existing = store.users[auth.tgUser.id] ?? createNewBotUser({
+      const allCards = [...STARTER_CARDS, ...store.customCards];
+      const existing = hydrateUserWithTwentyOne(store, auth.tgUser.id, {
         telegramId: auth.tgUser.id,
         username: auth.tgUser.username,
         firstName: auth.tgUser.firstName,
         lastName: auth.tgUser.lastName,
       });
-      const allCards = [...STARTER_CARDS, ...store.customCards];
       const incomePerSecond = calculateTotalIncomePerSecond(allCards, existing.ownedCounts);
       const displayName = existing.username ? `@${existing.username}` : existing.firstName;
       res.json({
@@ -1243,6 +3158,8 @@ async function createServer() {
         } else if (promo.rewardType === 'stars') {
           user.starsCurrency = (user.starsCurrency ?? 0) + Math.max(0, Math.floor(promo.starsAmount ?? 0));
         } else if (grantedCard) {
+          const cp = checkpointBotUserIncome(user, allCards, Date.now(), store.resetEpoch);
+          Object.assign(user, cp);
           user.ownedCounts[grantedCard.id] = (user.ownedCounts[grantedCard.id] ?? 0) + 1;
           if (typeof grantedSerial === 'number') {
             user.ownedSerials = addSerial(user.ownedSerials, grantedCard.id, grantedSerial);
@@ -1307,42 +3224,9 @@ async function createServer() {
     const metric = normalizeLeaderboardMetric(req.query.metric);
     const store = await readStore();
     const allCards = [...STARTER_CARDS, ...store.customCards];
+    const mergedUsers = getMergedUsers(store);
 
     if (metric === 'rating') {
-      const mergedUsers = [...Object.values(store.users)];
-      const existingTgIds = new Set(mergedUsers.map((u) => String(u.telegramId)));
-      for (const profile of Object.values(store.twentyOneProfiles ?? {})) {
-        const played = profile.wins + profile.losses + profile.draws;
-        if (played <= 0) continue;
-        if (profile.playerId.startsWith('tg:')) {
-          const tgId = profile.playerId.slice(3);
-          if (existingTgIds.has(tgId)) continue;
-        }
-        mergedUsers.push({
-          telegramId: profile.playerId,
-          username: '',
-          firstName: profile.displayName || 'Игрок',
-          lastName: '',
-          startedAt: profile.updatedAt,
-          lastActiveAt: profile.updatedAt,
-          lastFarmClaimAt: profile.updatedAt,
-          credits: 0,
-          starsCurrency: 0,
-          totalPulls: 0,
-          pityCounter: 0,
-          ownedCounts: {},
-          battlesWon: 0,
-          battlesPlayed: 0,
-          commandCount: 0,
-          lastCommand: '',
-          rating: profile.rating,
-          twentyOneWins: profile.wins,
-          twentyOneLosses: profile.losses,
-          twentyOneDraws: profile.draws,
-          twentyOneStreak: profile.streak,
-          twentyOneBestStreak: profile.bestStreak,
-        });
-      }
       const entries = buildLeaderboard(mergedUsers, allCards, 'rating', 50).map((entry) => ({
         ...entry,
         isWebOnly: entry.telegramId.startsWith('web:'),
@@ -1356,7 +3240,12 @@ async function createServer() {
       return;
     }
 
-    const entries = buildLeaderboard(Object.values(store.users), allCards, metric, 50);
+    const entries = buildLeaderboard(
+      mergedUsers.filter((u) => !u.telegramId.startsWith('web:')),
+      allCards,
+      metric,
+      50
+    );
     res.json({
       metric,
       totalPlayers: Object.keys(store.users).length,
@@ -1401,6 +3290,19 @@ async function createServer() {
   ): TwentyOneProfile => {
     const existingProfile = store.twentyOneProfiles?.[player.playerId];
     const tgUser = player.tgId ? store.users[player.tgId] : undefined;
+    const pPlayed = existingProfile
+      ? Math.max(0, Math.floor(existingProfile.wins ?? 0)) +
+        Math.max(0, Math.floor(existingProfile.losses ?? 0)) +
+        Math.max(0, Math.floor(existingProfile.draws ?? 0))
+      : -1;
+    const uPlayed = tgUser
+      ? Math.max(0, Math.floor(tgUser.twentyOneWins ?? 0)) +
+        Math.max(0, Math.floor(tgUser.twentyOneLosses ?? 0)) +
+        Math.max(0, Math.floor(tgUser.twentyOneDraws ?? 0))
+      : -1;
+    if (existingProfile && pPlayed >= uPlayed) {
+      return { ...existingProfile, displayName: player.displayName || existingProfile.displayName };
+    }
     if (tgUser && typeof tgUser.rating === 'number') {
       return {
         playerId: player.playerId,
@@ -1413,9 +3315,6 @@ async function createServer() {
         bestStreak: Math.max(0, Math.floor(tgUser.twentyOneBestStreak ?? 0)),
         updatedAt: existingProfile?.updatedAt ?? tgUser.lastActiveAt ?? Date.now(),
       };
-    }
-    if (existingProfile) {
-      return { ...existingProfile, displayName: player.displayName || existingProfile.displayName };
     }
     return {
       playerId: player.playerId,
@@ -1529,6 +3428,8 @@ async function createServer() {
       };
 
       // Instant natural 21 resolution
+      let creditsReward = 0;
+      let creditsAfter: number | null = null;
       if (pScore.isBlackjack) {
         const pCards = playerHand.map((id) => cardMap.get(id)).filter((c): c is CardDefinition => Boolean(c));
         const bCards = botHand.map((id) => cardMap.get(id)).filter((c): c is CardDefinition => Boolean(c));
@@ -1539,8 +3440,18 @@ async function createServer() {
           playerTotal: pScore.total,
           currentStreak: profile.streak,
         });
+        creditsReward = calculateCreditReward({
+          outcome,
+          difficulty,
+          playerTotal: pScore.total,
+          currentStreak: profile.streak,
+        });
         profile = applyMatchResultToProfile(profile, outcome, delta, now);
         saveTwentyOneProfile(store, profile, player.tgId);
+        if (creditsReward > 0 && player.tgId && store.users[player.tgId]) {
+          store.users[player.tgId].credits += creditsReward;
+          creditsAfter = store.users[player.tgId].credits;
+        }
         match.phase = 'finished';
         match.outcome = outcome;
         match.ratingDelta = delta;
@@ -1551,7 +3462,7 @@ async function createServer() {
       if (!store.twentyOneMatches) store.twentyOneMatches = {};
       store.twentyOneMatches[player.playerId] = match;
 
-      return { profile, match: serializeMatch(match) };
+      return { profile, match: serializeMatch(match), creditsReward, creditsAfter };
     });
 
     if (!payload) {
@@ -1654,8 +3565,20 @@ async function createServer() {
         playerTotal: pScore.total,
         currentStreak: profile.streak,
       });
+      const creditsReward = calculateCreditReward({
+        outcome,
+        difficulty: match.difficulty,
+        playerTotal: pScore.total,
+        currentStreak: profile.streak,
+      });
       profile = applyMatchResultToProfile(profile, outcome, delta, now);
       saveTwentyOneProfile(store, profile, player.tgId);
+
+      let creditsAfter: number | null = null;
+      if (creditsReward > 0 && player.tgId && store.users[player.tgId]) {
+        store.users[player.tgId].credits += creditsReward;
+        creditsAfter = store.users[player.tgId].credits;
+      }
 
       match.phase = 'finished';
       match.outcome = outcome;
@@ -1664,7 +3587,7 @@ async function createServer() {
       match.botDrawsCount = drawsCount;
       match.finishedAt = now;
 
-      return { profile, match: serializeMatch(match) };
+      return { profile, match: serializeMatch(match), creditsReward, creditsAfter };
     });
 
     if ('error' in payload) {
@@ -1913,6 +3836,8 @@ async function createServer() {
       }
 
       if (tgUser && tgSellerRecord) {
+        const cp = checkpointBotUserIncome(tgSellerRecord, allCards, Date.now(), store.resetEpoch);
+        Object.assign(tgSellerRecord, cp);
         const nextQty = Math.max(0, (tgSellerRecord.ownedCounts[card.id] ?? 0) - 1);
         if (nextQty > 0) tgSellerRecord.ownedCounts[card.id] = nextQty;
         else delete tgSellerRecord.ownedCounts[card.id];
@@ -1996,6 +3921,8 @@ async function createServer() {
           return { ok: false as const, status: 400, error: 'Недостаточно кредитов для покупки.' };
         }
         const prevIncome = calculateTotalIncomePerSecond(allCards, buyerRecord.ownedCounts);
+        const cp = checkpointBotUserIncome(buyerRecord, allCards, Date.now(), store.resetEpoch);
+        Object.assign(buyerRecord, cp);
         buyerRecord.credits = Math.max(0, buyerRecord.credits - listing.price);
         buyerRecord.ownedCounts[listing.cardId] = (buyerRecord.ownedCounts[listing.cardId] ?? 0) + 1;
         buyerRecord.ownedSerials = addSerial(
@@ -2098,6 +4025,9 @@ async function createServer() {
       if (tgUser) {
         const owner = store.users[tgUser.id];
         if (owner) {
+          const allCards = [...STARTER_CARDS, ...store.customCards];
+          const cp = checkpointBotUserIncome(owner, allCards, Date.now(), store.resetEpoch);
+          Object.assign(owner, cp);
           owner.ownedCounts[listing.cardId] = (owner.ownedCounts[listing.cardId] ?? 0) + 1;
           owner.ownedSerials = addSerial(owner.ownedSerials, listing.cardId, listing.serialNumber);
           store.users[tgUser.id] = owner;
@@ -2239,6 +4169,10 @@ async function createServer() {
       store.totalMessagesProcessed = 0;
       store.resetEpoch = newResetEpoch;
     });
+    processedMessageKeys.clear();
+    recentGroupWelcomes.clear();
+    consumedPullNonces.clear();
+    adminPromptSessions.clear();
 
     res.json({ ok: true, resetEpoch: newResetEpoch });
   });
@@ -2421,7 +4355,21 @@ async function createServer() {
         botRuntime.lastError = err instanceof Error ? err.message : 'Chat member update error';
       }
     }
-    if (update?.message) {
+    if (update?.guest_message) {
+      try {
+        await handleGuestMessage(update.guest_message, token);
+      } catch (err) {
+        botRuntime.lastError = err instanceof Error ? err.message : 'Guest message error';
+      }
+    }
+    if (update?.inline_query) {
+      try {
+        await handleInlineQuery(update.inline_query, token);
+      } catch (err) {
+        botRuntime.lastError = err instanceof Error ? err.message : 'Inline query error';
+      }
+    }
+    if (update?.message?.chat) {
       try {
         await handleIncomingTelegramMessage(update.message, token);
       } catch (err) {

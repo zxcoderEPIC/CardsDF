@@ -4,6 +4,7 @@ import { STARTER_CARDS } from '../catalog/starterCards.ts';
 import {
   buildLeaderboard,
   formatBotLeaderboardText,
+  mergeUsersWithTwentyOneProfiles,
   normalizeLeaderboardMetric,
 } from './leaderboardEngine.ts';
 import type { BotUserRecord } from './telegramBotEngine.ts';
@@ -109,4 +110,42 @@ test('normalizeLeaderboardMetric and formatBotLeaderboardText handle empty and p
   });
   assert.match(populated, /🥇 @champ/);
   assert.match(populated, /1\/34 уник\./);
+});
+
+test('mergeUsersWithTwentyOneProfiles keeps real 21 RP when existing TG user lacks rating', () => {
+  const users = [
+    makeUser({ telegramId: '6387231859', username: 'yzjix', firstName: 'yzjix', credits: 452 }),
+  ];
+  const profiles = {
+    'tg:6387231859': {
+      playerId: 'tg:6387231859',
+      displayName: '@yzjix',
+      rating: 1292,
+      wins: 37,
+      losses: 45,
+      draws: 9,
+      streak: 1,
+      bestStreak: 4,
+      updatedAt: 1_797_690_228_335,
+    },
+    'web:guest1234': {
+      playerId: 'web:guest1234',
+      displayName: 'Гость',
+      rating: 1050,
+      wins: 4,
+      losses: 2,
+      draws: 0,
+      streak: 2,
+      bestStreak: 2,
+      updatedAt: 1_797_690_228_335,
+    },
+  };
+  const merged = mergeUsersWithTwentyOneProfiles(users, profiles);
+  const lb = buildLeaderboard(merged, STARTER_CARDS, 'rating', 10);
+  const yzjix = lb.find((e) => e.telegramId === '6387231859');
+  assert.ok(yzjix);
+  assert.equal(yzjix.rating, 1292);
+  assert.equal(yzjix.twentyOneWins, 37);
+  assert.equal(yzjix.twentyOneLosses, 45);
+  assert.equal(lb.find((e) => e.telegramId === 'web:guest1234')?.rating, 1050);
 });

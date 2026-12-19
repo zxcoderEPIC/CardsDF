@@ -183,11 +183,18 @@ export function PixelMapBackdrop({ dimmed = false }: PixelMapBackdropProps) {
         className="w-full h-full object-cover"
         style={{ imageRendering: 'pixelated' }}
       />
+      <img
+        src="/assets/df/backdrop-river.webp"
+        alt=""
+        aria-hidden="true"
+        className="absolute inset-0 w-full h-full object-cover opacity-35 mix-blend-normal"
+        style={{ imageRendering: 'pixelated' }}
+      />
       <div
         className="absolute inset-0"
         style={{
           background: dimmed
-            ? 'linear-gradient(180deg, rgba(16, 20, 12, 0.72) 0%, rgba(18, 22, 14, 0.84) 100%)'
+            ? 'linear-gradient(180deg, rgba(16, 20, 12, 0.72) 0%, rgba(18, 22, 14, 0.86) 100%)'
             : 'linear-gradient(180deg, rgba(14, 18, 10, 0.36) 0%, rgba(16, 20, 12, 0.62) 55%, rgba(12, 15, 9, 0.84) 100%)',
         }}
       />

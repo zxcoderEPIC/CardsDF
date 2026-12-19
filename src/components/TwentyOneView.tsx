@@ -33,6 +33,8 @@ interface TwentyOneStateResponse {
   profile: TwentyOneProfile;
   match: SerializedMatch | null;
   deckSize?: number;
+  creditsReward?: number;
+  creditsAfter?: number | null;
 }
 
 interface TwentyOneViewProps {
@@ -41,6 +43,7 @@ interface TwentyOneViewProps {
   playerName: string;
   onInspectCard: (card: CardDefinition) => void;
   onOpenLeaderboard: () => void;
+  onCreditsEarned?: (creditsReward: number, creditsAfter?: number | null) => void;
 }
 
 const DIFFICULTY_LIST: TwentyOneDifficulty[] = ['easy', 'normal', 'hard'];
@@ -52,8 +55,14 @@ function CardBackSlot() {
       aria-label="Скрытая карта бота"
     >
       <div className="w-full h-full border border-[#635d38] bg-[#2a311f] flex flex-col items-center justify-center gap-1.5">
-        <Spade className="w-7 h-7 text-[#f2cb46]/80" />
-        <span className="font-pixel text-[10px] text-[#d2ccb0]">21</span>
+        <img
+          src="/assets/df/icon.png"
+          alt=""
+          aria-hidden="true"
+          className="w-8 h-8 object-contain opacity-85"
+          style={{ imageRendering: 'pixelated' }}
+        />
+        <span className="font-pixel text-[10px] text-[#ffd84d]">DF · 21</span>
       </div>
     </div>
   );
@@ -84,11 +93,13 @@ export function TwentyOneView({
   playerName,
   onInspectCard,
   onOpenLeaderboard,
+  onCreditsEarned,
 }: TwentyOneViewProps) {
   const cardMap = useMemo(() => new Map(allCards.map((c) => [c.id, c])), [allCards]);
 
   const [profile, setProfile] = useState<TwentyOneProfile | null>(null);
   const [match, setMatch] = useState<SerializedMatch | null>(null);
+  const [lastCreditsReward, setLastCreditsReward] = useState<number>(0);
   const [difficulty, setDifficulty] = useState<TwentyOneDifficulty>('normal');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -212,6 +223,10 @@ export function TwentyOneView({
         throw new Error(data.error || 'Не удалось начать партию.');
       }
       tacticalAudio.playCardDeal();
+      setLastCreditsReward(data.creditsReward ?? 0);
+      if (data.creditsReward && data.creditsReward > 0) {
+        onCreditsEarned?.(data.creditsReward, data.creditsAfter);
+      }
       if (data.match.phase === 'finished') {
         animateBotReveal(data.match, data.profile);
       } else {
@@ -224,7 +239,7 @@ export function TwentyOneView({
     } finally {
       setBusy(false);
     }
-  }, [animateBotReveal, botRevealing, busy, clearRevealTimers, difficulty, playerId, playerName]);
+  }, [animateBotReveal, botRevealing, busy, clearRevealTimers, difficulty, onCreditsEarned, playerId, playerName]);
 
   const handleHit = useCallback(async () => {
     if (busy || botRevealing || !match || match.phase !== 'playing') return;
@@ -274,13 +289,17 @@ export function TwentyOneView({
       if (!res.ok || !data.match) {
         throw new Error(data.error || 'Не удалось завершить ход.');
       }
+      setLastCreditsReward(data.creditsReward ?? 0);
+      if (data.creditsReward && data.creditsReward > 0) {
+        onCreditsEarned?.(data.creditsReward, data.creditsAfter);
+      }
       animateBotReveal(data.match, data.profile);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Ошибка сервера.');
     } finally {
       setBusy(false);
     }
-  }, [animateBotReveal, botRevealing, busy, match, playerId, playerName]);
+  }, [animateBotReveal, botRevealing, busy, match, onCreditsEarned, playerId, playerName]);
 
   // Keyboard controls: H / Space -> Hit or Deal, S -> Stand
   useEffect(() => {
@@ -495,19 +514,26 @@ export function TwentyOneView({
             </span>
 
             {isFinished && match && (
-              <span
-                className={`font-tactical-mono text-xs sm:text-sm font-bold ${
-                  match.ratingDelta > 0
-                    ? 'text-[#9be87a]'
-                    : match.ratingDelta < 0
-                    ? 'text-[#ff8a8a]'
-                    : 'text-[#d2ccb0]'
-                }`}
-              >
-                {match.ratingDelta > 0
-                  ? `+${match.ratingDelta} RP`
-                  : `${match.ratingDelta} RP`}
-              </span>
+              <>
+                <span
+                  className={`font-tactical-mono text-xs sm:text-sm font-bold ${
+                    match.ratingDelta > 0
+                      ? 'text-[#9be87a]'
+                      : match.ratingDelta < 0
+                      ? 'text-[#ff8a8a]'
+                      : 'text-[#d2ccb0]'
+                  }`}
+                >
+                  {match.ratingDelta > 0
+                    ? `+${match.ratingDelta} RP`
+                    : `${match.ratingDelta} RP`}
+                </span>
+                {lastCreditsReward > 0 && (
+                  <span className="font-tactical-mono text-xs sm:text-sm font-bold text-[#ffd84d]">
+                    +{lastCreditsReward} кр.
+                  </span>
+                )}
+              </>
             )}
           </div>
 

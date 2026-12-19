@@ -51,10 +51,10 @@ export function TopCommandBar({
           className="flex items-center gap-2.5 whitespace-nowrap shrink-0 cursor-pointer group"
         >
           <img
-            src="/assets/aistudio/____________1_20261216235215_ae8020ff.png"
+            src="/assets/df/icon.png"
             alt="Иконка DroneflamesBruh"
-            referrerPolicy="no-referrer"
-            className="w-8 h-8 object-cover border-2 border-[#c8b252] shrink-0"
+            className="w-8 h-8 object-contain bg-[#1b2016] p-0.5 border-2 border-[#c8b252] shrink-0"
+            style={{ imageRendering: 'pixelated' }}
           />
           <div className="text-left leading-tight">
             <span className="font-pixel text-xs sm:text-sm text-[#ffd84d] group-hover:text-white df-text-shadow block">

@@ -2,7 +2,80 @@ import type { CardDefinition } from '../types/gacha.ts';
 import { calculateTotalIncomePerSecond } from './gachaEngine.ts';
 import type { BotUserRecord } from './telegramBotEngine.ts';
 
-import { INITIAL_RATING } from './twentyOneEngine.ts';
+import { INITIAL_RATING, type TwentyOneProfile } from './twentyOneEngine.ts';
+
+/**
+ * Merges `twentyOneProfiles` with `users` so Telegram users who played 21 before
+ * /start (or whose user record lacked synced RP) ALWAYS show their real rating
+ * and W/L/D stats everywhere — in /top, /api/leaderboard, inline mode, and profile.
+ */
+export function mergeUsersWithTwentyOneProfiles(
+  users: BotUserRecord[],
+  twentyOneProfiles?: Record<string, TwentyOneProfile>
+): BotUserRecord[] {
+  const byTgId = new Map<string, BotUserRecord>();
+  for (const u of users) {
+    byTgId.set(String(u.telegramId), { ...u });
+  }
+
+  for (const profile of Object.values(twentyOneProfiles ?? {})) {
+    if (!profile || typeof profile.playerId !== 'string') continue;
+    const played =
+      Math.max(0, Math.floor(profile.wins ?? 0)) +
+      Math.max(0, Math.floor(profile.losses ?? 0)) +
+      Math.max(0, Math.floor(profile.draws ?? 0));
+
+    if (profile.playerId.startsWith('tg:')) {
+      const tgId = profile.playerId.slice(3);
+      const existing = byTgId.get(tgId);
+      if (existing) {
+        const existingPlayed =
+          Math.max(0, Math.floor(existing.twentyOneWins ?? 0)) +
+          Math.max(0, Math.floor(existing.twentyOneLosses ?? 0)) +
+          Math.max(0, Math.floor(existing.twentyOneDraws ?? 0));
+        const profileHasData = played > 0 || typeof profile.rating === 'number';
+        const userMissingRating = typeof existing.rating !== 'number';
+        if (profileHasData && (userMissingRating || played > existingPlayed)) {
+          existing.rating = Math.max(0, Math.floor(profile.rating ?? INITIAL_RATING));
+          existing.twentyOneWins = Math.max(0, Math.floor(profile.wins ?? 0));
+          existing.twentyOneLosses = Math.max(0, Math.floor(profile.losses ?? 0));
+          existing.twentyOneDraws = Math.max(0, Math.floor(profile.draws ?? 0));
+          existing.twentyOneStreak = Math.max(0, Math.floor(profile.streak ?? 0));
+          existing.twentyOneBestStreak = Math.max(0, Math.floor(profile.bestStreak ?? 0));
+        }
+        continue;
+      }
+    }
+
+    if (played <= 0) continue;
+    byTgId.set(profile.playerId, {
+      telegramId: profile.playerId,
+      username: '',
+      firstName: profile.displayName || 'Игрок',
+      lastName: '',
+      startedAt: profile.updatedAt,
+      lastActiveAt: profile.updatedAt,
+      lastFarmClaimAt: profile.updatedAt,
+      credits: 0,
+      starsCurrency: 0,
+      totalPulls: 0,
+      pityCounter: 0,
+      ownedCounts: {},
+      battlesWon: 0,
+      battlesPlayed: 0,
+      commandCount: 0,
+      lastCommand: '',
+      rating: Math.max(0, Math.floor(profile.rating ?? INITIAL_RATING)),
+      twentyOneWins: Math.max(0, Math.floor(profile.wins ?? 0)),
+      twentyOneLosses: Math.max(0, Math.floor(profile.losses ?? 0)),
+      twentyOneDraws: Math.max(0, Math.floor(profile.draws ?? 0)),
+      twentyOneStreak: Math.max(0, Math.floor(profile.streak ?? 0)),
+      twentyOneBestStreak: Math.max(0, Math.floor(profile.bestStreak ?? 0)),
+    });
+  }
+
+  return Array.from(byTgId.values());
+}
 
 export type LeaderboardMetric = 'credits' | 'income' | 'cards' | 'rating';
 

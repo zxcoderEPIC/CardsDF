@@ -164,6 +164,8 @@ export default function App() {
           saveResetEpoch(data.resetEpoch);
           setProgress({ ...DEFAULT_PROGRESS });
           savePlayerProgress({ ...DEFAULT_PROGRESS });
+          setTgWallet(null);
+          void refreshAuth();
         }
       } catch {
         // Fallback to localStorage customCards
@@ -528,6 +530,26 @@ export default function App() {
                 tacticalAudio.playClick();
                 setLeaderboardMetric('rating');
                 setActiveTab('leaderboard');
+              }}
+              onCreditsEarned={(reward, creditsAfter) => {
+                if (tgWallet) {
+                  setTgWallet((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          credits:
+                            typeof creditsAfter === 'number'
+                              ? creditsAfter
+                              : prev.credits + reward,
+                        }
+                      : prev
+                  );
+                } else {
+                  setProgress((prev) => ({
+                    ...prev,
+                    credits: prev.credits + reward,
+                  }));
+                }
               }}
             />
           )}

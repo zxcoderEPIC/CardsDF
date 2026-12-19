@@ -51,6 +51,7 @@ export interface TwentyOneDifficultyConfig {
   standOn: number;
   winDelta: number;
   lossDelta: number;
+  winCredits: number;
   description: string;
 }
 
@@ -58,6 +59,8 @@ export const INITIAL_RATING = 1000;
 export const BLACKJACK_BONUS_RP = 5;
 export const STREAK_BONUS_THRESHOLD = 3;
 export const STREAK_BONUS_RP = 5;
+export const BLACKJACK_BONUS_CREDITS = 25;
+export const STREAK_BONUS_CREDITS = 20;
 
 export const TWENTY_ONE_DIFFICULTIES: Record<TwentyOneDifficulty, TwentyOneDifficultyConfig> = {
   easy: {
@@ -66,6 +69,7 @@ export const TWENTY_ONE_DIFFICULTIES: Record<TwentyOneDifficulty, TwentyOneDiffi
     standOn: 16,
     winDelta: 20,
     lossDelta: -12,
+    winCredits: 60,
     description: 'Стоп от 16 (добирает мягкие)',
   },
   normal: {
@@ -74,6 +78,7 @@ export const TWENTY_ONE_DIFFICULTIES: Record<TwentyOneDifficulty, TwentyOneDiffi
     standOn: 17,
     winDelta: 25,
     lossDelta: -15,
+    winCredits: 80,
     description: 'Добирает мягкие 17 и борется за победу',
   },
   hard: {
@@ -82,6 +87,7 @@ export const TWENTY_ONE_DIFFICULTIES: Record<TwentyOneDifficulty, TwentyOneDiffi
     standOn: 18,
     winDelta: 30,
     lossDelta: -18,
+    winCredits: 100,
     description: 'Оптимальный добор без пустых проигрышей',
   },
 };
@@ -179,6 +185,25 @@ export function calculateRatingDelta(params: {
     delta += STREAK_BONUS_RP;
   }
   return delta;
+}
+
+export function calculateCreditReward(params: {
+  outcome: TwentyOneOutcome;
+  difficulty: TwentyOneDifficulty;
+  playerTotal: number;
+  currentStreak: number;
+}): number {
+  if (params.outcome !== 'win' && params.outcome !== 'blackjack') return 0;
+  const cfg = TWENTY_ONE_DIFFICULTIES[params.difficulty];
+  let reward = cfg.winCredits;
+  if (params.outcome === 'blackjack' || params.playerTotal === 21) {
+    reward += BLACKJACK_BONUS_CREDITS;
+  }
+  const nextStreak = params.currentStreak + 1;
+  if (nextStreak >= STREAK_BONUS_THRESHOLD) {
+    reward += STREAK_BONUS_CREDITS;
+  }
+  return reward;
 }
 
 export function resolveTwentyOneOutcome(
