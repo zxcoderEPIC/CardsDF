@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Shield, Star, Sword, Trash2, Users, Wrench, X } from 'lucide-react';
 import type { CardDefinition } from '../types/gacha';
-import type { CardHolderSearchGroup } from '../logic/leaderboardEngine';
+import type { PublicCardHolderSearchGroup } from '../logic/leaderboardEngine';
 import {
   RARITY_LABELS,
   calculateDismantleCredits,
@@ -30,7 +30,7 @@ export function CardInspectorModal({
   onDismantleDuplicates,
   onDeleteCustomCard,
 }: CardInspectorModalProps) {
-  const [holderGroup, setHolderGroup] = useState<CardHolderSearchGroup | null>(null);
+  const [holderGroup, setHolderGroup] = useState<PublicCardHolderSearchGroup | null>(null);
   const [holdersLoading, setHoldersLoading] = useState(false);
 
   useEffect(() => {
@@ -49,7 +49,7 @@ export function CardInspectorModal({
       signal: controller.signal,
     })
       .then((res) => (res.ok ? res.json() : null))
-      .then((payload: { groups?: CardHolderSearchGroup[] } | null) => {
+      .then((payload: { groups?: PublicCardHolderSearchGroup[] } | null) => {
         if (cancelled) return;
         setHolderGroup(payload?.groups?.[0] ?? null);
       })
@@ -227,7 +227,7 @@ export function CardInspectorModal({
                 <div className="max-h-28 overflow-y-auto space-y-1 pr-1">
                   {holderGroup.holders.map((holder, idx) => (
                     <div
-                      key={holder.telegramId}
+                      key={idx}
                       className="flex items-center justify-between gap-2 text-[11px] font-tactical-mono bg-[#151811] border border-[#4b472c] px-2 py-1"
                     >
                       <span className="text-[#f4f1e1] truncate">

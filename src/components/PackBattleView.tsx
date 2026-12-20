@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Coins, Crown, Disc, LogOut, Play, Plus, Star, Swords, Users } from 'lucide-react';
-import type { CardDefinition } from '../types/gacha';
+import type { CardDefinition, StarRarity } from '../types/gacha';
 import {
   PACK_BATTLE_OPEN_OPTIONS,
   PACK_BATTLE_PLAYER_OPTIONS,
@@ -465,7 +465,7 @@ export function PackBattleView({
     cardMap.get(drop.cardId) ?? {
       id: drop.cardId,
       name: drop.cardName,
-      stars: (Math.min(5, Math.max(1, drop.stars)) as 1 | 2 | 3 | 4 | 5),
+      stars: Math.min(7, Math.max(1, drop.stars)) as StarRarity,
       damage: drop.damage,
       defense: drop.defense,
       cardClass: 'Обычный',

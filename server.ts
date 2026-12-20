@@ -8,6 +8,8 @@ import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
 import sharp from 'sharp';
 import { STARTER_CARDS } from './src/catalog/starterCards.ts';
+import { exchangeBoard, exchangeDuplicates, questBoard, questDay, visitProgression } from './src/logic/progressionEngine.ts';
+import { recordEconomyDetail, setEconomyActor, withEconomyReason } from './server/economyJournal.ts';
 import {
   PITY_THRESHOLD,
   PULL_COST_FIVE,
@@ -100,6 +102,7 @@ import {
   mutateStore,
   readStore,
   verifyPasscodeConstantTime,
+  type PersistedBotStore,
 } from './server/botStore.ts';
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import { getOrCreateUser } from './src/db/users.ts';
@@ -369,6 +372,7 @@ function resolveRequestAuth(
   const rawInitData = String(req.headers['x-telegram-init-data'] || '').trim();
   const tgUser = rawInitData ? verifyTelegramInitData(rawInitData, getBotToken()) : null;
   const tokenPayload = verifyAdminToken(getBearerOrHeaderToken(req));
+  if (tgUser) setEconomyActor(`tg:${tgUser.id}`);
 
   let isAdmin = false;
   let adminReason: RequestAuthInfo['adminReason'] = null;
@@ -1273,6 +1277,124 @@ async function sendPullOutcomeRich(params: {
   }
 }
 
+function markGameVisit(store: PersistedBotStore, user: BotUserRecord, now = Date.now()) {
+  const firstVisit = user.dailyProgression?.day !== questDay(now);
+  const catalog = [...STARTER_CARDS, ...store.customCards];
+  const daily = visitProgression(user, catalog, now);
+  if (firstVisit) {
+    user.lastActiveAt = now;
+    recordEconomyDetail(store, { type: 'check_in', playerId: `tg:${user.telegramId}`, day: daily.day, streak: daily.streak });
+  }
+  return daily;
+}
+
+function getListedCardIds(store: PersistedBotStore, telegramId: string): Set<string> {
+  return new Set(store.marketListings
+    .filter((listing) => listing.status === 'active' && listing.sellerId === `tg:${telegramId}`)
+    .map((listing) => listing.cardId));
+}
+
+function progressionView(store: PersistedBotStore, user: BotUserRecord, now: number) {
+  const daily = markGameVisit(store, user, now);
+  return {
+    ...questBoard(daily),
+    exchanges: exchangeBoard(user, [...STARTER_CARDS, ...store.customCards], getListedCardIds(store, user.telegramId), daily)
+      .map(({ sources: _sources, ...recipe }) => recipe),
+  };
+}
+
+const QUEST_PROMO_ID = 'progression:launch-v1';
+const QUEST_PROMO_CODE = 'CARDSQUEST';
+
+async function seedQuestPromo() {
+  const snapshot = await readStore();
+  if (snapshot.progressionPromoSeeded) return;
+  await withEconomyReason(() => 'system:progression_launch_promo', () => mutateStore((store) => {
+    if (store.progressionPromoSeeded) return;
+    if (store.promoCodes.some((promo) => normalizePromoCode(promo.code) === QUEST_PROMO_CODE)) {
+      console.warn('[progression] Launch promo code already exists; existing promo retained.');
+    } else {
+      store.promoCodes.push({
+        id: QUEST_PROMO_ID,
+        code: QUEST_PROMO_CODE,
+        rewardType: 'credits',
+        creditsAmount: 300,
+        telegramOnly: true,
+        usedBy: [],
+        expiresAt: null,
+        createdAt: Date.now(),
+        createdBy: 'system',
+      });
+    }
+    store.progressionPromoSeeded = true;
+  }));
+}
+
+function buildQuestNotice(board: ReturnType<typeof progressionView>): InputRichMessage {
+  const labels = { visit: 'Зайти в игру', pull: 'Открыть карт', farm: 'Собрать кредитов на ферме' };
+  const openApp = getPublicAppUrl();
+  return buildNoticeRich({
+    title: `🔥 Квесты · ${board.streak} дн. подряд`,
+    body: [
+      `×${board.multiplier} к наградам. ×1,2 с 5-го дня, ×1,5 с 14-го. Новый день в 00:00 UTC.`,
+      ...board.quests.map((quest) =>
+        `${labels[quest.id]} · ${quest.progress}/${quest.target} · +${quest.reward} кр.${quest.claimed ? ' ✓' : ''}`
+      ),
+      'Обмен дублей доступен в разделе «Квесты» мини-приложения.',
+    ].join('\n'),
+    buttons: [
+      ...board.quests.filter((quest) => !quest.claimed && quest.progress >= quest.target).map((quest) =>
+        btn(`Забрать +${quest.reward} кр.`, { cb: `quest:claim:${quest.id}:${board.day}` })
+      ),
+      ...(openApp ? [btn('🎮 Открыть игру', { webAppUrl: openApp })] : []),
+      btn('🏠 Меню', { cb: 'nav:home' }),
+    ],
+  });
+}
+
+function claimQuest(store: PersistedBotStore, user: BotUserRecord, id: string, day: number, now: number) {
+  const daily = markGameVisit(store, user, now);
+  const quest = questBoard(daily).quests.find((item) => item.id === id);
+  if (daily.day !== day || !quest || quest.claimed || quest.progress < quest.target) return null;
+  daily.claimed.push(quest.id);
+  user.credits += quest.reward;
+  user.lastActiveAt = now;
+  recordEconomyDetail(store, { type: 'quest_reward', playerId: `tg:${user.telegramId}`, quest: quest.id, day, credits: quest.reward });
+  return quest.reward;
+}
+
+function collectFarm(store: PersistedBotStore, user: BotUserRecord, catalog: CardDefinition[], now: number) {
+  const daily = markGameVisit(store, user, now);
+  const accrued = accrueBotUserIncome(user, catalog, now, store.resetEpoch);
+  daily.farmed += accrued.farmedCredits;
+  if (accrued.farmedCredits > 0) {
+    recordEconomyDetail(store, { type: 'farm_claim', playerId: `tg:${user.telegramId}`, credits: accrued.farmedCredits });
+  }
+  return accrued;
+}
+
+function recordPull(
+  store: PersistedBotStore,
+  user: BotUserRecord,
+  result: ReturnType<typeof performGachaPull>,
+  now: number,
+) {
+  const daily = markGameVisit(store, user, now);
+  daily.pulled += result.items.length;
+  recordEconomyDetail(store, {
+    type: 'pull',
+    playerId: `tg:${user.telegramId}`,
+    spentCredits: result.spentCredits,
+    refundedCredits: result.refundedCredits,
+    pityBefore: user.pityCounter,
+    pityAfter: result.newPityCounter,
+    drops: result.items.map(({ card, serialNumber, isNew, duplicateRefund }) => ({
+      cardId: card.id, stars: card.stars, serialNumber, isNew, duplicateRefund,
+    })),
+  });
+  return daily;
+}
+
 async function executeUserPull(
   store: Awaited<ReturnType<typeof readStore>>,
   identity: TelegramIdentity,
@@ -1335,6 +1457,7 @@ async function executeUserPull(
     pityCounter: baseUser.pityCounter,
     limitedMinted: workingMinted,
   });
+  recordPull(store, baseUser, result, now);
 
   // Checkpoint old-rate farm BEFORE changing ownedCounts (fixes Bug #1)
   const checkpointed = checkpointBotUserIncome(baseUser, allCards, now, store.resetEpoch);
@@ -1423,6 +1546,7 @@ async function registerBotSettingsAndCommands(token: string): Promise<{ inlineOk
 
   const privateCommands = [
     { command: 'start', description: 'Меню с кнопками и профиль' },
+    { command: 'quests', description: 'Квесты, огонёк и обмен дублей' },
     { command: 'daily', description: 'Ежедневный бонус +300–500 кр.' },
     { command: 'cardsdf', description: `Открыть 1 карту (${PULL_COST_SINGLE} кр.)` },
     { command: 'balance', description: 'Профиль, доход и рейтинг 21' },
@@ -1718,7 +1842,29 @@ async function handleAdminTextPrompt(
   return false;
 }
 
+const GAME_COMMANDS = new Set([
+  '/start', '/menu', '/quests', '/cardsdf', '/pull', '/pull1', '/pull5', '/daily', '/farm', '/balance',
+  '/cards', '/shop', '/market', '/top', '/sell', '/buy', '/cancel', '/promo', '/bonus', '/help',
+]);
+
+async function checkInExistingTelegramPlayer(identity: TelegramIdentity) {
+  const store = await readStore();
+  const user = store.users[identity.telegramId];
+  if (user && user.dailyProgression?.day !== questDay(Date.now())) {
+    await mutateStore((working) => {
+      const current = working.users[identity.telegramId];
+      if (current) markGameVisit(working, current);
+    });
+  }
+}
+
 async function handleIncomingTelegramMessage(msg: TelegramApiMessage, token: string): Promise<void> {
+  const command = msg.text?.trim().toLowerCase().split(/[\s@]/, 1)[0] ?? '';
+  return withEconomyReason(() => `telegram:message:${GAME_COMMANDS.has(command) ? command.slice(1) : 'other'}`,
+    () => processIncomingTelegramMessage(msg, token), msg.from ? `tg:${msg.from.id}` : undefined);
+}
+
+async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: string): Promise<void> {
   if (!msg.chat) return;
   const chatId = msg.chat.id;
   const isGroup = msg.chat.type === 'group' || msg.chat.type === 'supergroup';
@@ -1760,6 +1906,18 @@ async function handleIncomingTelegramMessage(msg: TelegramApiMessage, token: str
   await enqueueUserAction(identity.telegramId, async () => {
     const lowerText = text.trim().toLowerCase();
     const firstWord = lowerText.split(/\s+/)[0]?.split('@')[0] ?? '';
+    if (GAME_COMMANDS.has(firstWord)) await checkInExistingTelegramPlayer(identity);
+
+    if (isPrivate && firstWord === '/quests') {
+      const progress = await mutateStore((store) => {
+        const user = hydrateUserWithTwentyOne(store, identity.telegramId, identity);
+        const board = progressionView(store, user, Date.now());
+        store.users[identity.telegramId] = user;
+        return board;
+      });
+      await sendRichOrFallback(token, chatId, buildQuestNotice(progress));
+      return;
+    }
 
     // Check active admin text prompt in DM
     if (isPrivate && !firstWord.startsWith('/')) {
@@ -1799,6 +1957,7 @@ async function handleIncomingTelegramMessage(msg: TelegramApiMessage, token: str
       const outcome = await mutateStore((store) => {
         const isNewStart = !store.users[identity.telegramId];
         const user = hydrateUserWithTwentyOne(store, identity.telegramId, identity);
+        markGameVisit(store, user);
         user.lastActiveAt = Date.now();
         user.commandCount += 1;
         user.lastCommand = '/start';
@@ -1957,7 +2116,7 @@ async function handleIncomingTelegramMessage(msg: TelegramApiMessage, token: str
           return { cooldown: waitSec };
         }
         const allCards = [...STARTER_CARDS, ...store.customCards];
-        const accrued = accrueBotUserIncome(user, allCards, now, store.resetEpoch);
+        const accrued = collectFarm(store, user, allCards, now);
         const nextUser: BotUserRecord = {
           ...accrued.updatedUser,
           lastActiveAt: now,
@@ -2114,6 +2273,18 @@ async function handleIncomingTelegramMessage(msg: TelegramApiMessage, token: str
         resetEpoch: store.resetEpoch,
         checkSecretUnlock: checkSecretAdminCode,
       });
+      if (outcome.pullResult || outcome.farmedCredits) {
+        const now = Date.now();
+        const before = existing ?? createNewBotUser(identity, now, store.resetEpoch);
+        if (outcome.pullResult) {
+          outcome.user.dailyProgression = recordPull(store, before, outcome.pullResult, now);
+        } else if (outcome.farmedCredits) {
+          const daily = markGameVisit(store, before, now);
+          daily.farmed += outcome.farmedCredits;
+          outcome.user.dailyProgression = daily;
+          recordEconomyDetail(store, { type: 'farm_claim', playerId: `tg:${identity.telegramId}`, credits: outcome.farmedCredits });
+        }
+      }
       store.users[identity.telegramId] = outcome.user;
       if (outcome.updatedLimitedMinted) store.limitedMinted = outcome.updatedLimitedMinted;
       if (outcome.updatedListings) store.marketListings = outcome.updatedListings;
@@ -2158,6 +2329,11 @@ async function handleIncomingTelegramMessage(msg: TelegramApiMessage, token: str
 }
 
 async function handleGuestMessage(msg: TelegramApiMessage, token: string): Promise<void> {
+  return withEconomyReason(() => 'telegram:guest', () => processGuestMessage(msg, token),
+    msg.from ? `tg:${msg.from.id}` : undefined);
+}
+
+async function processGuestMessage(msg: TelegramApiMessage, token: string): Promise<void> {
   const guestQueryId = typeof msg.guest_query_id === 'string' ? msg.guest_query_id.trim() : '';
   const caller = msg.guest_bot_caller_user ?? msg.from;
   if (!guestQueryId || !caller || caller.is_bot) return;
@@ -2219,7 +2395,7 @@ async function handleGuestMessage(msg: TelegramApiMessage, token: string): Promi
     const outcome = await mutateStore((store) => {
       const user = hydrateUserWithTwentyOne(store, identity.telegramId, identity);
       const allCards = [...STARTER_CARDS, ...store.customCards];
-      const accrued = accrueBotUserIncome(user, allCards, Date.now(), store.resetEpoch);
+      const accrued = collectFarm(store, user, allCards, Date.now());
       const nextUser: BotUserRecord = { ...accrued.updatedUser, lastActiveAt: Date.now(), lastCommand: 'guest:farm' };
       store.users[identity.telegramId] = nextUser;
       store.totalMessagesProcessed += 1;
@@ -2643,7 +2819,14 @@ async function handleMyChatMemberUpdate(
   await sendGroupWelcomeIfNeeded(token, update.chat.id);
 }
 
-async function handleIncomingCallbackQuery(
+async function handleIncomingCallbackQuery(cb: TelegramApiCallbackQuery, token: string): Promise<void> {
+  const category = cb.data?.split(':', 1)[0];
+  const reason = category && ['nav', 'act', 'market', 'shop', 'quest', 'adm', 'top', 'inspect'].includes(category)
+    ? category : 'other';
+  return withEconomyReason(() => `telegram:callback:${reason}`, () => processIncomingCallbackQuery(cb, token), `tg:${cb.from.id}`);
+}
+
+async function processIncomingCallbackQuery(
   cb: TelegramApiCallbackQuery,
   token: string
 ): Promise<void> {
@@ -2696,6 +2879,21 @@ async function handleIncomingCallbackQuery(
   };
 
   await enqueueUserAction(identity.telegramId, async () => {
+    if (/^(nav|act|top|market|shop|quest):/.test(data)) await checkInExistingTelegramPlayer(identity);
+    if (isPrivate && (data === 'nav:quests' || data.startsWith('quest:claim:'))) {
+      const [, , id, day] = data.split(':');
+      const result = await mutateStore((store) => {
+        const now = Date.now();
+        const user = hydrateUserWithTwentyOne(store, identity.telegramId, identity);
+        const reward = data === 'nav:quests' ? undefined : claimQuest(store, user, id, Number(day), now);
+        const board = progressionView(store, user, now);
+        store.users[identity.telegramId] = user;
+        return { reward, board };
+      });
+      await ack(result.reward === null ? 'Награда пока недоступна' : result.reward ? `+${result.reward} кр.` : undefined);
+      await render(buildQuestNotice(result.board), { preferEdit: true });
+      return;
+    }
     // 1. Navigation screens (home, profile, cards, market, shop, help, sell_help)
     if (data === 'nav:home') {
       await ack();
@@ -2895,7 +3093,7 @@ async function handleIncomingCallbackQuery(
           return { cooldown: Math.max(0.1, (FARM_COOLDOWN_MS - (now - safeLastCmd)) / 1000).toFixed(1) };
         }
         const allCards = [...STARTER_CARDS, ...store.customCards];
-        const accrued = accrueBotUserIncome(user, allCards, now, store.resetEpoch);
+        const accrued = collectFarm(store, user, allCards, now);
         const nextUser: BotUserRecord = {
           ...accrued.updatedUser,
           lastActiveAt: now,
@@ -3443,6 +3641,7 @@ async function createServer() {
 
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '4mb' }));
+  app.use((req, _res, next) => withEconomyReason(() => `http:${req.method}:${req.route?.path ?? 'unmatched'}`, next));
 
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -3587,6 +3786,60 @@ async function createServer() {
       displayName: null,
       resetEpoch: store.resetEpoch ?? 0,
     });
+  });
+
+  async function updateProgression(req: express.Request, res: express.Response) {
+    const snapshot = await readStore();
+    const { tgUser } = resolveRequestAuth(req, snapshot.users);
+    if (!tgUser) {
+      res.status(401).json({ error: 'Открой игру из Telegram, чтобы продолжить.' });
+      return;
+    }
+    const { action } = req.params;
+    if (action !== 'visit' && action !== 'claim' && action !== 'exchange') {
+      res.status(404).json({ error: 'Действие не найдено.' });
+      return;
+    }
+    const body = req.body as { day?: number; quest?: string; cardId?: string } | undefined;
+    const existing = snapshot.users[tgUser.id];
+    const requestedAt = Date.now();
+    if (action === 'visit' && existing?.dailyProgression?.day === questDay(requestedAt)) {
+      res.json({ board: progressionView(snapshot, existing, requestedAt) });
+      return;
+    }
+    const result = await mutateStore((store) => {
+      const now = Date.now();
+      const user = hydrateUserWithTwentyOne(store, tgUser.id, {
+        telegramId: tgUser.id, username: tgUser.username, firstName: tgUser.firstName, lastName: tgUser.lastName,
+      });
+      store.users[tgUser.id] = user;
+      markGameVisit(store, user, now);
+      let error: string | undefined;
+      let message: string | undefined;
+      if (action !== 'visit' && body?.day !== questDay(now)) {
+        error = 'Начался новый игровой день. Проверь обновлённые задания и обмены.';
+      } else if (action === 'claim') {
+        const reward = claimQuest(store, user, body?.quest ?? '', questDay(now), now);
+        if (reward === null) error = 'Квест ещё не выполнен или награда уже получена.';
+        else message = `Получено ${reward} кр.`;
+      } else if (action === 'exchange') {
+        const catalog = [...STARTER_CARDS, ...store.customCards];
+        const cardId = body?.cardId ?? '';
+        const updated = exchangeDuplicates(user, catalog, getListedCardIds(store, tgUser.id), cardId, now, store.resetEpoch);
+        if (!updated) {
+          error = 'Этот обмен больше недоступен. Проверь количество дублей и доступные карты.';
+        } else {
+          store.users[tgUser.id] = updated;
+          recordEconomyDetail(store, { type: 'exchange', playerId: `tg:${tgUser.id}`, cardId });
+          message = `В коллекции новая карта: ${catalog.find((card) => card.id === cardId)?.name}.`;
+        }
+      }
+      return { board: progressionView(store, store.users[tgUser.id], now), error, message };
+    });
+    res.status(result.error ? 409 : 200).json(result);
+  }
+  app.post('/api/progression/:action', (req, res, next) => {
+    void updateProgression(req, res).catch(next);
   });
 
   // Promocode redemption endpoint (also handles secret admin unlock without echoing code)
@@ -3818,11 +4071,17 @@ async function createServer() {
       limitHoldersPerCard: 50,
     });
 
+    const { tgUser } = resolveRequestAuth(req, store.users);
     res.json({
       query,
       cardId: cardId || null,
       totalPlayers: users.length,
-      groups,
+      groups: groups.map((group) => ({
+        ...group,
+        holders: group.holders.map(({ telegramId, ...holder }) => ({
+          ...holder, isViewer: telegramId === tgUser?.id,
+        })),
+      })),
     });
   });
 
@@ -4066,6 +4325,7 @@ async function createServer() {
       if (pScore.isBust) {
         const now = Date.now();
         const delta = calculateRatingDelta({
+          difficulty: match.difficulty,
           outcome: 'loss',
           playerTotal: pScore.total,
           currentStreak: profile.streak,
@@ -4110,6 +4370,8 @@ async function createServer() {
       const pScore = scoreTwentyOneHand(pCards);
 
       const { drawsCount } = runBotTurn({
+        difficulty: match.difficulty,
+        playerTotal: scoreTwentyOneHand(pCards).total,
         botHandIds: match.botHand,
         deckCardIds: match.deckCardIds,
         cardMap,
@@ -4124,11 +4386,13 @@ async function createServer() {
       let profile = getOrInitTwentyOneProfile(store, player);
       const now = Date.now();
       const delta = calculateRatingDelta({
+        difficulty: match.difficulty,
         outcome,
         playerTotal: pScore.total,
         currentStreak: profile.streak,
       });
       const creditsReward = calculateCreditReward({
+        difficulty: match.difficulty,
         outcome,
         playerTotal: pScore.total,
         currentStreak: profile.streak,
@@ -4291,6 +4555,15 @@ async function createServer() {
     room.totalPotCardsCount = resolved.allDrops.length;
     room.status = 'finished';
     room.finishedAt = now;
+    recordEconomyDetail(store, {
+      type: 'pack_battle',
+      roomId: room.roomId,
+      winnerId: resolved.winnerId,
+      results: resolved.results.map(({ playerId, drops }) => ({
+        playerId,
+        drops: drops.map(({ roundIndex, cardId, serialNumber }) => ({ roundIndex, cardId, serialNumber })),
+      })),
+    });
 
     for (const participant of room.players) {
       if (participant.tgId && store.users[participant.tgId]) {
@@ -5457,6 +5730,7 @@ async function createServer() {
     });
   }
 
+  await seedQuestPromo();
   httpServer.listen(PORT, HOST, () => {
     console.log(`DroneflamesBruh server listening on http://${HOST}:${PORT}`);
     void startTelegramBotPolling();

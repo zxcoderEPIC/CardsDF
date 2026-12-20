@@ -294,6 +294,10 @@ export interface CardHolderSearchGroup {
   holders: CardHolderEntry[];
 }
 
+export type PublicCardHolderSearchGroup = Omit<CardHolderSearchGroup, 'holders'> & {
+  holders: Array<Omit<CardHolderSearchGroup['holders'][number], 'telegramId'> & { isViewer: boolean }>;
+};
+
 export function searchCardHolders(params: {
   users: BotUserRecord[];
   allCards: CardDefinition[];

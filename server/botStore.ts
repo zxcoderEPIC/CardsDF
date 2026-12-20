@@ -9,6 +9,9 @@ import { INITIAL_RATING } from '../src/logic/twentyOneEngine.ts';
 import type { PackBattleRoom } from '../src/logic/packBattleEngine.ts';
 import { db, isSqlConfigured } from '../src/db/index.ts';
 import { botStoreState } from '../src/db/schema.ts';
+import {
+  archiveEconomyFrames, economyContext, makeEconomyFrame, type EconomyFrame,
+} from './economyJournal.ts';
 
 export interface WebWalletRecord {
   playerId: string;
@@ -33,6 +36,8 @@ export interface PersistedBotStore {
   twentyOneMatches: Record<string, TwentyOneMatchRecord>;
   packBattleRooms: Record<string, PackBattleRoom>;
   webWallets: Record<string, WebWalletRecord>;
+  economyOutbox?: EconomyFrame[];
+  progressionPromoSeeded?: boolean;
 }
 
 const STORE_ROW_ID = 'primary';
@@ -43,6 +48,7 @@ const STORE_PATH = process.env.BOT_STORE_PATH
   ? path.resolve(process.env.BOT_STORE_PATH)
   : path.resolve(process.cwd(), 'data', 'bot-store.json');
 const DATA_DIR = path.dirname(STORE_PATH);
+const ECONOMY_DIR = `${STORE_PATH}.economy`;
 
 const DEFAULT_STORE: PersistedBotStore = {
   users: {},
@@ -228,6 +234,8 @@ function normalizeStore(raw: unknown): PersistedBotStore {
       parsed.webWallets && typeof parsed.webWallets === 'object'
         ? parsed.webWallets
         : {},
+    economyOutbox: Array.isArray(parsed.economyOutbox) ? parsed.economyOutbox : [],
+    progressionPromoSeeded: parsed.progressionPromoSeeded === true,
   };
 }
 
@@ -412,6 +420,22 @@ class MutatorError extends Error {
 export function mutateStore<T>(
   mutator: (current: PersistedBotStore) => Promise<T> | T
 ): Promise<T> {
+  const flush = async (store: PersistedBotStore) => {
+    try {
+      await archiveEconomyFrames(ECONOMY_DIR, store.economyOutbox ?? []);
+      store.economyOutbox = [];
+    } catch (error) {
+      console.error('[economy] Journal pending; archive write failed:', error);
+    }
+  };
+  const apply = async (working: PersistedBotStore) => {
+    await flush(working);
+    const before = structuredClone(working);
+    const result = await mutator(working);
+    const frame = makeEconomyFrame(before, working, economyContext());
+    if (frame) working.economyOutbox = [...(working.economyOutbox ?? []), frame];
+    return result;
+  };
   const run = async (): Promise<T> => {
     if (canAttemptSql()) {
       let committedState: PersistedBotStore | null = null;
@@ -438,7 +462,7 @@ export function mutateStore<T>(
           }
 
           try {
-            mutatorResult = await mutator(working);
+            mutatorResult = await apply(working);
           } catch (appErr) {
             throw new MutatorError(appErr);
           }
@@ -471,6 +495,7 @@ export function mutateStore<T>(
           await writeBackupToDisk(committedState, ver).catch((err) => {
             console.error('[botStore] Failed to update local backup after SQL commit:', err);
           });
+          await flush(committedState);
         }
 
         return mutatorResult;
@@ -484,15 +509,15 @@ export function mutateStore<T>(
     }
 
     // Fallback (or SQL not configured): mutate in-memory state and persist atomically to disk.
-    const current = cachedStore ?? (await loadStoreFromDisk());
-    const result = await mutator(current);
+    const current = structuredClone(cachedStore ?? (await loadStoreFromDisk()));
+    const result = await apply(current);
+    await writeBackupToDisk(current, stateVersion + 1);
     cachedStore = current;
     stateVersion += 1;
-    const ver = stateVersion;
     if (isSqlConfigured()) {
       pendingLocalSync = true;
     }
-    await writeBackupToDisk(current, ver);
+    await flush(current);
     return result;
   };
 

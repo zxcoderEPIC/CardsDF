@@ -20,6 +20,8 @@ import {
 import { checkPromoEligibility, normalizePromoCode } from './promoEngine.ts';
 import { formatBotCardHoldersText, searchCardHolders } from './leaderboardEngine.ts';
 
+import type { DailyProgression } from './progressionEngine.ts';
+
 export interface BotUserRecord {
   telegramId: string;
   username: string;
@@ -43,6 +45,7 @@ export interface BotUserRecord {
   bonusClaimed?: boolean;
   lastDailyClaimAt?: number;
   dailyStreak?: number;
+  dailyProgression?: DailyProgression;
   lastGroupPullAt?: number;
   lastPullAt?: number;
   nextPullAllowedAt?: number;
@@ -187,6 +190,8 @@ export interface BotReply {
   updatedLimitedMinted?: Record<string, number>;
   updatedListings?: MarketListing[];
   updatedPromoCodes?: PromoCodeRecord[];
+  pullResult?: ReturnType<typeof performGachaPull>;
+  farmedCredits?: number;
 }
 
 export function getBotKeyboard(bonusClaimed: boolean): string[][] {
@@ -673,6 +678,7 @@ export function processBotTextMessage(params: {
       user,
       keyboard,
       photoCard: item.card,
+      pullResult: result,
       updatedLimitedMinted: workingMinted,
       inlineKeyboard: [
         [
@@ -802,6 +808,7 @@ export function processBotTextMessage(params: {
       isNewStart,
       user,
       keyboard,
+      pullResult: result,
       updatedLimitedMinted: workingMinted,
       ...(featuredPhotoCard ? { photoCard: featuredPhotoCard } : {}),
       text:
@@ -892,6 +899,7 @@ export function processBotTextMessage(params: {
       isNewStart,
       user,
       keyboard,
+      farmedCredits,
       text:
         (farmedCredits > 0
           ? `💰 Собрано с карт: +${farmedCredits.toLocaleString('ru-RU')} кр.!\n`

@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { Coins, Layers, RefreshCw, Search, Spade, Trophy, Users, Zap } from 'lucide-react';
 import type {
-  CardHolderSearchGroup,
+  PublicCardHolderSearchGroup,
   LeaderboardEntry,
   LeaderboardMetric,
 } from '../logic/leaderboardEngine';
+import { buildAuthHeaders } from '../utils/telegramAuth';
 import { formatSerialBadge } from '../logic/marketEngine';
 
 interface LeaderboardResponse {
@@ -18,7 +19,7 @@ interface CardHoldersResponse {
   query: string;
   cardId: string | null;
   totalPlayers: number;
-  groups: CardHolderSearchGroup[];
+  groups: PublicCardHolderSearchGroup[];
 }
 
 interface LeaderboardViewProps {
@@ -113,7 +114,7 @@ export function LeaderboardView({ currentPlayerId, initialMetric = 'credits' }: 
     setHoldersLoading(true);
     setHoldersError(null);
     try {
-      const res = await fetch(`/api/cards/holders?q=${encodeURIComponent(q.trim())}`);
+      const res = await fetch(`/api/cards/holders?q=${encodeURIComponent(q.trim())}`, { headers: buildAuthHeaders() });
       if (!res.ok) {
         throw new Error('Не удалось выполнить поиск владельцев');
       }
@@ -345,12 +346,10 @@ export function LeaderboardView({ currentPlayerId, initialMetric = 'credits' }: 
                     ) : (
                       <div className="border-t border-[#4b472c] pt-2.5 grid grid-cols-1 sm:grid-cols-2 gap-2">
                         {holders.map((holder, idx) => {
-                          const isMe =
-                            (myTelegramId !== null && holder.telegramId === myTelegramId) ||
-                            (Boolean(currentPlayerId) && holder.telegramId === currentPlayerId);
+                          const isMe = holder.isViewer;
                           return (
                             <div
-                              key={`${card.id}:${holder.telegramId}`}
+                              key={`${card.id}:${idx}`}
                               className={`bg-[#151811] border px-2.5 py-2 flex items-center justify-between gap-2 ${
                                 isMe ? 'border-[#9be87a]' : 'border-[#4b472c]'
                               }`}

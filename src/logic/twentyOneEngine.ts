@@ -1,5 +1,6 @@
 import type { CardDefinition } from '../types/gacha.ts';
 
+type TwentyOneDifficulty = 'easy' | 'normal' | 'hard';
 export type TwentyOnePhase = 'playing' | 'finished';
 export type TwentyOneOutcome = 'win' | 'loss' | 'draw' | 'blackjack';
 
@@ -31,6 +32,7 @@ export interface TwentyOneCardValueInfo {
 export interface TwentyOneMatchRecord {
   matchId: string;
   playerId: string;
+  difficulty?: TwentyOneDifficulty;
   deckCardIds: string[];
   playerHand: string[];
   botHand: string[];
@@ -52,6 +54,46 @@ export const STREAK_BONUS_THRESHOLD = 3;
 export const STREAK_BONUS_RP = 5;
 export const BLACKJACK_BONUS_CREDITS = 25;
 export const STREAK_BONUS_CREDITS = 20;
+
+interface TwentyOneDifficultyConfig {
+  id: TwentyOneDifficulty;
+  label: string;
+  standOn: number;
+  winDelta: number;
+  lossDelta: number;
+  winCredits: number;
+  description: string;
+}
+
+const TWENTY_ONE_DIFFICULTIES: Record<TwentyOneDifficulty, TwentyOneDifficultyConfig> = {
+  easy: {
+    id: 'easy',
+    label: 'Новичок',
+    standOn: 16,
+    winDelta: 20,
+    lossDelta: -12,
+    winCredits: 60,
+    description: 'Стоп от 16 (добирает мягкие)',
+  },
+  normal: {
+    id: 'normal',
+    label: 'Обычный',
+    standOn: 17,
+    winDelta: 25,
+    lossDelta: -15,
+    winCredits: 80,
+    description: 'Добирает мягкие 17 и борется за победу',
+  },
+  hard: {
+    id: 'hard',
+    label: 'Акула',
+    standOn: 18,
+    winDelta: 30,
+    lossDelta: -18,
+    winCredits: 100,
+    description: 'Оптимальный добор без пустых проигрышей',
+  },
+};
 
 export function getRatingRankInfo(rating: number): { name: string; colorClass: string } {
   const safe = Number.isFinite(rating) ? Math.max(0, Math.floor(rating)) : INITIAL_RATING;
@@ -124,13 +166,14 @@ export function drawNextCardId(deckCardIds: string[], allCards: CardDefinition[]
 
 export function calculateRatingDelta(params: {
   outcome: TwentyOneOutcome;
+  difficulty?: TwentyOneDifficulty;
   playerTotal: number;
   currentStreak: number;
 }): number {
   if (params.outcome === 'draw') return 0;
-  if (params.outcome === 'loss') return TWENTY_ONE_LOSS_RP;
+  if (params.outcome === 'loss') return (params.difficulty && TWENTY_ONE_DIFFICULTIES[params.difficulty]?.lossDelta) || TWENTY_ONE_LOSS_RP;
 
-  let delta = TWENTY_ONE_WIN_RP;
+  let delta = (params.difficulty && TWENTY_ONE_DIFFICULTIES[params.difficulty]?.winDelta) || TWENTY_ONE_WIN_RP;
   if (params.outcome === 'blackjack' || params.playerTotal === 21) {
     delta += BLACKJACK_BONUS_RP;
   }
@@ -143,11 +186,12 @@ export function calculateRatingDelta(params: {
 
 export function calculateCreditReward(params: {
   outcome: TwentyOneOutcome;
+  difficulty?: TwentyOneDifficulty;
   playerTotal: number;
   currentStreak: number;
 }): number {
   if (params.outcome !== 'win' && params.outcome !== 'blackjack') return 0;
-  let reward = TWENTY_ONE_WIN_CREDITS;
+  let reward = (params.difficulty && TWENTY_ONE_DIFFICULTIES[params.difficulty]?.winCredits) || TWENTY_ONE_WIN_CREDITS;
   if (params.outcome === 'blackjack' || params.playerTotal === 21) {
     reward += BLACKJACK_BONUS_CREDITS;
   }
@@ -176,6 +220,65 @@ export function resolveTwentyOneOutcome(
   return 'draw';
 }
 
+function shouldLegacyBotHit(params: {
+  total: number;
+  softAcesRemaining: number;
+  difficulty: TwentyOneDifficulty;
+  playerTotal?: number;
+  deckCardIds: string[];
+  cardMap: Map<string, CardDefinition>;
+}): boolean {
+  const { total, softAcesRemaining, difficulty, playerTotal, deckCardIds, cardMap } = params;
+  if (total >= 21) return false;
+
+  const hasSoftAce = softAcesRemaining > 0;
+  const playerKnown = typeof playerTotal === 'number' && playerTotal <= 21;
+  const isBehindPlayer = playerKnown && total < playerTotal;
+  const cfg = TWENTY_ONE_DIFFICULTIES[difficulty];
+
+  // Always take free improvements on low soft totals where busting isn't possible on next draw.
+  if (hasSoftAce && total <= (difficulty === 'easy' ? 16 : difficulty === 'normal' ? 17 : 18)) {
+    return true;
+  }
+
+  // If the bot is already ahead of or tied with the standing player, stop at threshold.
+  if (playerKnown && total >= playerTotal) {
+    if (total > playerTotal) return false;
+    // On hard, accept a draw at 19+; on 17-18 soft, risk only if safe.
+    if (total === playerTotal && total >= 18) return false;
+  }
+
+  // Base threshold draw rule.
+  if (total < cfg.standOn) {
+    return true;
+  }
+
+  // Smart catch-up logic (no peeking at deck order — only fair hand state & odds).
+  if (isBehindPlayer) {
+    if (difficulty === 'hard') {
+      // Standing behind a player guarantees a loss; hit unless at 20 with no ace.
+      return total <= 19 || hasSoftAce;
+    }
+    if (difficulty === 'normal' && total <= 18) {
+      // Compute unbiased safe-draw ratio from remaining deck pool composition.
+      let safeCount = 0;
+      for (const id of deckCardIds) {
+        const card = cardMap.get(id);
+        if (!card) continue;
+        const info = getCardTwentyOneInfo(card);
+        const minValue = info.isAce ? 1 : info.baseValue;
+        if (total + minValue <= 21) {
+          safeCount += 1;
+        }
+      }
+      const ratio = deckCardIds.length > 0 ? safeCount / deckCardIds.length : 0;
+      return hasSoftAce || ratio >= 0.35;
+    }
+  }
+
+  return false;
+}
+
 /**
  * Blind randomized bot decision: never inspects player's hand or remaining deck order/cards.
  * Plays strictly by chance so both player and bot have fair random odds.
@@ -202,6 +305,8 @@ export function runBotTurn(params: {
   deckCardIds: string[];
   cardMap: Map<string, CardDefinition>;
   allCards: CardDefinition[];
+  difficulty?: TwentyOneDifficulty;
+  playerTotal?: number;
   rng?: () => number;
 }): { drawsCount: number } {
   const rng = params.rng ?? Math.random;
@@ -212,16 +317,16 @@ export function runBotTurn(params: {
       .map((id) => params.cardMap.get(id))
       .filter((c): c is CardDefinition => Boolean(c));
     const score = scoreTwentyOneHand(botCards);
-    if (
-      score.isBust ||
-      !shouldBotHit({
-        total: score.total,
-        softAcesRemaining: score.softAcesRemaining,
-        rng,
-      })
-    ) {
-      break;
-    }
+    if (score.isBust) break;
+    const hand = { total: score.total, softAcesRemaining: score.softAcesRemaining };
+    const difficulty = params.difficulty;
+    const hit = difficulty && TWENTY_ONE_DIFFICULTIES[difficulty]
+      ? shouldLegacyBotHit({
+          ...hand, difficulty, playerTotal: params.playerTotal,
+          deckCardIds: params.deckCardIds, cardMap: params.cardMap,
+        })
+      : shouldBotHit({ ...hand, rng });
+    if (!hit) break;
     const nextId = drawNextCardId(params.deckCardIds, params.allCards, rng);
     params.botHandIds.push(nextId);
     drawsCount += 1;

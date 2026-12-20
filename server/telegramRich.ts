@@ -352,6 +352,9 @@ export function buildHomeMenuRich(params: {
   } else if (publicAppUrl) {
     bottomRow.push(btn('🌐 Открыть Mini App', { url: publicAppUrl }));
   }
+  if (!isGroup && !isInline) {
+    blocks.push(btnRow(btn('🔥 Квесты и обмен', { cb: 'nav:quests' })));
+  }
   if (!isInline) {
     bottomRow.push(btn('📤 Поделиться в чат', { switchInline: 'профиль' }));
   }

@@ -37,6 +37,7 @@ import { ShopView } from './components/ShopView';
 import { TopCommandBar } from './components/TopCommandBar';
 import { TwentyOneView } from './components/TwentyOneView';
 import { PackBattleView } from './components/PackBattleView';
+import { ProgressionView, requestProgression } from './components/ProgressionView';
 import { useOnlineLobbySync } from './utils/onlineSocket';
 import type { PackBattleRoom } from './logic/packBattleEngine';
 import type { LeaderboardMetric } from './logic/leaderboardEngine';
@@ -145,6 +146,16 @@ export default function App() {
     initTelegramWebApp();
     void refreshAuth();
   }, [refreshAuth]);
+
+  useEffect(() => {
+    if (!isTelegramUser || activeTab === 'quests') return;
+    const checkIn = () => {
+      if (!document.hidden) void requestProgression('visit').catch(() => undefined);
+    };
+    checkIn();
+    document.addEventListener('visibilitychange', checkIn);
+    return () => document.removeEventListener('visibilitychange', checkIn);
+  }, [isTelegramUser, activeTab]);
 
   // Keep admin tab unreachable if not unlocked
   useEffect(() => {
@@ -623,6 +634,10 @@ export default function App() {
                 setInspectedCard(card);
               }}
             />
+          )}
+
+          {activeTab === 'quests' && (
+            <ProgressionView authenticated={isTelegramUser} onWalletChange={refreshAuth} />
           )}
 
           {activeTab === 'shop' && (

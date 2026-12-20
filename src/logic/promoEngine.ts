@@ -145,6 +145,9 @@ export function checkPromoEligibility(
   if (!promo) {
     return { ok: false, error: 'Промокод не найден.' };
   }
+  if (promo.telegramOnly && !/^tg:\d+$/.test(redeemerId)) {
+    return { ok: false, error: 'Этот промокод доступен в Telegram.' };
+  }
   if (promo.expiresAt !== null && now >= promo.expiresAt) {
     return { ok: false, error: 'Срок действия промокода истёк.' };
   }

@@ -62,7 +62,7 @@ export function validateMarketListingInput(params: {
   }
 
   const serials = Array.isArray(ownedSerials) ? ownedSerials : [];
-  if (typeof card.maxSupply === 'number' || (card.isNft && serials.length > 0)) {
+  if (typeof card.maxSupply === 'number' || card.isNft) {
     if (serialNumber !== undefined) {
       if (!serials.includes(serialNumber)) {
         return {
@@ -76,7 +76,7 @@ export function validateMarketListingInput(params: {
     if (serials.length > 0) {
       return { valid: true, price: priceCheck.price, serialNumber: serials[0] };
     }
-    return { valid: false, error: 'Не найден серийный номер вашей лимитированной карты.', price: 0 };
+    return { valid: false, error: 'Не найден серийный номер вашей номерной карты.', price: 0 };
   }
 
   return { valid: true, price: priceCheck.price };
