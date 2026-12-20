@@ -80,7 +80,7 @@ export function MarketView({
         if (!isEligibleForMarket(c)) return false;
         const qty = ownedCounts[c.id] ?? 0;
         if (qty <= 0) return false;
-        if (typeof c.maxSupply === 'number') {
+        if (typeof c.maxSupply === 'number' || (c.isNft && (ownedSerials[c.id]?.length ?? 0) > 0)) {
           return (ownedSerials[c.id]?.length ?? 0) > 0;
         }
         return true;
@@ -123,7 +123,10 @@ export function MarketView({
     }
 
     let serialNumber: number | undefined;
-    if (typeof activeSellCard.maxSupply === 'number') {
+    if (
+      typeof activeSellCard.maxSupply === 'number' ||
+      (activeSellCard.isNft && (ownedSerials[activeSellCard.id]?.length ?? 0) > 0)
+    ) {
       const availableSerials = ownedSerials[activeSellCard.id] ?? [];
       const chosen = Number(selectedSerial);
       serialNumber =
@@ -373,7 +376,7 @@ export function MarketView({
                         </h3>
                         {serialText && (
                           <p className="text-xs font-tactical-mono font-bold text-[#f472b6]">
-                            Лимит номер: {serialText}
+                            {card?.maxSupply ? `Лимит номер: ${serialText}` : `NFT номер: ${serialText}`}
                           </p>
                         )}
                         <p className="text-xs text-[#d2ccb0]">
@@ -445,7 +448,8 @@ export function MarketView({
                     card={activeSellCard}
                     ownedCount={ownedCounts[activeSellCard.id]}
                     serialLabel={
-                      activeSellCard.maxSupply && (ownedSerials[activeSellCard.id]?.length ?? 0) > 0
+                      (activeSellCard.maxSupply || activeSellCard.isNft) &&
+                      (ownedSerials[activeSellCard.id]?.length ?? 0) > 0
                         ? formatSerialBadge(
                             Number(selectedSerial) || ownedSerials[activeSellCard.id]![0],
                             activeSellCard.maxSupply
@@ -481,7 +485,10 @@ export function MarketView({
                   </select>
                 </div>
 
-                {activeSellCard?.maxSupply && (
+                {activeSellCard &&
+                  (typeof activeSellCard.maxSupply === 'number' ||
+                    (activeSellCard.isNft &&
+                      (ownedSerials[activeSellCard.id]?.length ?? 0) > 0)) && (
                   <div>
                     <label
                       htmlFor="market-serial-select"

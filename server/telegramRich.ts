@@ -16,6 +16,7 @@ import {
   LEADERBOARD_METRIC_LABELS,
   buildLeaderboard,
   formatLeaderboardRankBadge,
+  type CardHolderSearchGroup,
   type LeaderboardMetric,
 } from '../src/logic/leaderboardEngine.ts';
 import {
@@ -200,7 +201,7 @@ export function fmtUserLabel(u: Pick<BotUserRecord, 'username' | 'firstName' | '
 }
 
 export function starsStr(stars: StarRarity | number): string {
-  const s = Math.max(1, Math.min(5, Math.floor(stars)));
+  const s = Math.max(1, Math.min(10, Math.floor(stars)));
   return '★'.repeat(s);
 }
 
@@ -468,7 +469,7 @@ export function buildSinglePullRich(params: {
   }
 
   const rows: RichTableCell[][] = [
-    [cell('Редкость'), cell(rtBold(`${starsStr(card.stars)} (${card.stars}/5)`), { align: 'right' })],
+    [cell('Редкость'), cell(rtBold(`${starsStr(card.stars)} (${card.stars}★)`), { align: 'right' })],
     [cell('Статус'), cell(rtBold(statusText), { align: 'right' })],
     [cell('Статы'), cell(`⚔️ ${card.damage}  ·  🛡️ ${card.defense}`, { align: 'right' })],
     [cell('Коллекция'), cell(`${card.collection} · ${card.cardClass}`, { align: 'right' })],
@@ -502,9 +503,11 @@ export function buildMultiPullRich(params: {
   allCards: CardDefinition[];
   result: PullBatchResult;
   creditsBefore: number;
+  photoMedia?: string;
+  photoCaption?: string;
   nextNonce?: string;
 }): InputRichMessage {
-  const { user, allCards, result, creditsBefore, nextNonce } = params;
+  const { user, allCards, result, creditsBefore, photoMedia, photoCaption, nextNonce } = params;
   const nextIncome = calculateTotalIncomePerSecond(allCards, user.ownedCounts);
   const newCount = result.items.filter((i) => i.isNew).length;
 
@@ -554,6 +557,11 @@ export function buildMultiPullRich(params: {
 
   const blocks: RichBlock[] = [
     heading(`📦 Открытие ×${result.items.length} (-${result.spentCredits} кр.)`, 2),
+  ];
+  if (photoMedia) {
+    blocks.push(photoBlock(photoMedia, photoCaption || 'Выпала NFT-карта!'));
+  }
+  blocks.push(
     table(dropRows, { bordered: true, compact: true }),
     table(summaryRows, { bordered: true, compact: true }),
     btnRow(
@@ -565,8 +573,8 @@ export function buildMultiPullRich(params: {
       btn(`🔄 Ещё ×5 (${PULL_COST_FIVE})`, { cb: p5Cb, style: 'primary' }),
       btn(`🎴 ×1 (${PULL_COST_SINGLE})`, { cb: p1Cb, style: 'success' }),
       btn('🏠 Меню', { cb: 'nav:home' })
-    ),
-  ];
+    )
+  );
 
   return richDoc(blocks);
 }
@@ -611,7 +619,7 @@ export function buildCardListRich(params: {
     const qty = user.ownedCounts[card.id] ?? 0;
     const serials = user.ownedSerials?.[card.id];
     const serialPart =
-      card.maxSupply && Array.isArray(serials) && serials.length > 0
+      Array.isArray(serials) && serials.length > 0
         ? ` [${serials.map((s) => formatSerialBadge(s, card.maxSupply)).join(',')}]`
         : '';
     rows.push([
@@ -672,17 +680,20 @@ export function buildCardInspectRich(params: {
     [cell('📦 Коллекция'), cell(card.collection, { align: 'right' })],
     [cell('⚡ Доход'), cell(fmtIncome(income), { align: 'right' })],
   ];
+  if (card.isNft) {
+    rows.push([cell('✦ Формат'), cell(rtBold('NFT'), { align: 'right' })]);
+  }
   if (typeof card.maxSupply === 'number') {
     rows.push([
       cell('💎 Тираж'),
       cell(`${limitedMinted?.[card.id] ?? 0}/${card.maxSupply}`, { align: 'right' }),
     ]);
-    if (Array.isArray(serials) && serials.length > 0) {
-      rows.push([
-        cell('Твои номера'),
-        cell(serials.map((s) => formatSerialBadge(s, card.maxSupply)).join(', '), { align: 'right' }),
-      ]);
-    }
+  }
+  if (Array.isArray(serials) && serials.length > 0) {
+    rows.push([
+      cell('Твои номера'),
+      cell(serials.map((s) => formatSerialBadge(s, card.maxSupply)).join(', '), { align: 'right' }),
+    ]);
   }
   if (user) {
     rows.push([cell('🎒 В наличии'), cell(`${ownedQty} шт.`, { align: 'right' })]);
@@ -703,12 +714,104 @@ export function buildCardInspectRich(params: {
   } else {
     blocks.push(
       btnRow(
+        btn('👥 У кого есть', { cb: `holders:${card.id}`, style: 'primary' }),
         btn('🃏 Мои карты', { cb: 'nav:cards:0' }),
         btn('🏪 Рынок', { cb: 'nav:market:0' }),
         btn('🏠 Меню', { cb: 'nav:home' })
       )
     );
   }
+
+  return richDoc(blocks);
+}
+
+export function buildCardHoldersRich(params: {
+  groups: CardHolderSearchGroup[];
+  query: string;
+  backCardId?: string;
+}): InputRichMessage {
+  const { groups, query, backCardId } = params;
+  const cleanQuery = query.trim();
+
+  if (groups.length === 0) {
+    return richDoc([
+      heading('🔍 Поиск карты у игроков', 2),
+      para(
+        cleanQuery
+          ? `По запросу «${cleanQuery}» карты не найдены. Попробуй часть названия, коллекции или слово «nft».`
+          : 'Укажи название карты, например: /holders Epic NFT'
+      ),
+      btnRow(
+        ...(backCardId ? [btn('🔙 К карте', { cb: `inspect:${backCardId}` })] : []),
+        btn('🃏 Мои карты', { cb: 'nav:cards:0' }),
+        btn('🏠 Меню', { cb: 'nav:home' })
+      ),
+    ]);
+  }
+
+  const blocks: RichBlock[] = [
+    heading(
+      cleanQuery ? `🔍 Поиск: «${cleanQuery}»` : '🔍 Владельцы карт',
+      2
+    ),
+  ];
+
+  for (const group of groups.slice(0, 3)) {
+    const { card, holders, totalHolders, totalCopies } = group;
+    const tagParts: string[] = [starsStr(card.stars)];
+    if (card.isNft) tagParts.push('NFT');
+    if (typeof card.maxSupply === 'number') tagParts.push(`тираж /${card.maxSupply}`);
+
+    blocks.push(
+      para([
+        rtBold(`🃏 ${card.name}`),
+        ` (${tagParts.join(' · ')}) — у ${totalHolders} игр., всего ${totalCopies} шт.`,
+      ])
+    );
+
+    if (holders.length === 0) {
+      blocks.push(para('Пока ни у кого из игроков нет этой карты.'));
+    } else {
+      const rows: RichTableCell[][] = [
+        [
+          cell('#', { header: true, align: 'center' }),
+          cell('Игрок', { header: true }),
+          cell('Шт.', { header: true, align: 'center' }),
+          cell('Номера', { header: true, align: 'right' }),
+        ],
+      ];
+      holders.slice(0, 12).forEach((h, idx) => {
+        const serialsStr =
+          h.serialNumbers.length > 0
+            ? h.serialNumbers.map((s) => formatSerialBadge(s, card.maxSupply)).join(', ')
+            : '—';
+        rows.push([
+          cell(String(idx + 1), { align: 'center' }),
+          cell(rtBold(h.displayName)),
+          cell(`×${h.count}`, { align: 'center' }),
+          cell(serialsStr, { align: 'right' }),
+        ]);
+      });
+      blocks.push(table(rows, { bordered: true, compact: true }));
+      if (holders.length > 12) {
+        blocks.push(footer(`…и ещё ${holders.length - 12} игроков`));
+      }
+    }
+  }
+
+  if (groups.length > 3) {
+    blocks.push(footer(`Показаны первые 3 совпадения из ${groups.length}. Уточни запрос.`));
+  }
+
+  const navBtns: RichButton[] = [];
+  if (backCardId) {
+    navBtns.push(btn('🔙 К карте', { cb: `inspect:${backCardId}`, style: 'primary' }));
+  } else if (groups[0]) {
+    navBtns.push(btn(`🃏 ${groups[0].card.name.slice(0, 14)}`, { cb: `inspect:${groups[0].card.id}`, style: 'primary' }));
+  }
+  navBtns.push(btn('🏆 Топ', { cb: 'top:cards' }));
+  navBtns.push(btn('🏠 Меню', { cb: 'nav:home' }));
+  blocks.push(btnRow(...navBtns));
 
   return richDoc(blocks);
 }
@@ -756,9 +859,10 @@ export function buildShopRich(params: {
   user: BotUserRecord;
   epikCard?: CardDefinition;
   allCards?: CardDefinition[];
+  selectedCardId?: string;
   photoMedia?: string;
 }): InputRichMessage {
-  const { user, epikCard, allCards, photoMedia } = params;
+  const { user, epikCard, allCards, selectedCardId, photoMedia } = params;
   const offers = allCards
     ? SHOP_OFFERS.map((offer) => ({
         offer,
@@ -787,56 +891,85 @@ export function buildShopRich(params: {
     ]);
   }
 
+  const selected =
+    (selectedCardId ? offers.find((o) => o.card.id === selectedCardId) : undefined) ?? offers[0];
+  const selectedCard = selected.card;
+  const selectedOffer = selected.offer;
+  const isEpik = selectedCard.id === SHOP_EPIK_CARD_ID;
+  const selectedOwned = user.ownedCounts[selectedCard.id] ?? 0;
+
   const blocks: RichBlock[] = [
-    heading('🛍 Магазин эксклюзивов DroneflamesBruh', 2),
+    heading(`🛍 Магазин: ${selectedCard.name}`, 2),
     para(
       `Карты из магазина не выпадают в обычных открытиях · Баланс: ${fmtCredits(user.credits)} · ${fmtStars(user.starsCurrency ?? 0)}`
     ),
   ];
 
   if (photoMedia) {
-    blocks.push(photoBlock(photoMedia, `${offers[0].card.name} (${offers[0].card.stars}★)`));
+    blocks.push(photoBlock(photoMedia, `${selectedCard.name} (${selectedCard.stars}★)`));
   }
 
-  const rows = offers.map(({ offer, card }) => {
-    const ownedQty = user.ownedCounts[card.id] ?? 0;
-    return [
-      cell(
-        `${card.name} ${starsStr(card.stars)} (⚔️${card.damage}/🛡️${card.defense}) · у тебя ${ownedQty} шт.`
-      ),
-      cell(
-        rtBold(
-          `⭐ ${offer.costStars} зв. | 💰 ${offer.costCredits.toLocaleString('ru-RU')} кр.`
-        ),
-        { align: 'right' }
-      ),
-    ];
-  });
+  blocks.push(
+    table(
+      [
+        [
+          cell('Выбрана карта'),
+          cell(rtBold(`${selectedCard.name} ${starsStr(selectedCard.stars)}`), { align: 'right' }),
+        ],
+        [
+          cell('Статы / Доход'),
+          cell(`⚔️${selectedCard.damage} · 🛡️${selectedCard.defense} · ⚡${fmtIncome(getCardIncomePerSecond(selectedCard))}`, {
+            align: 'right',
+          }),
+        ],
+        [
+          cell('Цена / В наличии'),
+          cell(
+            rtBold(
+              `⭐ ${selectedOffer.costStars} зв. | 💰 ${selectedOffer.costCredits.toLocaleString('ru-RU')} кр. · у тебя ${selectedOwned} шт.`
+            ),
+            { align: 'right' }
+          ),
+        ],
+      ],
+      { bordered: true, compact: true }
+    )
+  );
 
-  blocks.push(table(rows, { bordered: true, compact: true }));
+  if (selectedCard.ability) {
+    blocks.push(para([rtBold('✨ Способность: '), selectedCard.ability]));
+  }
 
-  for (const { offer, card } of offers) {
-    const isEpik = card.id === SHOP_EPIK_CARD_ID;
+  if (offers.length > 1) {
     blocks.push(
-      para([
-        rtBold(`${card.name}: `),
-        card.ability ? `${card.ability} · ` : '',
-        `⚡ ${fmtIncome(getCardIncomePerSecond(card))}`,
-      ]),
       btnRow(
-        btn(`⭐ ${card.name} (${offer.costStars} зв.)`, {
-          cb: isEpik ? 'shop_buy:stars' : `shop_buy:${card.id}:stars`,
-          style: 'primary',
-        }),
-        btn(`💰 ${card.name} (${offer.costCredits.toLocaleString('ru-RU')} кр.)`, {
-          cb: isEpik ? 'shop_buy:credits' : `shop_buy:${card.id}:credits`,
-          style: 'success',
-        })
+        ...offers.map(({ card }) =>
+          btn(card.id === selectedCard.id ? `✅ ${card.name}` : card.name, {
+            cb: `shop_view:${card.id}`,
+            ...(card.id === selectedCard.id ? { style: 'primary' as const } : {}),
+          })
+        )
       )
     );
   }
 
-  blocks.push(btnRow(btn('🏠 Меню', { cb: 'nav:home' })));
+  blocks.push(
+    btnRow(
+      btn(`⭐ Купить (${selectedOffer.costStars} зв.)`, {
+        cb: isEpik ? 'shop_buy:stars' : `shop_buy:${selectedCard.id}:stars`,
+        style: 'primary',
+      }),
+      btn(`💰 Купить (${selectedOffer.costCredits.toLocaleString('ru-RU')} кр.)`, {
+        cb: isEpik ? 'shop_buy:credits' : `shop_buy:${selectedCard.id}:credits`,
+        style: 'success',
+      })
+    ),
+    btnRow(
+      btn(`🔍 Подробнее`, { cb: `inspect:${selectedCard.id}` }),
+      btn('🏠 Меню', { cb: 'nav:home' })
+    )
+  );
+
   return richDoc(blocks);
 }
 
@@ -1029,6 +1162,7 @@ export function buildHelpRich(params: {
     [cell(rtCode('/farm')), cell('Собрать накопленный фарм')],
     [cell(rtCode('/daily')), cell('Ежедневная награда +300–500 кр.')],
     [cell(rtCode('/cards')), cell('Альбом твоих карт')],
+    [cell(rtCode('/holders')), cell('Поиск карты у игроков')],
     [cell(rtCode('/shop')), cell('Магазин эксклюзивов (5★)')],
     [cell(rtCode('/market')), cell('Рынок игроков (4★+)')],
     [cell(rtCode('/sell')), cell('Выставить карту: /sell Имя Цена')],

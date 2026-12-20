@@ -1,5 +1,7 @@
-import { Coins, Lock, ShoppingBag, Star } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Check, Coins, Eye, Lock, ShoppingBag, Star } from 'lucide-react';
 import type { CardDefinition } from '../types/gacha';
+import { getCardIncomePerSecond } from '../logic/gachaEngine';
 import { SHOP_OFFERS } from '../logic/telegramBotEngine';
 import { CardVisual } from './CardVisual';
 
@@ -38,6 +40,16 @@ export function ShopView({
     Boolean(item.card)
   );
 
+  const [selectedCardId, setSelectedCardId] = useState<string>(() => offers[0]?.card.id ?? '');
+
+  useEffect(() => {
+    if (!offers.some((o) => o.card.id === selectedCardId) && offers.length > 0) {
+      setSelectedCardId(offers[0].card.id);
+    }
+  }, [offers, selectedCardId]);
+
+  const activeEntry = offers.find((o) => o.card.id === selectedCardId) ?? offers[0] ?? null;
+
   return (
     <div className="max-w-7xl mx-auto px-4 py-6 space-y-6">
       {/* Shop Header Banner */}
@@ -59,7 +71,7 @@ export function ShopView({
                 </h1>
               </div>
               <p className="text-xs sm:text-sm text-[#e6e0c5] mt-1.5 max-w-lg">
-                Эксклюзивные карты, которые нельзя выбить в обычных открытиях — только за Звёзды или Кредиты.
+                Выберите любую карту ниже — эксклюзивы нельзя выбить в обычных открытиях, только купить за Звёзды или Кредиты.
               </p>
             </div>
           </div>
@@ -89,82 +101,188 @@ export function ShopView({
         </div>
       )}
 
-      {/* Shop Offers Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-        {offers.map(({ offer, card }) => {
-          const ownedQty = ownedCounts[card.id] ?? 0;
-          const canAffordStars = starsCurrency >= offer.costStars && !busy;
-          const canAffordCredits = credits >= offer.costCredits && !busy;
+      {/* Interactive Shop Layout: Card Selector + Active Selected Showcase */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Left: Selectable Shop Cards List */}
+        <div className="lg:col-span-5 space-y-3">
+          <div className="df-panel p-4 space-y-3">
+            <div className="flex items-center justify-between border-b border-[#635d38] pb-2.5">
+              <h2 className="text-xs sm:text-sm font-extrabold text-[#f2cb46] uppercase font-tactical-mono">
+                Выберите карту ({offers.length})
+              </h2>
+              <span className="text-[11px] font-tactical-mono text-[#bdb696]">
+                Нажмите для просмотра и покупки
+              </span>
+            </div>
 
-          return (
-            <div
-              key={card.id}
-              className="df-panel p-5 flex flex-col justify-between gap-4 border-2 border-[#f2cb46]/60"
-            >
-              <div className="space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-bold text-[#ffd84d] uppercase font-tactical-mono">
-                    Эксклюзив магазина
-                  </span>
-                  <span className="text-xs font-tactical-mono text-[#9be87a]">
-                    В наличии: {ownedQty} шт.
-                  </span>
-                </div>
+            <div className="space-y-2.5">
+              {offers.map(({ offer, card }) => {
+                const isSelected = activeEntry?.card.id === card.id;
+                const ownedQty = ownedCounts[card.id] ?? 0;
+                return (
+                  <button
+                    key={card.id}
+                    type="button"
+                    onClick={() => setSelectedCardId(card.id)}
+                    aria-pressed={isSelected}
+                    className={`w-full text-left p-3 border-2 transition-colors flex items-center gap-3 cursor-pointer ${
+                      isSelected
+                        ? 'bg-[#2a311e] border-[#f2cb46] shadow-[0_3px_0_#10130b]'
+                        : 'bg-[#191d13] border-[#595434] hover:border-[#9e9357]'
+                    }`}
+                  >
+                    <div className="w-16 h-20 shrink-0 border border-[#635d38] bg-[#0f120b] overflow-hidden">
+                      <img
+                        src={card.imageUrl}
+                        alt={card.name}
+                        className="w-full h-full object-cover"
+                      />
+                    </div>
 
+                    <div className="flex-1 min-w-0 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-extrabold text-[#f4f1e1] truncate">
+                          {card.name}
+                        </span>
+                        {isSelected && (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-tactical-mono font-bold text-[#ffd84d] bg-[#161910] border border-[#f2cb46] px-1.5 py-0.5 shrink-0">
+                            <Check className="w-3 h-3" />
+                            <span>Выбрано</span>
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-xs font-tactical-mono">
+                        <span className="text-[#ffd84d]">{'★'.repeat(card.stars)}</span>
+                        <span className="text-[#bdb696]">⚔️ {card.damage}</span>
+                        <span className="text-[#8ad4f5]">🛡 {card.defense}</span>
+                        <span className="text-[#9be87a]">×{ownedQty}</span>
+                      </div>
+                      <div className="text-[11px] font-tactical-mono text-[#e6e0c5]">
+                        ⭐ {offer.costStars} зв. · 💰 {offer.costCredits.toLocaleString('ru-RU')} кр.
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        {/* Right: Featured Active Card Showcase */}
+        {activeEntry && (
+          <div className="lg:col-span-7 df-panel p-5 border-2 border-[#f2cb46]/70">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#635d38] pb-3 mb-5">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-bold text-[#ffd84d] uppercase font-tactical-mono">
+                  Выбранная карта
+                </span>
+                <span className="inline-flex items-center gap-1 text-[11px] font-tactical-mono text-[#fb7185]">
+                  <Lock className="w-3 h-3" />
+                  <span>Эксклюзив магазина</span>
+                </span>
+              </div>
+              <span className="text-xs font-tactical-mono font-bold text-[#9be87a]">
+                У вас в наличии: {ownedCounts[activeEntry.card.id] ?? 0} шт.
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-5 items-center">
+              <div className="sm:col-span-5 flex flex-col items-center gap-2.5">
                 <div
-                  onClick={() => onInspectCard(card)}
-                  className="cursor-pointer transition-transform hover:scale-[1.02] flex justify-center py-2"
+                  key={activeEntry.card.id}
+                  onClick={() => onInspectCard(activeEntry.card)}
+                  className="w-56 max-w-full cursor-pointer transition-transform hover:scale-[1.02]"
                 >
-                  <div className="w-52">
-                    <CardVisual card={card} />
-                  </div>
+                  <CardVisual
+                    card={activeEntry.card}
+                    ownedCount={ownedCounts[activeEntry.card.id] ?? 0}
+                  />
                 </div>
-
-                <div className="text-center space-y-1">
-                  <h3 className="text-base font-extrabold text-[#f4f1e1]">
-                    {card.name} ({'★'.repeat(card.stars)})
-                  </h3>
-                  <p className="text-xs text-[#d2ccb0]">
-                    Класс: {card.cardClass} · Коллекция: {card.collection}
-                  </p>
-                  {card.ability && (
-                    <p className="text-xs text-[#9be87a]">Способность: {card.ability}</p>
-                  )}
-                  <p className="inline-flex items-center justify-center gap-1.5 text-[11px] font-tactical-mono text-[#fb7185] pt-1">
-                    <Lock className="w-3 h-3" />
-                    <span>Не выпадает в гаче</span>
-                  </p>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => onInspectCard(activeEntry.card)}
+                  className="df-btn px-3 py-1.5 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Eye className="w-3.5 h-3.5 text-[#f2cb46]" />
+                  <span>Подробнее и владельцы</span>
+                </button>
               </div>
 
-              <div className="space-y-2 pt-2 border-t border-[#635d38]">
-                <button
-                  type="button"
-                  disabled={!canAffordStars}
-                  onClick={() => onBuyCard(card, 'stars', 0, offer.costStars)}
-                  className={`w-full df-btn min-h-[44px] py-2.5 px-4 text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer ${
-                    canAffordStars ? 'df-btn-amber' : 'opacity-60 cursor-not-allowed'
-                  }`}
-                >
-                  <Star className="w-4 h-4 fill-current shrink-0" />
-                  <span>Купить за {offer.costStars} звёзд</span>
-                </button>
+              <div className="sm:col-span-7 space-y-4">
+                <div>
+                  <h2 className="text-lg sm:text-xl font-extrabold text-[#f4f1e1] df-text-shadow">
+                    {activeEntry.card.name}
+                  </h2>
+                  <p className="text-xs font-tactical-mono text-[#ffd84d] mt-0.5">
+                    {'★'.repeat(activeEntry.card.stars)} ({activeEntry.card.stars}★) · Класс:{' '}
+                    {activeEntry.card.cardClass}
+                  </p>
+                </div>
 
-                <button
-                  type="button"
-                  disabled={!canAffordCredits}
-                  onClick={() => onBuyCard(card, 'credits', offer.costCredits, 0)}
-                  className={`w-full df-btn min-h-[44px] py-2.5 px-4 text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer ${
-                    canAffordCredits ? 'df-btn-green' : 'opacity-60 cursor-not-allowed'
-                  }`}
-                >
-                  <Coins className="w-4 h-4 shrink-0" />
-                  <span>Купить за {offer.costCredits.toLocaleString('ru-RU')} кр.</span>
-                </button>
+                <dl className="space-y-2 text-xs font-tactical-mono">
+                  <div className="flex items-center justify-between border-b border-[#4b472c] pb-1.5">
+                    <dt className="text-[#bdb696]">Коллекция</dt>
+                    <dd className="text-[#f2cb46] font-bold">{activeEntry.card.collection}</dd>
+                  </div>
+                  <div className="flex items-center justify-between border-b border-[#4b472c] pb-1.5">
+                    <dt className="text-[#bdb696]">Урон / Защита</dt>
+                    <dd className="text-[#f4f1e1] font-bold">
+                      ⚔️ {activeEntry.card.damage} / 🛡 {activeEntry.card.defense}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between border-b border-[#4b472c] pb-1.5">
+                    <dt className="text-[#bdb696]">Доход карты</dt>
+                    <dd className="text-[#9be87a] font-bold">
+                      +{getCardIncomePerSecond(activeEntry.card)} кр./с
+                    </dd>
+                  </div>
+                  {activeEntry.card.ability && (
+                    <div className="flex items-start justify-between gap-3 border-b border-[#4b472c] pb-1.5">
+                      <dt className="text-[#bdb696] shrink-0">Способность</dt>
+                      <dd className="text-[#9be87a] text-right">{activeEntry.card.ability}</dd>
+                    </div>
+                  )}
+                </dl>
+
+                <div className="space-y-2.5 pt-1">
+                  <button
+                    type="button"
+                    disabled={starsCurrency < activeEntry.offer.costStars || busy}
+                    onClick={() =>
+                      onBuyCard(activeEntry.card, 'stars', 0, activeEntry.offer.costStars)
+                    }
+                    className={`w-full df-btn min-h-[44px] py-2.5 px-4 text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer ${
+                      starsCurrency >= activeEntry.offer.costStars && !busy
+                        ? 'df-btn-amber'
+                        : 'opacity-60 cursor-not-allowed'
+                    }`}
+                  >
+                    <Star className="w-4 h-4 fill-current shrink-0" />
+                    <span>Купить за {activeEntry.offer.costStars} звёзд</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={credits < activeEntry.offer.costCredits || busy}
+                    onClick={() =>
+                      onBuyCard(activeEntry.card, 'credits', activeEntry.offer.costCredits, 0)
+                    }
+                    className={`w-full df-btn min-h-[44px] py-2.5 px-4 text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer ${
+                      credits >= activeEntry.offer.costCredits && !busy
+                        ? 'df-btn-green'
+                        : 'opacity-60 cursor-not-allowed'
+                    }`}
+                  >
+                    <Coins className="w-4 h-4 shrink-0" />
+                    <span>
+                      Купить за {activeEntry.offer.costCredits.toLocaleString('ru-RU')} кр.
+                    </span>
+                  </button>
+                </div>
               </div>
             </div>
-          );
-        })}
+          </div>
+        )}
       </div>
     </div>
   );

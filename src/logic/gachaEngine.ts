@@ -6,8 +6,8 @@ import type {
   StarRarity,
 } from '../types/gacha';
 
-export const PULL_COST_SINGLE = 100;
-export const PULL_COST_FIVE = 450;
+export const PULL_COST_SINGLE = 150;
+export const PULL_COST_FIVE = 600;
 export const PITY_THRESHOLD = 60;
 export const SUPPLY_DROP_AMOUNT = 500;
 
@@ -17,6 +17,8 @@ export const RARITY_WEIGHTS: Record<StarRarity, number> = {
   3: 1.75,
   4: 0.85,
   5: 0.15,
+  6: 0.05,
+  7: 0.01,
 };
 
 export const RARITY_LABELS: Record<StarRarity, string> = {
@@ -25,6 +27,8 @@ export const RARITY_LABELS: Record<StarRarity, string> = {
   3: 'Редкая',
   4: 'Эпическая',
   5: 'Легендарная',
+  6: 'Мифическая',
+  7: 'Божественная',
 };
 
 export const RARITY_COLORS: Record<
@@ -60,6 +64,18 @@ export const RARITY_COLORS: Record<
     text: 'text-rose-300',
     bg: 'bg-rose-950/60',
     badge: '#fb7185',
+  },
+  6: {
+    border: 'border-orange-300/95',
+    text: 'text-orange-200',
+    bg: 'bg-orange-950/70',
+    badge: '#fdba74',
+  },
+  7: {
+    border: 'border-yellow-300',
+    text: 'text-yellow-200',
+    bg: 'bg-amber-950/80',
+    badge: '#fde047',
   },
 };
 
@@ -195,7 +211,7 @@ export function performGachaPull(params: {
     const pulled = pickWeightedCard(eligibleNow, isPity, rng, workingMinted);
 
     let serialNumber: number | undefined;
-    if (typeof pulled.maxSupply === 'number') {
+    if (typeof pulled.maxSupply === 'number' || pulled.isNft) {
       const nextSerial = Math.max(0, Math.floor(workingMinted[pulled.id] ?? 0)) + 1;
       workingMinted[pulled.id] = nextSerial;
       serialNumber = nextSerial;
@@ -236,15 +252,17 @@ export function performGachaPull(params: {
 }
 
 const INCOME_BY_STARS: Record<StarRarity, number> = {
-  1: 0.09,
-  2: 0.18,
-  3: 0.27,
-  4: 0.45,
-  5: 0.9,
+  1: 0.0855,
+  2: 0.171,
+  3: 0.2565,
+  4: 0.4275,
+  5: 0.855,
+  6: 1.14,
+  7: 1.52,
 };
 
 export function getCardIncomePerSecond(card: Pick<CardDefinition, 'stars'>): number {
-  return INCOME_BY_STARS[card.stars] ?? 0.09;
+  return INCOME_BY_STARS[card.stars] ?? 0.0855;
 }
 
 export function calculateTotalIncomePerSecond(
@@ -256,7 +274,7 @@ export function calculateTotalIncomePerSecond(
     if (owned <= 0) return sum;
     return sum + getCardIncomePerSecond(card);
   }, 0);
-  return Math.round(total * 1000) / 1000;
+  return Math.round(total * 10000) / 10000;
 }
 
 export function calculateDismantleCredits(card: CardDefinition, ownedCount: number): number {

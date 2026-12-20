@@ -18,6 +18,7 @@ import {
   validateMarketListingInput,
 } from './marketEngine.ts';
 import { checkPromoEligibility, normalizePromoCode } from './promoEngine.ts';
+import { formatBotCardHoldersText, searchCardHolders } from './leaderboardEngine.ts';
 
 export interface BotUserRecord {
   telegramId: string;
@@ -169,6 +170,7 @@ export function getGroupWelcomeText(): string {
     `• /market — рынок игроков (карты от 4★)\n` +
     `• /sell — выставить карту 4★+ на рынок\n` +
     `• /promo <код> — активировать промокод\n` +
+    `• /holders <карта> — найти, у каких игроков есть карта\n` +
     `• /top — таблица лидеров\n` +
     `• /bonus — единоразовый бонус +500 кр.\n` +
     `• /help — справка по командам`
@@ -189,7 +191,7 @@ export interface BotReply {
 
 export function getBotKeyboard(bonusClaimed: boolean): string[][] {
   return [
-    ['🎴 Открыть 1 (100 кр.)', '📦 Открыть 5 (450 кр.)'],
+    [`🎴 Открыть 1 (${PULL_COST_SINGLE} кр.)`, `📦 Открыть 5 (${PULL_COST_FIVE} кр.)`],
     ['🃏 Мои карты', '💰 Собрать фарм'],
     bonusClaimed
       ? ['🛍 Магазин', '🏪 Рынок', '❓ Помощь']
@@ -454,6 +456,17 @@ function normalizeCommand(rawText: string): string {
     return 'bonus';
   }
   if (
+    baseSlashCmd === '/holders' ||
+    baseSlashCmd === '/find' ||
+    baseSlashCmd === '/findcard' ||
+    baseSlashCmd === '/кто' ||
+    trimmed.startsWith('кто владеет') ||
+    trimmed.startsWith('найти карту') ||
+    trimmed.startsWith('поиск карты')
+  ) {
+    return 'holders';
+  }
+  if (
     baseSlashCmd === '/top' ||
     baseSlashCmd === '/leaders' ||
     baseSlashCmd === '/leaderboard' ||
@@ -475,6 +488,7 @@ export function processBotTextMessage(params: {
   identity: TelegramIdentity;
   rawText: string;
   allCards: CardDefinition[];
+  allUsers?: BotUserRecord[];
   limitedMinted?: Record<string, number>;
   marketListings?: MarketListing[];
   promoCodes?: PromoCodeRecord[];
@@ -488,6 +502,7 @@ export function processBotTextMessage(params: {
     identity,
     rawText,
     allCards,
+    allUsers,
     limitedMinted,
     marketListings,
     promoCodes,
@@ -645,7 +660,7 @@ export function processBotTextMessage(params: {
     const cardIncome = getCardIncomePerSecond(item.card);
     const serialTag =
       typeof item.serialNumber === 'number'
-        ? ` [ЛИМИТ ${formatSerialBadge(item.serialNumber, item.card.maxSupply)}]`
+        ? ` [${item.card.isNft && typeof item.card.maxSupply !== 'number' ? 'NFT' : 'ЛИМИТ'} ${formatSerialBadge(item.serialNumber, item.card.maxSupply)}]`
         : '';
     const tag = item.isNew
       ? `НОВАЯ · +${cardIncome}/с`
@@ -759,7 +774,7 @@ export function processBotTextMessage(params: {
       const cardIncome = getCardIncomePerSecond(item.card);
       const serialTag =
         typeof item.serialNumber === 'number'
-          ? ` [ЛИМИТ ${formatSerialBadge(item.serialNumber, item.card.maxSupply)}]`
+          ? ` [${item.card.isNft && typeof item.card.maxSupply !== 'number' ? 'NFT' : 'ЛИМИТ'} ${formatSerialBadge(item.serialNumber, item.card.maxSupply)}]`
           : '';
       const tag = item.isNew
         ? `НОВАЯ · +${cardIncome}/с`
@@ -778,13 +793,17 @@ export function processBotTextMessage(params: {
           : ` (сброшен после ${result.pityResetByStars}★)`
         : '';
     const refundNote = result.refundedCredits > 0 ? ` + ${result.refundedCredits}` : '';
+    const featuredPhotoCard =
+      count === 1
+        ? result.items[0].card
+        : result.items.find((item) => item.card.isNft)?.card;
 
     return {
       isNewStart,
       user,
       keyboard,
       updatedLimitedMinted: workingMinted,
-      ...(count === 1 ? { photoCard: result.items[0].card } : {}),
+      ...(featuredPhotoCard ? { photoCard: featuredPhotoCard } : {}),
       text:
         `🎁 Открытие ×${count} (-${result.spentCredits} кр.):\n\n` +
         `${lines.join('\n\n')}\n\n` +
@@ -811,7 +830,7 @@ export function processBotTextMessage(params: {
       const qty = user.ownedCounts[card.id] ?? 0;
       const serials = user.ownedSerials?.[card.id];
       const serialPart =
-        card.maxSupply && Array.isArray(serials) && serials.length > 0
+        Array.isArray(serials) && serials.length > 0
           ? ` [${serials.map((s) => formatSerialBadge(s, card.maxSupply)).join(', ')}]`
           : '';
       const abilityPart = card.ability ? ` · ✨ ${card.ability}` : '';
@@ -1045,7 +1064,7 @@ export function processBotTextMessage(params: {
         const qty = user.ownedCounts[c.id] ?? 0;
         const serials = user.ownedSerials?.[c.id];
         const serialPart =
-          c.maxSupply && Array.isArray(serials) && serials.length > 0
+          Array.isArray(serials) && serials.length > 0
             ? ` [${serials.map((s) => formatSerialBadge(s, c.maxSupply)).join(', ')}]`
             : '';
         return `• ${c.name} (${'★'.repeat(c.stars)}) ×${qty}${serialPart}`;
@@ -1346,9 +1365,9 @@ export function processBotTextMessage(params: {
     }
 
     let serialNumber: number | undefined;
-    if (typeof card.maxSupply === 'number') {
+    if (typeof card.maxSupply === 'number' || card.isNft) {
       const curr = Math.max(0, Math.floor(workingMinted[card.id] ?? 0));
-      if (curr >= card.maxSupply) {
+      if (typeof card.maxSupply === 'number' && curr >= card.maxSupply) {
         return {
           isNewStart,
           user,
@@ -1374,7 +1393,7 @@ export function processBotTextMessage(params: {
     };
     const serialTag =
       typeof serialNumber === 'number'
-        ? ` [ЛИМИТ ${formatSerialBadge(serialNumber, card.maxSupply)}]`
+        ? ` [${card.isNft && typeof card.maxSupply !== 'number' ? 'NFT' : 'ЛИМИТ'} ${formatSerialBadge(serialNumber, card.maxSupply)}]`
         : '';
 
     return {
@@ -1390,6 +1409,45 @@ export function processBotTextMessage(params: {
     };
   }
 
+  if (cmd === 'holders') {
+    const query = rawText
+      .trim()
+      .replace(/^\/(?:holders|find|findcard|кто)(?:@\S+)?\s*/i, '')
+      .replace(/^(?:кто владеет|найти карту|поиск карты)\s*/i, '')
+      .trim();
+
+    if (!query) {
+      return {
+        isNewStart,
+        user,
+        keyboard,
+        text:
+          '🔍 Укажите название карты, коллекцию или «nft».\n' +
+          'Примеры:\n• /holders Epic NFT\n• /holders Бог Absolut',
+      };
+    }
+
+    const poolUsers = allUsers && allUsers.length > 0 ? allUsers : [user];
+    const groups = searchCardHolders({
+      users: poolUsers,
+      allCards,
+      query,
+      limitCards: 4,
+      limitHoldersPerCard: 15,
+    });
+    const inlineKeyboard: InlineKeyboardButton[][] =
+      groups.length > 0
+        ? [groups.slice(0, 3).map((g) => ({ text: `🃏 ${g.card.name}`, callback_data: `inspect:${g.card.id}` }))]
+        : [];
+    return {
+      isNewStart,
+      user,
+      keyboard,
+      ...(inlineKeyboard.length > 0 ? { inlineKeyboard } : {}),
+      text: formatBotCardHoldersText({ groups, query }),
+    };
+  }
+
   return {
     isNewStart,
     user,
@@ -1400,9 +1458,10 @@ export function processBotTextMessage(params: {
       `• /start — профиль и регистрация\n` +
       `• /cardsdf — открыть 1 карту (раз в 1.5 сек., для чатов и ЛС)\n` +
       `• /balance — баланс, звёзды, доход и гарант\n` +
-      `• /pull — открыть 1 карту (100 кр.)\n` +
-      `• /pull5 — открыть 5 карт (450 кр.)\n` +
+      `• /pull — открыть 1 карту (${PULL_COST_SINGLE} кр.)\n` +
+      `• /pull5 — открыть 5 карт (${PULL_COST_FIVE} кр.)\n` +
       `• /cards — список ваших карт\n` +
+      `• /holders <карта> — поиск карты у игроков\n` +
       `• /farm — собрать накопленный фарм\n` +
       `• /shop — магазин эксклюзивных карт (5★)\n` +
       `• /market — рынок игроков (карты от 4★)\n` +
@@ -1539,17 +1598,24 @@ export function buildBotCardInspection(
   const income = getCardIncomePerSecond(card);
   const abilityLine = card.ability ? `✨ Способность: ${card.ability}\n` : '';
   const serials = user?.ownedSerials?.[card.id];
+  const serialsText =
+    Array.isArray(serials) && serials.length > 0
+      ? serials.map((s) => formatSerialBadge(s, card.maxSupply)).join(', ')
+      : '';
   const limitedLine =
     typeof card.maxSupply === 'number'
       ? `💎 Лимит: ${limitedMinted?.[card.id] ?? 0}/${card.maxSupply} выбито` +
-        (Array.isArray(serials) && serials.length > 0
-          ? ` (твои номера: ${serials.map((s) => formatSerialBadge(s, card.maxSupply)).join(', ')})`
-          : '') +
+        (serialsText ? ` (твои номера: ${serialsText})` : '') +
         '\n'
+      : serialsText
+      ? `🔢 Твои номера: ${serialsText}\n`
       : '';
+  const nftLine = card.isNft ? `✨ Статус: NFT-карта\n` : '';
+  const starsSuffix = card.stars > 5 ? `(${card.stars}★)` : `(${card.stars}/5)`;
   const caption =
     `🃏 ${card.name}\n` +
-    `${'★'.repeat(card.stars)} (${card.stars}/5)\n\n` +
+    `${'★'.repeat(card.stars)} ${starsSuffix}\n\n` +
+    `${nftLine}` +
     `⚔️ Урон: ${card.damage}\n` +
     `🛡️ Защита: ${card.defense}\n` +
     `🏷️ Класс: ${card.cardClass}\n` +

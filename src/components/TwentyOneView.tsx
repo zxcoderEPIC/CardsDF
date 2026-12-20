@@ -3,11 +3,9 @@ import { BookOpen, ChevronDown, ChevronUp, RotateCcw, Spade, Trophy } from 'luci
 import type { CardDefinition } from '../types/gacha';
 import {
   INITIAL_RATING,
-  TWENTY_ONE_DIFFICULTIES,
   getCardTwentyOneInfo,
   getRatingRankInfo,
   scoreTwentyOneHand,
-  type TwentyOneDifficulty,
   type TwentyOneOutcome,
   type TwentyOneProfile,
 } from '../logic/twentyOneEngine';
@@ -17,7 +15,6 @@ import { CardVisual } from './CardVisual';
 
 interface SerializedMatch {
   matchId: string;
-  difficulty: TwentyOneDifficulty;
   phase: 'playing' | 'finished';
   playerHand: string[];
   botHand: string[];
@@ -45,8 +42,6 @@ interface TwentyOneViewProps {
   onOpenLeaderboard: () => void;
   onCreditsEarned?: (creditsReward: number, creditsAfter?: number | null) => void;
 }
-
-const DIFFICULTY_LIST: TwentyOneDifficulty[] = ['easy', 'normal', 'hard'];
 
 function CardBackSlot() {
   return (
@@ -100,7 +95,6 @@ export function TwentyOneView({
   const [profile, setProfile] = useState<TwentyOneProfile | null>(null);
   const [match, setMatch] = useState<SerializedMatch | null>(null);
   const [lastCreditsReward, setLastCreditsReward] = useState<number>(0);
-  const [difficulty, setDifficulty] = useState<TwentyOneDifficulty>('normal');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -138,7 +132,6 @@ export function TwentyOneView({
       setProfile(data.profile);
       setMatch(data.match);
       if (data.match) {
-        setDifficulty(data.match.difficulty);
         setRevealedBotCount(data.match.botHand.length);
       } else {
         setRevealedBotCount(0);
@@ -215,7 +208,6 @@ export function TwentyOneView({
         body: JSON.stringify({
           playerId,
           playerName: playerName.trim() || 'Игрок',
-          difficulty,
         }),
       });
       const data = (await res.json()) as TwentyOneStateResponse & { error?: string };
@@ -239,7 +231,7 @@ export function TwentyOneView({
     } finally {
       setBusy(false);
     }
-  }, [animateBotReveal, botRevealing, busy, clearRevealTimers, difficulty, onCreditsEarned, playerId, playerName]);
+  }, [animateBotReveal, botRevealing, busy, clearRevealTimers, onCreditsEarned, playerId, playerName]);
 
   const handleHit = useCallback(async () => {
     if (busy || botRevealing || !match || match.phase !== 'playing') return;
@@ -360,7 +352,6 @@ export function TwentyOneView({
   const isPlaying = match?.phase === 'playing';
   const isFinished = match?.phase === 'finished' && !botRevealing;
   const outcomeDisplay = getOutcomeDisplay(match?.outcome ?? null, playerScore.isBust);
-  const activeDiffCfg = TWENTY_ONE_DIFFICULTIES[match?.difficulty ?? difficulty];
 
   const groupedGuide = useMemo(() => {
     const groups = new Map<number, CardDefinition[]>();
@@ -436,7 +427,7 @@ export function TwentyOneView({
         <div className="space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <div className="text-xs sm:text-sm font-bold text-[#e6e0c5]">
-              Бот-дилер ({activeDiffCfg.label})
+              Бот-дилер
             </div>
             <div className="font-tactical-mono text-xs sm:text-sm font-bold text-[#f2cb46]">
               {visibleBotCards.length > 0
@@ -617,34 +608,9 @@ export function TwentyOneView({
               </button>
             </div>
           ) : (
-            <div className="flex flex-col sm:flex-row sm:items-center gap-3 w-full">
-              <div
-                className="flex items-center gap-1.5 bg-[#122619] p-1 border border-[#635d38]"
-                role="group"
-                aria-label="Сложность бота"
-              >
-                {DIFFICULTY_LIST.map((diffId) => {
-                  const cfg = TWENTY_ONE_DIFFICULTIES[diffId];
-                  const active = difficulty === diffId;
-                  return (
-                    <button
-                      key={diffId}
-                      type="button"
-                      disabled={busy || botRevealing}
-                      onClick={() => {
-                        tacticalAudio.playClick();
-                        setDifficulty(diffId);
-                      }}
-                      className={`px-3 py-2 text-xs font-bold whitespace-nowrap cursor-pointer transition-colors ${
-                        active
-                          ? 'bg-[#c8b252] text-[#14170f]'
-                          : 'text-[#d8e3d2] hover:text-white'
-                      }`}
-                    >
-                      {cfg.label} (+{cfg.winDelta})
-                    </button>
-                  );
-                })}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 w-full">
+              <div className="text-xs font-tactical-mono text-[#d8e3d2]">
+                Награда: +25 RP и +80 кр. за победу · случайный добор у бота
               </div>
 
               <button
@@ -692,10 +658,11 @@ export function TwentyOneView({
           <div className="mt-4 pt-3 border-t border-[#635d38] space-y-3 text-xs text-[#d2ccb0]">
             <p className="leading-relaxed">
               Цель — набрать сумму ближе к <strong className="text-[#f4f1e1]">21</strong>, чем у
-              бота-дилера, не перебрав. Все <strong className="text-[#ffd84d]">5★ карты</strong>{' '}
+              бота-дилера, не перебрав. Все <strong className="text-[#ffd84d]">5★ и 6★ карты</strong>{' '}
               работают как <strong className="text-[#f4f1e1]">Туз (11 или 1)</strong>: если сумма
-              больше 21, очки автоматически снижаются до 1. За победу начисляется рейтинг RP
-              (+5 за ровно 21 и +5 за серию от 3 побед подряд).
+              больше 21, очки автоматически снижаются до 1. Бот добирает карты случайно вслепую и
+              не знает ваши карты. За победу начисляется +25 RP и +80 кр. (+5 RP / +25 кр. за ровно 21
+              и +5 RP / +20 кр. за серию от 3 побед подряд).
             </p>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">

@@ -9,6 +9,7 @@ import {
   calculateTotalIncomePerSecond,
   filterPoolByCollection,
   getCardIncomePerSecond,
+  getCardEffectiveWeight,
   performGachaPull,
   validateNewCardInput,
 } from './gachaEngine';
@@ -116,19 +117,24 @@ test('validateNewCardInput catches missing name and out-of-bounds damage', () =>
 });
 
 test('getCardIncomePerSecond and calculateTotalIncomePerSecond compute balanced unique card farming', () => {
-  assert.equal(getCardIncomePerSecond(STARTER_CARDS[0]), 0.09);
-  assert.equal(getCardIncomePerSecond(STARTER_CARDS[1]), 0.18);
+  assert.equal(PULL_COST_SINGLE, 150);
+  assert.equal(PULL_COST_FIVE, 600);
+  assert.equal(getCardIncomePerSecond(STARTER_CARDS[0]), 0.0855);
+  assert.equal(getCardIncomePerSecond(STARTER_CARDS[1]), 0.171);
+
+  const epicNft = STARTER_CARDS.find((c) => c.id === 'starter-epic-nft')!;
+  assert.equal(getCardIncomePerSecond(epicNft), 1.14);
 
   // Duplicates do not stack passive income exponentially
   const total = calculateTotalIncomePerSecond(STARTER_CARDS, {
-    [STARTER_CARDS[0].id]: 2, // 0.09
-    [STARTER_CARDS[1].id]: 3, // 0.18
+    [STARTER_CARDS[0].id]: 2, // 0.0855
+    [STARTER_CARDS[1].id]: 3, // 0.171
   });
-  assert.equal(total, 0.27);
+  assert.equal(total, 0.2565);
 });
 
-test('STARTER_CARDS includes all 50 verified cards with correct IDs and properties', () => {
-  assert.equal(STARTER_CARDS.length, 50);
+test('STARTER_CARDS includes all 55 verified cards with correct IDs and properties', () => {
+  assert.equal(STARTER_CARDS.length, 55);
   const ids = STARTER_CARDS.map((c) => c.id);
   assert.ok(ids.includes('starter-epic'));
   assert.ok(ids.includes('starter-epik-ss'));
@@ -510,6 +516,82 @@ test('STARTER_CARDS includes all 50 verified cards with correct IDs and properti
   assert.equal(dobryyGavrek.defense, 3);
   assert.equal(dobryyGavrek.cardClass, 'Редкий');
   assert.equal(dobryyGavrek.collection, 'Gavrek');
+
+  const epicNft = STARTER_CARDS.find((c) => c.id === 'starter-epic-nft');
+  assert.ok(epicNft);
+  assert.equal(epicNft.name, 'Epic NFT');
+  assert.equal(epicNft.stars, 6);
+  assert.equal(epicNft.damage, 5);
+  assert.equal(epicNft.defense, 6);
+  assert.equal(epicNft.cardClass, 'божественный');
+  assert.equal(epicNft.collection, 'Epic');
+  assert.equal(epicNft.ability, '40% шанс увернуться от атаки');
+  assert.equal(epicNft.isNft, true);
+  assert.equal(epicNft.maxSupply, 2);
+  assert.equal(epicNft.dropWeightOverride, 0.002);
+  assert.equal(epicNft.imageUrl, '/assets/aistudio/581cab57-dd9e-406d-a4d6-25014d407792_b34d95eb.webp');
+
+  // Epic NFT is strictly the rarest pullable card in the starter pool
+  const otherWeights = STARTER_CARDS.filter(
+    (c) => c.id !== epicNft.id && !c.isHiddenInGacha
+  ).map((c) => getCardEffectiveWeight(c));
+  assert.ok(getCardEffectiveWeight(epicNft) < Math.min(...otherWeights));
+
+  const ncatVoennyy = STARTER_CARDS.find((c) => c.id === 'starter-ncat-voennyy');
+  assert.ok(ncatVoennyy);
+  assert.equal(ncatVoennyy.name, 'Ncat Военный');
+  assert.equal(ncatVoennyy.stars, 4);
+  assert.equal(ncatVoennyy.damage, 4);
+  assert.equal(ncatVoennyy.defense, 3);
+  assert.equal(ncatVoennyy.cardClass, 'Атакующий');
+  assert.equal(ncatVoennyy.collection, 'ncat');
+  assert.equal(ncatVoennyy.ability, 'При нанесении урона восстанавливает щит.');
+  assert.equal(ncatVoennyy.imageUrl, '/assets/aistudio/IMG_20261220_192132_461_1986a3a1.jpg');
+
+  const kamenNft = STARTER_CARDS.find((c) => c.id === 'starter-kamen-nft');
+  assert.ok(kamenNft);
+  assert.equal(kamenNft.name, 'Камень');
+  assert.equal(kamenNft.stars, 4);
+  assert.equal(kamenNft.damage, 3);
+  assert.equal(kamenNft.defense, 4);
+  assert.equal(kamenNft.cardClass, 'обычный');
+  assert.equal(kamenNft.collection, 'Камень');
+  assert.equal(kamenNft.isNft, true);
+  assert.equal(kamenNft.maxSupply, undefined);
+  assert.equal(kamenNft.dropWeightOverride, undefined);
+  assert.equal(
+    kamenNft.imageUrl,
+    '/assets/aistudio/655f5ece-30b3-431a-b7f6-3382b9f09d58_607b49dd.webp'
+  );
+
+  const bogatyyBak = STARTER_CARDS.find((c) => c.id === 'starter-bogatyy-bak');
+  assert.ok(bogatyyBak);
+  assert.equal(bogatyyBak.name, 'Богатый бак');
+  assert.equal(bogatyyBak.stars, 5);
+  assert.equal(bogatyyBak.damage, 4);
+  assert.equal(bogatyyBak.defense, 4);
+  assert.equal(bogatyyBak.cardClass, 'ЕБЕНЬ');
+  assert.equal(bogatyyBak.collection, 'бак');
+  assert.match(bogatyyBak.ability ?? '', /500 кредитов/);
+  assert.ok(!bogatyyBak.isNft);
+  assert.equal(bogatyyBak.imageUrl, '/assets/aistudio/IMG_20261220_211515_288_9cd41712.jpg');
+
+  const bogatyyBakNft = STARTER_CARDS.find((c) => c.id === 'starter-bogatyy-bak-nft');
+  assert.ok(bogatyyBakNft);
+  assert.equal(bogatyyBakNft.name, 'Богатый бак NFT');
+  assert.equal(bogatyyBakNft.stars, 5);
+  assert.equal(bogatyyBakNft.damage, 4);
+  assert.equal(bogatyyBakNft.defense, 4);
+  assert.equal(bogatyyBakNft.cardClass, 'ЕБЕНЬ');
+  assert.equal(bogatyyBakNft.collection, 'бак');
+  assert.equal(bogatyyBakNft.ability, bogatyyBak.ability);
+  assert.equal(bogatyyBakNft.isNft, true);
+  assert.equal(bogatyyBakNft.maxSupply, undefined);
+  assert.equal(bogatyyBakNft.dropWeightOverride, undefined);
+  assert.equal(
+    bogatyyBakNft.imageUrl,
+    '/assets/aistudio/80f6dcc1-cf80-41f8-9032-c63d397372f3_157d9055.webp'
+  );
 });
 
 test('performGachaPull never drops isHiddenInGacha cards even on pity or sole matching roll', () => {
@@ -617,4 +699,42 @@ test('performGachaPull increments pity steadily across x5 pulls and reports mid-
   assert.equal(resetBatch.pityResetByStars, resetBatch.items[1].card.stars);
   assert.equal(resetBatch.newPityCounter, 3);
   assert.equal(resetBatch.pityPullsAfterReset, 3);
+});
+
+test('isNft flag assigns sequential serials without forcing rarity, supply cap, or reduced drop weight', () => {
+  const commonNft: CardDefinition = {
+    id: 'test-common-nft',
+    name: 'Обычная NFT',
+    stars: 2,
+    damage: 2,
+    defense: 2,
+    cardClass: 'обычный',
+    collection: 'Тест',
+    imageUrl: '/test.jpg',
+    frameMode: 'raw-card',
+    createdAt: 1,
+    isNft: true,
+  };
+  assert.equal(getCardEffectiveWeight(commonNft), 10.3);
+  const res = performGachaPull({
+    pool: [commonNft],
+    count: 1,
+    currentCredits: 500,
+    ownedCounts: {},
+    pityCounter: 0,
+    rng: () => 0.1,
+  });
+  assert.equal(res.items[0].card.id, commonNft.id);
+  assert.equal(res.items[0].serialNumber, 1);
+
+  const resSecond = performGachaPull({
+    pool: [commonNft],
+    count: 1,
+    currentCredits: 500,
+    ownedCounts: { [commonNft.id]: 1 },
+    pityCounter: 0,
+    limitedMinted: { [commonNft.id]: 1 },
+    rng: () => 0.1,
+  });
+  assert.equal(resSecond.items[0].serialNumber, 2);
 });

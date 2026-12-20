@@ -201,15 +201,23 @@ export function CardVisual({
     >
       {renderInnerCard()}
 
-      {showNewBadge && (
+      {showNewBadge ? (
         <div className="absolute top-2 right-2 bg-emerald-500 text-slate-950 font-pixel text-[9px] px-1.5 py-1 border border-emerald-200 shadow">
           НОВАЯ
         </div>
-      )}
+      ) : card.isNft ? (
+        <div className="absolute top-2 right-2 bg-[#1e2640]/95 text-[#ffe680] border border-[#f2cb46] px-1.5 py-0.5 text-[10px] font-pixel shadow">
+          NFT
+        </div>
+      ) : null}
 
       {(serialLabel || typeof card.maxSupply === 'number') && (
         <div className="absolute top-2 left-2 bg-[#4a1030]/95 text-[#ffe1f0] border border-[#f472b6] px-1.5 py-0.5 text-[10px] font-tactical-mono font-bold shadow">
-          {serialLabel ? `ЛИМИТ ${serialLabel}` : `ЛИМИТ /${card.maxSupply}`}
+          {typeof card.maxSupply === 'number'
+            ? serialLabel
+              ? `ЛИМИТ ${serialLabel}`
+              : `ЛИМИТ /${card.maxSupply}`
+            : `NFT ${serialLabel}`}
         </div>
       )}
 

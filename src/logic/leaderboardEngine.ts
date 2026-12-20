@@ -1,5 +1,6 @@
 import type { CardDefinition } from '../types/gacha.ts';
 import { calculateTotalIncomePerSecond } from './gachaEngine.ts';
+import { formatSerialBadge } from './marketEngine.ts';
 import type { BotUserRecord } from './telegramBotEngine.ts';
 
 import { INITIAL_RATING, type TwentyOneProfile } from './twentyOneEngine.ts';
@@ -277,4 +278,152 @@ export function getLeaderboardInlineKeyboard(activeMetric: LeaderboardMetric): A
       },
     ],
   ];
+}
+
+export interface CardHolderEntry {
+  telegramId: string;
+  displayName: string;
+  count: number;
+  serialNumbers: number[];
+}
+
+export interface CardHolderSearchGroup {
+  card: CardDefinition;
+  totalHolders: number;
+  totalCopies: number;
+  holders: CardHolderEntry[];
+}
+
+export function searchCardHolders(params: {
+  users: BotUserRecord[];
+  allCards: CardDefinition[];
+  query?: string;
+  cardId?: string;
+  limitCards?: number;
+  limitHoldersPerCard?: number;
+}): CardHolderSearchGroup[] {
+  const {
+    users,
+    allCards,
+    query = '',
+    cardId,
+    limitCards = 8,
+    limitHoldersPerCard = 30,
+  } = params;
+
+  const trimmedCardId = typeof cardId === 'string' ? cardId.trim() : '';
+  const q = query.trim().toLowerCase();
+
+  let matchedCards: CardDefinition[] = [];
+  if (trimmedCardId) {
+    matchedCards = allCards.filter((c) => c.id === trimmedCardId);
+  } else if (q) {
+    const tokens = q.split(/\s+/).filter(Boolean);
+    matchedCards = allCards.filter((c) => {
+      if (q === 'nft' || q === 'нфт') {
+        return Boolean(c.isNft);
+      }
+      if (q === 'лимит' || q === 'лимитка' || q === 'limited') {
+        return typeof c.maxSupply === 'number';
+      }
+      const singleMatches = (term: string) =>
+        c.name.toLowerCase().includes(term) ||
+        c.collection.toLowerCase().includes(term) ||
+        c.cardClass.toLowerCase().includes(term) ||
+        (Boolean(c.isNft) && (term === 'nft' || term === 'нфт')) ||
+        (typeof c.maxSupply === 'number' &&
+          (term === 'лимит' || term === 'лимитка' || term === 'limited')) ||
+        c.id.toLowerCase() === term;
+
+      if (singleMatches(q)) return true;
+      return tokens.length > 1 && tokens.every((t) => singleMatches(t));
+    });
+  } else {
+    matchedCards = [...allCards].sort((a, b) => {
+      if (Boolean(b.isNft) !== Boolean(a.isNft)) return Number(Boolean(b.isNft)) - Number(Boolean(a.isNft));
+      if (b.stars !== a.stars) return b.stars - a.stars;
+      return (a.maxSupply ?? 9999) - (b.maxSupply ?? 9999);
+    });
+  }
+
+  const maxCards = Math.max(1, Math.min(25, Math.floor(limitCards)));
+  const maxHolders = Math.max(1, Math.min(100, Math.floor(limitHoldersPerCard)));
+
+  const groups: CardHolderSearchGroup[] = [];
+  for (const card of matchedCards.slice(0, maxCards)) {
+    const holders: CardHolderEntry[] = [];
+    let totalCopies = 0;
+
+    for (const u of users) {
+      const qty = Math.max(0, Math.floor(u.ownedCounts?.[card.id] ?? 0));
+      if (qty <= 0) continue;
+      totalCopies += qty;
+      const serials = Array.isArray(u.ownedSerials?.[card.id])
+        ? [...u.ownedSerials![card.id]].sort((a, b) => a - b)
+        : [];
+      const displayName = u.username?.trim()
+        ? `@${u.username.trim().replace(/^@/, '')}`
+        : (u.firstName || 'Игрок').trim();
+      holders.push({
+        telegramId: String(u.telegramId),
+        displayName,
+        count: qty,
+        serialNumbers: serials,
+      });
+    }
+
+    holders.sort((a, b) => {
+      if (b.count !== a.count) return b.count - a.count;
+      const aSerial = a.serialNumbers[0] ?? Number.MAX_SAFE_INTEGER;
+      const bSerial = b.serialNumbers[0] ?? Number.MAX_SAFE_INTEGER;
+      if (aSerial !== bSerial) return aSerial - bSerial;
+      return a.displayName.localeCompare(b.displayName, 'ru');
+    });
+
+    groups.push({
+      card,
+      totalHolders: holders.length,
+      totalCopies,
+      holders: holders.slice(0, maxHolders),
+    });
+  }
+
+  return groups;
+}
+
+export function formatBotCardHoldersText(params: {
+  groups: CardHolderSearchGroup[];
+  query: string;
+}): string {
+  const { groups, query } = params;
+  if (groups.length === 0) {
+    return (
+      `🔍 По запросу «${query}» карты не найдены.\n` +
+      `Попробуй часть названия, коллекции или слово «nft».\nПример: /holders Epic NFT`
+    );
+  }
+
+  const sections = groups.slice(0, 3).map((group) => {
+    const { card, holders, totalHolders, totalCopies } = group;
+    const tagParts: string[] = [`${card.stars}★`];
+    if (card.isNft) tagParts.push('NFT');
+    if (typeof card.maxSupply === 'number') tagParts.push(`тираж /${card.maxSupply}`);
+    const header = `🃏 ${card.name} (${tagParts.join(' · ')}) — у ${totalHolders} игр. (${totalCopies} шт.)`;
+    if (holders.length === 0) {
+      return `${header}\n   Пока ни у кого нет этой карты.`;
+    }
+    const lines = holders.slice(0, 12).map((h, idx) => {
+      const serialText =
+        h.serialNumbers.length > 0
+          ? ` [${h.serialNumbers.map((s) => formatSerialBadge(s, card.maxSupply)).join(', ')}]`
+          : '';
+      return `   ${idx + 1}. ${h.displayName} — ${h.count} шт.${serialText}`;
+    });
+    const extra = holders.length > 12 ? `\n   …и ещё ${holders.length - 12} игроков` : '';
+    return `${header}\n${lines.join('\n')}${extra}`;
+  });
+
+  const moreNote =
+    groups.length > 3 ? `\n\nПоказаны первые 3 совпадения из ${groups.length}. Уточните запрос.` : '';
+  return `🔍 Владельцы карты:\n\n${sections.join('\n\n')}${moreNote}`;
 }

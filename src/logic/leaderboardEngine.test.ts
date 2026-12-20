@@ -3,9 +3,11 @@ import test from 'node:test';
 import { STARTER_CARDS } from '../catalog/starterCards.ts';
 import {
   buildLeaderboard,
+  formatBotCardHoldersText,
   formatBotLeaderboardText,
   mergeUsersWithTwentyOneProfiles,
   normalizeLeaderboardMetric,
+  searchCardHolders,
 } from './leaderboardEngine.ts';
 import type { BotUserRecord } from './telegramBotEngine.ts';
 
@@ -109,7 +111,7 @@ test('normalizeLeaderboardMetric and formatBotLeaderboardText handle empty and p
     metric: 'cards',
   });
   assert.match(populated, /🥇 @champ/);
-  assert.match(populated, /1\/50 уник\./);
+  assert.match(populated, new RegExp(`1\\/${STARTER_CARDS.length} уник\\.`));
 });
 
 test('mergeUsersWithTwentyOneProfiles keeps real 21 RP when existing TG user lacks rating', () => {
@@ -186,4 +188,43 @@ test('mergeUsersWithTwentyOneProfiles keeps real 21 RP when existing TG user lac
   assert.equal(yzjix.twentyOneWins, 37);
   assert.equal(yzjix.twentyOneLosses, 45);
   assert.equal(lb.find((e) => e.telegramId === 'web:guest1234')?.rating, 1050);
+});
+
+test('searchCardHolders locates NFT, limited, and named cards with serial numbers across players', () => {
+  const users: BotUserRecord[] = [
+    makeUser({
+      telegramId: '101',
+      username: 'nft_king',
+      firstName: 'Король',
+      ownedCounts: { 'starter-epic-nft': 1, 'starter-bog-absolut': 2 },
+      ownedSerials: { 'starter-epic-nft': [1], 'starter-bog-absolut': [1, 3] },
+    }),
+    makeUser({
+      telegramId: '102',
+      username: 'collector',
+      firstName: 'Собиратель',
+      ownedCounts: { 'starter-epic-nft': 1 },
+      ownedSerials: { 'starter-epic-nft': [2] },
+    }),
+  ];
+
+  const nftGroups = searchCardHolders({
+    users,
+    allCards: STARTER_CARDS,
+    query: 'nft',
+  });
+  assert.equal(nftGroups.length, 3);
+  assert.ok(nftGroups.some((g) => g.card.id === 'starter-epic-nft'));
+  assert.ok(nftGroups.some((g) => g.card.id === 'starter-kamen-nft'));
+  assert.ok(nftGroups.some((g) => g.card.id === 'starter-bogatyy-bak-nft'));
+  const epicGroup = nftGroups.find((g) => g.card.id === 'starter-epic-nft')!;
+  assert.equal(epicGroup.totalHolders, 2);
+  assert.equal(epicGroup.totalCopies, 2);
+  assert.equal(epicGroup.holders[0].displayName, '@nft_king');
+  assert.deepEqual(epicGroup.holders[0].serialNumbers, [1]);
+
+  const text = formatBotCardHoldersText({ groups: [epicGroup], query: 'Epic NFT' });
+  assert.match(text, /Epic NFT/);
+  assert.match(text, /#1\/2/);
+  assert.match(text, /@collector/);
 });

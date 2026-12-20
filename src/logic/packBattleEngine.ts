@@ -1,5 +1,7 @@
 import type { CardDefinition } from '../types/gacha.ts';
-import { PULL_COST_SINGLE, pickWeightedCard } from './gachaEngine.ts';
+import { pickWeightedCard } from './gachaEngine.ts';
+
+export const PACK_BATTLE_COST_PER_CARD = 100;
 
 export type PackBattleOpenCount = 1 | 2 | 3 | 5 | 10;
 export type PackBattleMaxPlayers = 2 | 3 | 4;
@@ -74,7 +76,7 @@ export function normalizePackBattleMaxPlayers(raw: unknown): PackBattleMaxPlayer
 }
 
 export function getPackBattleEntryCost(openCount: PackBattleOpenCount): number {
-  return openCount * PULL_COST_SINGLE;
+  return openCount * PACK_BATTLE_COST_PER_CARD;
 }
 
 /**
@@ -117,7 +119,7 @@ export function resolvePackBattleMatch(params: {
     for (let r = 0; r < openCount; r += 1) {
       const card = pickWeightedCard(allCards, false, rng, workingMinted);
       let serialNumber: number | undefined;
-      if (typeof card.maxSupply === 'number') {
+      if (typeof card.maxSupply === 'number' || card.isNft) {
         const nextSerial = Math.max(0, Math.floor(workingMinted[card.id] ?? 0)) + 1;
         workingMinted[card.id] = nextSerial;
         serialNumber = nextSerial;

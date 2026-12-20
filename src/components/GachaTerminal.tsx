@@ -51,7 +51,7 @@ export function GachaTerminal({
   const collections = getUniqueCollections(gachaPool);
   const activePool = filterPoolByCollection(gachaPool, selectedCollection);
 
-  const rarityRates = ([1, 2, 3, 4, 5] as StarRarity[])
+  const rarityRates = ([1, 2, 3, 4, 5, 6, 7] as StarRarity[])
     .map((star) => {
       const matching = activePool.filter((c) => c.stars === star);
       const count = matching.length;

@@ -92,4 +92,16 @@ test('resolvePackBattleMatch spins Fortune Wheel when all players pull equal sta
         d.cardId !== 'starter-eta-ti-no-pizdec'
     )
   );
+
+  const nftCard = STARTER_CARDS.find((c) => c.id === 'starter-bogatyy-bak-nft')!;
+  const nftBattle = resolvePackBattleMatch({
+    players: PLAYERS_2,
+    openCount: 1,
+    allCards: [nftCard],
+    limitedMinted: { [nftCard.id]: 4 },
+    rng: () => 0.3,
+  });
+  assert.equal(nftBattle.allDrops[0].serialNumber, 5);
+  assert.equal(nftBattle.allDrops[1].serialNumber, 6);
+  assert.equal(nftBattle.updatedLimitedMinted[nftCard.id], 6);
 });

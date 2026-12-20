@@ -61,8 +61,8 @@ export function validateMarketListingInput(params: {
     return { valid: false, error: priceCheck.error, price: 0 };
   }
 
-  if (typeof card.maxSupply === 'number') {
-    const serials = Array.isArray(ownedSerials) ? ownedSerials : [];
+  const serials = Array.isArray(ownedSerials) ? ownedSerials : [];
+  if (typeof card.maxSupply === 'number' || (card.isNft && serials.length > 0)) {
     if (serialNumber !== undefined) {
       if (!serials.includes(serialNumber)) {
         return {

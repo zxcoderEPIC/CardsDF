@@ -6,6 +6,7 @@ import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
+import sharp from 'sharp';
 import { STARTER_CARDS } from './src/catalog/starterCards.ts';
 import {
   PITY_THRESHOLD,
@@ -21,6 +22,7 @@ import {
   PULL5_COOLDOWN_MS,
   FARM_COOLDOWN_MS,
   SHOP_EPIK_CARD_ID,
+  SHOP_OFFERS,
   accrueBotUserIncome,
   buildBotCardInspection,
   checkpointBotUserIncome,
@@ -40,6 +42,7 @@ import {
   buildAdminHomeRich,
   buildAdminPromosRich,
   buildAdminUsersRich,
+  buildCardHoldersRich,
   buildCardInspectRich,
   buildCardListRich,
   buildDailyRich,
@@ -66,6 +69,7 @@ import {
 } from './server/telegramRich.ts';
 import {
   addSerial,
+  formatSerialBadge,
   nextShortCode,
   removeOneSerial,
   validateMarketListingInput,
@@ -81,6 +85,7 @@ import {
   getLeaderboardInlineKeyboard,
   mergeUsersWithTwentyOneProfiles,
   normalizeLeaderboardMetric,
+  searchCardHolders,
   type LeaderboardMetric,
 } from './src/logic/leaderboardEngine.ts';
 import type {
@@ -105,7 +110,6 @@ import {
   calculateCreditReward,
   calculateRatingDelta,
   drawNextCardId,
-  normalizeTwentyOneDifficulty,
   resolveTwentyOneOutcome,
   runBotTurn,
   scoreTwentyOneHand,
@@ -645,6 +649,28 @@ async function syncPrivateChatMenuButton(token: string, chatId: number): Promise
   }
 }
 
+const webpToJpegCache = new Map<string, Buffer>();
+
+async function convertWebpBufferToJpeg(buffer: Buffer, cacheKey?: string): Promise<Buffer | null> {
+  if (cacheKey) {
+    const cached = webpToJpegCache.get(cacheKey);
+    if (cached) return cached;
+  }
+  try {
+    const converted = await sharp(buffer)
+      .flatten({ background: { r: 16, g: 20, b: 14 } })
+      .jpeg({ quality: 92 })
+      .toBuffer();
+    if (converted.length > 0 && cacheKey) {
+      webpToJpegCache.set(cacheKey, converted);
+    }
+    return converted.length > 0 ? converted : null;
+  } catch (err) {
+    console.warn('[webp->jpeg] failed:', err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
 async function resolveCardImageBuffer(
   imageUrl: string
 ): Promise<{ buffer: Buffer; mime: string; filename: string } | null> {
@@ -657,6 +683,10 @@ async function resolveCardImageBuffer(
     const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg';
     const buffer = Buffer.from(dataMatch[2], 'base64');
     if (buffer.length > 0) {
+      if (mime === 'image/webp') {
+        const jpgBuf = await convertWebpBufferToJpeg(buffer);
+        if (jpgBuf) return { buffer: jpgBuf, mime: 'image/jpeg', filename: 'card.jpg' };
+      }
       return { buffer, mime, filename: `card.${ext}` };
     }
     return null;
@@ -672,6 +702,16 @@ async function resolveCardImageBuffer(
     try {
       const buffer = await fsPromises.readFile(resolved);
       const ext = path.extname(resolved).toLowerCase();
+      if (ext === '.webp') {
+        const jpgBuf = await convertWebpBufferToJpeg(buffer, resolved);
+        if (jpgBuf) {
+          return {
+            buffer: jpgBuf,
+            mime: 'image/jpeg',
+            filename: `${path.basename(resolved, '.webp')}.jpg`,
+          };
+        }
+      }
       const mime =
         ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
       return {
@@ -751,9 +791,13 @@ function extractFileIdFromRichResult(res: unknown): string | undefined {
   return undefined;
 }
 
-async function ensureCardPhotoFileId(token: string, card: CardDefinition): Promise<string | undefined> {
+async function ensureCardPhotoFileId(_token: string, card: CardDefinition): Promise<string | undefined> {
   const cached = cardPhotoFileIdCache.get(card.imageUrl);
   if (cached) return cached;
+  const publicUrl = getPublicAppUrl();
+  if (publicUrl) {
+    return `${publicUrl}/api/card-photo/${encodeURIComponent(card.id)}.jpg`;
+  }
   return undefined;
 }
 
@@ -865,6 +909,9 @@ async function sendRichOrFallback(
       replyMarkup,
       opts?.replyToMessageId
     );
+    if (editMsgId) {
+      callTelegramApi(token, 'deleteMessage', { chat_id: chatId, message_id: editMsgId }).catch(() => undefined);
+    }
     return null;
   }
   const msg = await callTelegramApi<{ message_id?: number }>(token, 'sendMessage', {
@@ -915,13 +962,315 @@ async function prepareCardPhotoForRich(
   if (cached) {
     return { media: cached };
   }
-  if (!allowAttach) return {};
+  if (!allowAttach) {
+    const publicUrl = getPublicAppUrl();
+    return publicUrl ? { media: `${publicUrl}/api/card-photo/${encodeURIComponent(card.id)}.jpg` } : {};
+  }
   const buf = await resolveCardImageBuffer(card.imageUrl);
   if (!buf) return {};
   return {
     media: 'attach://card_img',
     attachFile: buf,
   };
+}
+
+function backfillExistingNftSerials(store: Awaited<ReturnType<typeof readStore>>): boolean {
+  const allCards = [...STARTER_CARDS, ...store.customCards];
+  let changed = false;
+
+  for (const card of allCards) {
+    if (!card.isNft && typeof card.maxSupply !== 'number') continue;
+
+    let maxSerial = Math.max(0, Math.floor(store.limitedMinted[card.id] ?? 0));
+    for (const u of Object.values(store.users)) {
+      const existing = u.ownedSerials?.[card.id];
+      if (Array.isArray(existing)) {
+        for (const s of existing) {
+          if (Number.isInteger(s) && s > maxSerial) maxSerial = s;
+        }
+      }
+    }
+    for (const l of store.marketListings) {
+      if (l.cardId === card.id && typeof l.serialNumber === 'number' && l.serialNumber > maxSerial) {
+        maxSerial = l.serialNumber;
+      }
+    }
+    for (const w of Object.values(store.webWallets ?? {})) {
+      const existing = w.ownedSerials?.[card.id];
+      if (Array.isArray(existing)) {
+        for (const s of existing) {
+          if (Number.isInteger(s) && s > maxSerial) maxSerial = s;
+        }
+      }
+    }
+
+    const sortedUsers = Object.values(store.users).sort((a, b) =>
+      a.startedAt !== b.startedAt
+        ? a.startedAt - b.startedAt
+        : a.telegramId.localeCompare(b.telegramId)
+    );
+    for (const u of sortedUsers) {
+      const qty = Math.max(0, Math.floor(u.ownedCounts[card.id] ?? 0));
+      const existingCount = Array.isArray(u.ownedSerials?.[card.id])
+        ? u.ownedSerials![card.id].length
+        : 0;
+      if (qty > existingCount) {
+        const missing = qty - existingCount;
+        for (let i = 0; i < missing; i += 1) {
+          if (typeof card.maxSupply === 'number' && maxSerial >= card.maxSupply) break;
+          maxSerial += 1;
+          u.ownedSerials = addSerial(u.ownedSerials, card.id, maxSerial);
+          changed = true;
+        }
+      }
+    }
+
+    for (const w of Object.values(store.webWallets ?? {})) {
+      const qty = Math.max(0, Math.floor(w.ownedCounts[card.id] ?? 0));
+      const existingCount = Array.isArray(w.ownedSerials?.[card.id])
+        ? w.ownedSerials[card.id].length
+        : 0;
+      if (qty > existingCount) {
+        const missing = qty - existingCount;
+        for (let i = 0; i < missing; i += 1) {
+          if (typeof card.maxSupply === 'number' && maxSerial >= card.maxSupply) break;
+          maxSerial += 1;
+          w.ownedSerials = addSerial(w.ownedSerials, card.id, maxSerial);
+          changed = true;
+        }
+      }
+    }
+
+    if (maxSerial > (store.limitedMinted[card.id] ?? 0)) {
+      store.limitedMinted[card.id] = maxSerial;
+      changed = true;
+    }
+  }
+
+  return changed;
+}
+
+function grantCardToBotUser(
+  store: Awaited<ReturnType<typeof readStore>>,
+  telegramId: string,
+  cardId: string,
+  now: number = Date.now()
+):
+  | {
+      ok: true;
+      user: BotUserRecord;
+      card: CardDefinition;
+      serialNumber?: number;
+    }
+  | { ok: false; status: number; error: string } {
+  const target = store.users[telegramId];
+  if (!target) {
+    return { ok: false, status: 404, error: 'Пользователь не найден.' };
+  }
+  const allCards = [...STARTER_CARDS, ...store.customCards];
+  const card = allCards.find((c) => c.id === cardId);
+  if (!card) {
+    return { ok: false, status: 404, error: 'Карточка не найдена.' };
+  }
+
+  let serialNumber: number | undefined;
+  if (typeof card.maxSupply === 'number' || card.isNft) {
+    const curr = Math.max(0, Math.floor(store.limitedMinted[card.id] ?? 0));
+    if (typeof card.maxSupply === 'number' && curr >= card.maxSupply) {
+      return {
+        ok: false,
+        status: 409,
+        error: `Все ${card.maxSupply} экз. лимитированной карты «${card.name}» уже выданы.`,
+      };
+    }
+    serialNumber = curr + 1;
+    store.limitedMinted[card.id] = serialNumber;
+  }
+
+  const prevIncome = calculateTotalIncomePerSecond(allCards, target.ownedCounts);
+  const cp = checkpointBotUserIncome(target, allCards, now, store.resetEpoch);
+  const updated: BotUserRecord = {
+    ...cp,
+    ownedCounts: {
+      ...cp.ownedCounts,
+      [card.id]: (cp.ownedCounts[card.id] ?? 0) + 1,
+    },
+    ownedSerials:
+      typeof serialNumber === 'number'
+        ? addSerial(cp.ownedSerials, card.id, serialNumber)
+        : cp.ownedSerials ?? {},
+    lastActiveAt: now,
+    lastFarmClaimAt: prevIncome === 0 ? now : cp.lastFarmClaimAt,
+  };
+  store.users[telegramId] = updated;
+  return { ok: true, user: updated, card, serialNumber };
+}
+
+function getShopSelectedCard(
+  allCards: CardDefinition[],
+  selectedCardId?: string
+): CardDefinition | undefined {
+  const offers = SHOP_OFFERS.map((o) => allCards.find((c) => c.id === o.cardId)).filter(
+    (c): c is CardDefinition => Boolean(c)
+  );
+  if (offers.length === 0) {
+    return (
+      allCards.find((c) => c.id === SHOP_EPIK_CARD_ID) ??
+      allCards.find((c) => c.name.trim().toLowerCase() === 'епик')
+    );
+  }
+  return (selectedCardId ? offers.find((c) => c.id === selectedCardId) : undefined) ?? offers[0];
+}
+
+async function sendShopScreen(
+  token: string,
+  chatId: number,
+  user: BotUserRecord,
+  allCards: CardDefinition[],
+  selectedCardId?: string,
+  opts?: { preferEdit?: boolean; editMessageId?: number; replyToMessageId?: number }
+): Promise<void> {
+  const selectedCard = getShopSelectedCard(allCards, selectedCardId);
+  const photo = selectedCard ? await prepareCardPhotoForRich(selectedCard, true) : {};
+  await sendRichOrFallback(
+    token,
+    chatId,
+    buildShopRich({
+      user,
+      epikCard: selectedCard,
+      allCards,
+      selectedCardId: selectedCard?.id,
+      photoMedia: photo.media,
+    }),
+    {
+      editMessageId: opts?.preferEdit ? opts.editMessageId : undefined,
+      replyToMessageId: opts?.replyToMessageId,
+      cardForPhoto: selectedCard,
+      attachFile: photo.attachFile,
+    }
+  );
+}
+
+async function sendPullOutcomeRich(params: {
+  token: string;
+  chatId?: number;
+  inlineMessageId?: string;
+  replyToMessageId?: number;
+  editMessageId?: number;
+  preferEdit?: boolean;
+  count: 1 | 5;
+  label?: string;
+  nextNonce: string;
+  pullOutcome: {
+    user: BotUserRecord;
+    result: ReturnType<typeof performGachaPull>;
+    creditsBefore: number;
+    allCards: CardDefinition[];
+  };
+}): Promise<void> {
+  const {
+    token,
+    chatId,
+    inlineMessageId,
+    replyToMessageId,
+    editMessageId,
+    preferEdit,
+    count,
+    label,
+    nextNonce,
+    pullOutcome,
+  } = params;
+
+  const doRender = async (
+    rich: InputRichMessage,
+    cardForPhoto?: CardDefinition,
+    attachFile?: { buffer: Buffer; mime: string; filename: string }
+  ) => {
+    if (inlineMessageId && !chatId) {
+      await editInlineRichOrFallback(token, inlineMessageId, rich);
+      return;
+    }
+    if (!chatId) return;
+    await sendRichOrFallback(token, chatId, rich, {
+      editMessageId: preferEdit ? editMessageId : undefined,
+      replyToMessageId,
+      cardForPhoto,
+      attachFile,
+    });
+  };
+
+  if (count === 1) {
+    const item = pullOutcome.result.items[0];
+    const card = item.card;
+    const photo = await prepareCardPhotoForRich(card, Boolean(chatId));
+    await doRender(
+      buildSinglePullRich({
+        user: pullOutcome.user,
+        allCards: pullOutcome.allCards,
+        result: pullOutcome.result,
+        creditsBefore: pullOutcome.creditsBefore,
+        photoMedia: photo.media,
+        ...(label ? { label } : {}),
+        nextNonce,
+      }),
+      card,
+      photo.attachFile
+    );
+    return;
+  }
+
+  const nftItems = pullOutcome.result.items.filter((it) => it.card.isNft);
+  const featuredNft =
+    nftItems.length > 0
+      ? [...nftItems].sort((a, b) => b.card.stars - a.card.stars)[0]
+      : undefined;
+  const featuredPhoto = featuredNft
+    ? await prepareCardPhotoForRich(featuredNft.card, Boolean(chatId))
+    : {};
+  const featuredBadge =
+    featuredNft && typeof featuredNft.serialNumber === 'number'
+      ? ` ${formatSerialBadge(featuredNft.serialNumber, featuredNft.card.maxSupply)}`
+      : '';
+  const photoCaption = featuredNft
+    ? `✦ NFT-дроп: ${featuredNft.card.name}${featuredBadge} (${starsStr(featuredNft.card.stars)})`
+    : undefined;
+
+  await doRender(
+    buildMultiPullRich({
+      user: pullOutcome.user,
+      allCards: pullOutcome.allCards,
+      result: pullOutcome.result,
+      creditsBefore: pullOutcome.creditsBefore,
+      photoMedia: featuredPhoto.media,
+      photoCaption,
+      nextNonce,
+    }),
+    featuredNft?.card,
+    featuredPhoto.attachFile
+  );
+
+  // If 2+ NFTs dropped in the same 5x pull, attach individual photos for the remaining NFT drops too
+  if (chatId && nftItems.length > 1) {
+    const extraNfts = nftItems.filter((it) => it !== featuredNft);
+    for (const extra of extraNfts) {
+      const badge =
+        typeof extra.serialNumber === 'number'
+          ? ` ${formatSerialBadge(extra.serialNumber, extra.card.maxSupply)}`
+          : '';
+      const caption =
+        `✦ NFT-дроп: ${extra.card.name}${badge} (${starsStr(extra.card.stars)})\n` +
+        `⚔️ ${extra.card.damage} · 🛡️ ${extra.card.defense} · ⚡ +${calculateTotalIncomePerSecond([extra.card], { [extra.card.id]: 1 })}/с` +
+        (extra.card.ability ? `\n✨ ${extra.card.ability}` : '');
+      await sendTelegramCardPhoto(
+        token,
+        chatId,
+        extra.card,
+        caption,
+        { inline_keyboard: [[{ text: `🔍 ${extra.card.name}`, callback_data: `inspect:${extra.card.id}` }]] },
+        replyToMessageId
+      );
+    }
+  }
 }
 
 async function executeUserPull(
@@ -1075,19 +1424,21 @@ async function registerBotSettingsAndCommands(token: string): Promise<{ inlineOk
   const privateCommands = [
     { command: 'start', description: 'Меню с кнопками и профиль' },
     { command: 'daily', description: 'Ежедневный бонус +300–500 кр.' },
-    { command: 'cardsdf', description: 'Открыть 1 карту (100 кр.)' },
+    { command: 'cardsdf', description: `Открыть 1 карту (${PULL_COST_SINGLE} кр.)` },
     { command: 'balance', description: 'Профиль, доход и рейтинг 21' },
     { command: 'farm', description: 'Собрать накопленный фарм' },
     { command: 'cards', description: 'Мои открытые карты' },
-    { command: 'shop', description: 'Магазин (Епик 5★)' },
+    { command: 'holders', description: 'Поиск карты у игроков' },
+    { command: 'shop', description: 'Магазин (Епик и TeleCrystal)' },
     { command: 'market', description: 'Рынок игроков (4★+)' },
     { command: 'top', description: 'Таблица лидеров' },
     { command: 'help', description: 'Справка и режимы' },
   ];
   const groupCommands = [
-    { command: 'cardsdf', description: 'Открыть 1 карту (100 кр.)' },
+    { command: 'cardsdf', description: `Открыть 1 карту (${PULL_COST_SINGLE} кр.)` },
     { command: 'balance', description: 'Профиль и рейтинг 21' },
     { command: 'farm', description: 'Собрать фарм' },
+    { command: 'holders', description: 'Поиск карты у игроков' },
     { command: 'top', description: 'Таблица лидеров' },
     { command: 'market', description: 'Рынок (4★+)' },
     { command: 'help', description: 'Помощь' },
@@ -1156,15 +1507,66 @@ async function handleAdminTextPrompt(
   }
 
   if (session.mode === 'grant') {
-    // Format: "@username 1000" | "123456 1000" | "@username 10 stars"
+    // Format: "@username 1000" | "123456 1000" | "@username 10 stars" | "@username карта <название>"
+    const cardMatch = /^(@?[a-zA-Z0-9_]{3,64})\s+(?:карта|card)\s+(.+)$/i.exec(trimmed);
+    if (cardMatch) {
+      const targetRef = cardMatch[1].replace(/^@/, '').toLowerCase();
+      const cardQuery = cardMatch[2].trim().toLowerCase();
+      const outcome = await mutateStore((store) => {
+        const target =
+          store.users[targetRef] ??
+          Object.values(store.users).find((u) => u.username?.toLowerCase() === targetRef);
+        if (!target) {
+          return { ok: false as const, error: `Не нашёл игрока «${cardMatch[1]}» в базе бота.` };
+        }
+        const allCards = [...STARTER_CARDS, ...store.customCards];
+        const matchedCard =
+          allCards.find((c) => c.id.toLowerCase() === cardQuery) ??
+          allCards.find((c) => c.name.trim().toLowerCase() === cardQuery) ??
+          allCards.find((c) => c.name.toLowerCase().includes(cardQuery));
+        if (!matchedCard) {
+          return { ok: false as const, error: `Карта «${cardMatch[2].trim()}» не найдена.` };
+        }
+        return grantCardToBotUser(store, target.telegramId, matchedCard.id);
+      });
+      adminPromptSessions.delete(identity.telegramId);
+      if (!outcome.ok) {
+        await sendRichOrFallback(
+          token,
+          chatId,
+          buildNoticeRich({
+            title: '❌ Не удалось выдать карту',
+            body: outcome.error,
+            buttons: [btn('🔄 Попробовать ещё', { cb: 'adm:grant' }), btn('🔙 Админка', { cb: 'adm:home' })],
+          })
+        );
+        return true;
+      }
+      const serialPart =
+        typeof outcome.serialNumber === 'number'
+          ? ` (${formatSerialBadge(outcome.serialNumber, outcome.card.maxSupply)})`
+          : '';
+      await sendRichOrFallback(
+        token,
+        chatId,
+        buildNoticeRich({
+          title: '✅ Карта выдана!',
+          body: `Игрок: ${fmtUserLabel(outcome.user)}\nКарта: ${outcome.card.name} (${outcome.card.stars}★)${serialPart}\nВ наличии у игрока: ${outcome.user.ownedCounts[outcome.card.id] ?? 1} шт.`,
+          buttons: [btn('💰 Выдать ещё', { cb: 'adm:grant' }), btn('🔙 Админка', { cb: 'adm:home' })],
+        })
+      );
+      return true;
+    }
+
     const m = /^(@?[a-zA-Z0-9_]{3,64})\s+(\d+)(?:\s+(stars?|зв(?:ёзд|езд|ёзды|\.)?))?$/i.exec(trimmed);
     if (!m) {
       await sendRichOrFallback(
         token,
         chatId,
         buildNoticeRich({
-          title: '💰 Выдача валюты',
-          body: 'Формат: @username 1000 (кредиты) или @username 10 зв\nЛибо напиши «отмена».',
+          title: '💰 Выдача валюты или карты',
+          body:
+            'Формат:\n• @username 1000 — кредиты\n• @username 10 зв — звёзды\n• @username карта Богатый бак NFT — выдать карту\nЛибо напиши «отмена».',
           buttons: [btn('🔙 Админка', { cb: 'adm:home' })],
         })
       );
@@ -1509,41 +1911,15 @@ async function handleIncomingTelegramMessage(msg: TelegramApiMessage, token: str
         return;
       }
       const nextNonce = makePullNonce();
-      if (count === 1) {
-        const card = pullOutcome.result.items[0].card;
-        const photo = await prepareCardPhotoForRich(card, true);
-        await sendRichOrFallback(
-          token,
-          chatId,
-          buildSinglePullRich({
-            user: pullOutcome.user,
-            allCards: pullOutcome.allCards,
-            result: pullOutcome.result,
-            creditsBefore: pullOutcome.creditsBefore,
-            photoMedia: photo.media,
-            label: firstWord === '/cardsdf' ? '🎴 /cardsdf' : '🎴 Открытие ×1',
-            nextNonce,
-          }),
-          {
-            replyToMessageId: isGroup ? msg.message_id : undefined,
-            cardForPhoto: card,
-            attachFile: photo.attachFile,
-          }
-        );
-      } else {
-        await sendRichOrFallback(
-          token,
-          chatId,
-          buildMultiPullRich({
-            user: pullOutcome.user,
-            allCards: pullOutcome.allCards,
-            result: pullOutcome.result,
-            creditsBefore: pullOutcome.creditsBefore,
-            nextNonce,
-          }),
-          { replyToMessageId: isGroup ? msg.message_id : undefined }
-        );
-      }
+      await sendPullOutcomeRich({
+        token,
+        chatId,
+        replyToMessageId: isGroup ? msg.message_id : undefined,
+        count,
+        label: count === 1 ? (firstWord === '/cardsdf' ? '🎴 /cardsdf' : '🎴 Открытие ×1') : undefined,
+        nextNonce,
+        pullOutcome,
+      });
       return;
     }
 
@@ -1642,20 +2018,9 @@ async function handleIncomingTelegramMessage(msg: TelegramApiMessage, token: str
       const snapshot = await readStore();
       const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
       const allCards = [...STARTER_CARDS, ...snapshot.customCards];
-      const epik =
-        allCards.find((c) => c.id === SHOP_EPIK_CARD_ID) ??
-        allCards.find((c) => c.name.trim().toLowerCase() === 'епик');
-      const photo = epik ? await prepareCardPhotoForRich(epik, true) : {};
-      await sendRichOrFallback(
-        token,
-        chatId,
-        buildShopRich({ user, epikCard: epik, allCards, photoMedia: photo.media }),
-        {
-          replyToMessageId: isGroup ? msg.message_id : undefined,
-          cardForPhoto: epik,
-          attachFile: photo.attachFile,
-        }
-      );
+      await sendShopScreen(token, chatId, user, allCards, undefined, {
+        replyToMessageId: isGroup ? msg.message_id : undefined,
+      });
       return;
     }
 
@@ -1697,6 +2062,40 @@ async function handleIncomingTelegramMessage(msg: TelegramApiMessage, token: str
       return;
     }
 
+    // /holders / /find / поиск карты у игроков
+    const isHoldersCmd =
+      firstWord === '/holders' ||
+      firstWord === '/find' ||
+      firstWord === '/findcard' ||
+      firstWord === '/кто' ||
+      lowerText.startsWith('поиск карты') ||
+      lowerText.startsWith('найти карту') ||
+      lowerText.startsWith('кто владеет');
+    if (isHoldersCmd) {
+      const holdersQuery = text
+        .replace(/^\/(?:holders|findcard|find|кто)(?:@[a-z0-9_]+)?\s*/i, '')
+        .replace(/^(?:поиск карты|найти карту|кто владеет)\s*/i, '')
+        .trim();
+      const snapshot = await readStore();
+      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      const groups = holdersQuery
+        ? searchCardHolders({
+            users: Object.values(snapshot.users),
+            allCards,
+            query: holdersQuery,
+            limitCards: 5,
+            limitHoldersPerCard: 20,
+          })
+        : [];
+      await sendRichOrFallback(
+        token,
+        chatId,
+        buildCardHoldersRich({ groups, query: holdersQuery }),
+        { replyToMessageId: isGroup ? msg.message_id : undefined }
+      );
+      return;
+    }
+
     // Remaining commands (/sell, /buy, /cancel, /promo, /bonus) via processBotTextMessage -> wrapped in RichMessage
     const reply = await mutateStore((store) => {
       const existing = store.users[identity.telegramId]
@@ -1708,6 +2107,7 @@ async function handleIncomingTelegramMessage(msg: TelegramApiMessage, token: str
         identity,
         rawText: text,
         allCards,
+        allUsers: Object.values(store.users),
         limitedMinted: store.limitedMinted,
         marketListings: store.marketListings,
         promoCodes: store.promoCodes,
@@ -1857,6 +2257,25 @@ async function handleGuestMessage(msg: TelegramApiMessage, token: string): Promi
         nextNonce: makePullNonce(),
       });
     }
+  } else if (
+    lower.startsWith('кто ') ||
+    lower.startsWith('holders ') ||
+    lower.startsWith('найти ') ||
+    lower.startsWith('поиск ')
+  ) {
+    const queryClean = rawText
+      .replace(/^(?:кто(?:\s+владеет)?|holders|найти(?:\s+карту)?|поиск(?:\s+карты)?)\s+/i, '')
+      .trim();
+    const snapshot = await readStore();
+    const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+    const groups = searchCardHolders({
+      users: Object.values(snapshot.users),
+      allCards,
+      query: queryClean,
+      limitCards: 4,
+      limitHoldersPerCard: 15,
+    });
+    rich = buildCardHoldersRich({ groups, query: queryClean });
   } else {
     // Card search by name or query
     const queryClean = lower.replace(/^(?:карта|card)\s+/i, '').trim();
@@ -2067,9 +2486,13 @@ async function handleInlineQuery(iq: TelegramApiInlineQuery, token: string): Pro
         },
       });
     } else {
-      const cardPhotoUrl = resolvePublicAssetUrl(card.imageUrl);
-      const isJpeg = cardPhotoUrl && /\.(jpe?g)$/i.test(cardPhotoUrl);
-      if (isJpeg && cardPhotoUrl) {
+      const rawCardPhotoUrl = resolvePublicAssetUrl(card.imageUrl);
+      const cardPhotoUrl =
+        rawCardPhotoUrl && /\.webp$/i.test(rawCardPhotoUrl) && publicAppUrl
+          ? `${publicAppUrl}/api/card-photo/${encodeURIComponent(card.id)}.jpg`
+          : rawCardPhotoUrl;
+      const isSupportedPhoto = cardPhotoUrl && /\.(jpe?g|png)$/i.test(cardPhotoUrl);
+      if (isSupportedPhoto && cardPhotoUrl) {
         results.push({
           type: 'photo',
           id: `card-${card.id}`,
@@ -2332,15 +2755,37 @@ async function handleIncomingCallbackQuery(
       const snapshot = await readStore();
       const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
       const allCards = [...STARTER_CARDS, ...snapshot.customCards];
-      const epik =
-        allCards.find((c) => c.id === SHOP_EPIK_CARD_ID) ??
-        allCards.find((c) => c.name.trim().toLowerCase() === 'епик');
-      const allowAttach = Boolean(chatId);
-      const photo = epik ? await prepareCardPhotoForRich(epik, allowAttach) : {};
-      await render(buildShopRich({ user, epikCard: epik, allCards, photoMedia: photo.media }), {
+      if (!chatId) {
+        const selected = getShopSelectedCard(allCards);
+        await render(
+          buildShopRich({ user, epikCard: selected, allCards, selectedCardId: selected?.id }),
+          { preferEdit: true }
+        );
+        return;
+      }
+      await sendShopScreen(token, chatId, user, allCards, undefined, {
         preferEdit: false,
-        cardForPhoto: epik,
-        attachFile: photo.attachFile,
+      });
+      return;
+    }
+
+    if (data.startsWith('shop_view:')) {
+      const cardId = data.slice('shop_view:'.length).trim();
+      const snapshot = await readStore();
+      const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
+      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      const selected = getShopSelectedCard(allCards, cardId);
+      await ack(selected ? `Выбрано: ${selected.name}` : undefined);
+      if (!chatId) {
+        await render(
+          buildShopRich({ user, epikCard: selected, allCards, selectedCardId: selected?.id }),
+          { preferEdit: true }
+        );
+        return;
+      }
+      await sendShopScreen(token, chatId, user, allCards, cardId, {
+        preferEdit: true,
+        editMessageId: typeof messageId === 'number' ? messageId : undefined,
       });
       return;
     }
@@ -2425,36 +2870,16 @@ async function handleIncomingCallbackQuery(
       }
       await ack(count === 5 ? 'Открыто 5 карт!' : `Выпала карта: ${pullOutcome.result.items[0].card.name}`);
       const nextNonce = makePullNonce();
-      if (count === 1) {
-        const card = pullOutcome.result.items[0].card;
-        const photo = await prepareCardPhotoForRich(card, Boolean(chatId));
-        await render(
-          buildSinglePullRich({
-            user: pullOutcome.user,
-            allCards: pullOutcome.allCards,
-            result: pullOutcome.result,
-            creditsBefore: pullOutcome.creditsBefore,
-            photoMedia: photo.media,
-            nextNonce,
-          }),
-          {
-            preferEdit: Boolean(inlineMessageId && !chatId),
-            cardForPhoto: card,
-            attachFile: photo.attachFile,
-          }
-        );
-      } else {
-        await render(
-          buildMultiPullRich({
-            user: pullOutcome.user,
-            allCards: pullOutcome.allCards,
-            result: pullOutcome.result,
-            creditsBefore: pullOutcome.creditsBefore,
-            nextNonce,
-          }),
-          { preferEdit: Boolean(inlineMessageId && !chatId) }
-        );
-      }
+      await sendPullOutcomeRich({
+        token,
+        chatId,
+        inlineMessageId,
+        editMessageId: typeof messageId === 'number' ? messageId : undefined,
+        preferEdit: Boolean(inlineMessageId && !chatId),
+        count,
+        nextNonce,
+        pullOutcome,
+      });
       return;
     }
 
@@ -2595,6 +3020,35 @@ async function handleIncomingCallbackQuery(
       return;
     }
 
+    // 4b. Card holders lookup from card inspect
+    if (data.startsWith('holders:')) {
+      await ack();
+      const cardId = data.slice('holders:'.length).trim();
+      const store = await readStore();
+      const allCards = [...STARTER_CARDS, ...store.customCards];
+      const card = allCards.find((c) => c.id === cardId);
+      if (!card) {
+        await render(buildNoticeRich({ title: '❌ Карта не найдена', body: 'Карта была удалена.' }));
+        return;
+      }
+      const groups = searchCardHolders({
+        users: Object.values(store.users),
+        allCards,
+        cardId: card.id,
+        limitCards: 1,
+        limitHoldersPerCard: 30,
+      });
+      await render(
+        buildCardHoldersRich({
+          groups,
+          query: card.name,
+          backCardId: card.id,
+        }),
+        { preferEdit: true }
+      );
+      return;
+    }
+
     // 5. Shop purchases (supports legacy 'shop_buy:stars|credits' and 'shop_buy:<cardId>:stars|credits')
     if (data.startsWith('shop_buy:')) {
       const parts = data.split(':');
@@ -2622,7 +3076,7 @@ async function handleIncomingCallbackQuery(
         buildNoticeRich({
           title: purchase.ok ? '🛍 Покупка успешна!' : '⚠️ Не удалось купить',
           body: purchase.text,
-          buttons: [btn('🛍 Магазин', { cb: 'nav:shop' }), btn('🏠 Меню', { cb: 'nav:home' })],
+          buttons: [btn('🛍 Магазин', { cb: `shop_view:${cardId}` }), btn('🏠 Меню', { cb: 'nav:home' })],
         }),
         { preferEdit: false }
       );
@@ -2772,8 +3226,14 @@ async function handleIncomingCallbackQuery(
         await ack();
         await render(
           buildNoticeRich({
-            title: '💰 Выдача валюты',
-            body: 'Отправь сообщение в формате:\n• @username 1000 — выдать кредиты\n• @username 10 зв — выдать звёзды\n• 123456789 500 — по Telegram ID\n\nДля отмены напиши «отмена».',
+            title: '💰 Выдача валюты или карты',
+            body:
+              'Отправь сообщение в формате:\n' +
+              '• @username 1000 — выдать кредиты\n' +
+              '• @username 10 зв — выдать звёзды\n' +
+              '• @username карта Богатый бак NFT — выдать карту (NFT получает #номер)\n' +
+              '• 123456789 500 — по Telegram ID\n\n' +
+              'Для отмены напиши «отмена».',
             buttons: [btn('🔙 Админка', { cb: 'adm:home' })],
           }),
           { preferEdit: true }
@@ -2974,6 +3434,8 @@ async function startTelegramBotPolling(): Promise<void> {
 }
 
 async function createServer() {
+  await mutateStore((store) => backfillExistingNftSerials(store));
+
   const app = express();
   const httpServer = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true });
@@ -2985,6 +3447,25 @@ async function createServer() {
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     next();
+  });
+
+  app.get('/api/card-photo/:cardId.jpg', async (req, res) => {
+    const cardId = String(req.params.cardId || '').trim();
+    const store = await readStore();
+    const allCards = [...STARTER_CARDS, ...store.customCards];
+    const card = allCards.find((c) => c.id === cardId);
+    if (!card) {
+      res.status(404).end();
+      return;
+    }
+    const img = await resolveCardImageBuffer(card.imageUrl);
+    if (!img) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader('Content-Type', img.mime);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.send(img.buffer);
   });
 
   const buildOnlineLobbyPayload = (
@@ -3183,9 +3664,9 @@ async function createServer() {
             error: 'Карточка для этого промокода больше не найдена.',
           };
         }
-        if (typeof grantedCard.maxSupply === 'number') {
+        if (typeof grantedCard.maxSupply === 'number' || grantedCard.isNft) {
           const minted = Math.max(0, Math.floor(store.limitedMinted[grantedCard.id] ?? 0));
-          if (minted >= grantedCard.maxSupply) {
+          if (typeof grantedCard.maxSupply === 'number' && minted >= grantedCard.maxSupply) {
             return {
               ok: false as const,
               status: 409,
@@ -3259,7 +3740,7 @@ async function createServer() {
           : promo.rewardType === 'stars'
           ? `Промокод ${promo.code} активирован! Начислено +${rewardPayload.starsAmount ?? 0} зв.`
           : `Промокод ${promo.code} активирован! Получена карта «${grantedCard?.name ?? promo.cardName}»` +
-            (grantedSerial ? ` (#${grantedSerial}/${grantedCard?.maxSupply ?? ''})` : '');
+            (grantedSerial ? ` (${formatSerialBadge(grantedSerial, grantedCard?.maxSupply)})` : '');
 
       return {
         ok: true as const,
@@ -3317,6 +3798,31 @@ async function createServer() {
       totalPlayers: Object.keys(store.users).length,
       totalCatalogCards: allCards.length,
       entries,
+    });
+  });
+
+  // Search which players own matching cards (by query q or exact cardId)
+  app.get('/api/cards/holders', async (req, res) => {
+    const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const cardId = typeof req.query.cardId === 'string' ? req.query.cardId.trim() : '';
+    const store = await readStore();
+    const allCards = [...STARTER_CARDS, ...store.customCards];
+    const users = Object.values(store.users);
+
+    const groups = searchCardHolders({
+      users,
+      allCards,
+      query,
+      cardId: cardId || undefined,
+      limitCards: cardId ? 1 : 12,
+      limitHoldersPerCard: 50,
+    });
+
+    res.json({
+      query,
+      cardId: cardId || null,
+      totalPlayers: users.length,
+      groups,
     });
   });
 
@@ -3416,7 +3922,6 @@ async function createServer() {
     const isPlaying = match.phase === 'playing';
     return {
       matchId: match.matchId,
-      difficulty: match.difficulty,
       phase: match.phase,
       playerHand: match.playerHand,
       // Keep bot's hole card hidden until the round ends
@@ -3452,7 +3957,6 @@ async function createServer() {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const rawPlayerId = typeof body.playerId === 'string' ? body.playerId : '';
     const rawName = typeof body.playerName === 'string' ? body.playerName : '';
-    const difficulty = normalizeTwentyOneDifficulty(body.difficulty);
 
     const payload = await mutateStore((store) => {
       const player = resolveTwentyOnePlayer(req, rawPlayerId, rawName, store.users);
@@ -3480,7 +3984,6 @@ async function createServer() {
       const match: TwentyOneMatchRecord = {
         matchId: crypto.randomUUID(),
         playerId: player.playerId,
-        difficulty,
         deckCardIds,
         playerHand,
         botHand,
@@ -3502,13 +4005,11 @@ async function createServer() {
         const outcome = resolveTwentyOneOutcome(pCards, bCards);
         const delta = calculateRatingDelta({
           outcome,
-          difficulty,
           playerTotal: pScore.total,
           currentStreak: profile.streak,
         });
         creditsReward = calculateCreditReward({
           outcome,
-          difficulty,
           playerTotal: pScore.total,
           currentStreak: profile.streak,
         });
@@ -3566,7 +4067,6 @@ async function createServer() {
         const now = Date.now();
         const delta = calculateRatingDelta({
           outcome: 'loss',
-          difficulty: match.difficulty,
           playerTotal: pScore.total,
           currentStreak: profile.streak,
         });
@@ -3614,8 +4114,6 @@ async function createServer() {
         deckCardIds: match.deckCardIds,
         cardMap,
         allCards,
-        difficulty: match.difficulty,
-        playerTotal: pScore.total,
       });
 
       const bCards = match.botHand
@@ -3627,13 +4125,11 @@ async function createServer() {
       const now = Date.now();
       const delta = calculateRatingDelta({
         outcome,
-        difficulty: match.difficulty,
         playerTotal: pScore.total,
         currentStreak: profile.streak,
       });
       const creditsReward = calculateCreditReward({
         outcome,
-        difficulty: match.difficulty,
         playerTotal: pScore.total,
         currentStreak: profile.streak,
       });
@@ -4213,15 +4709,16 @@ async function createServer() {
     const allCards = [...STARTER_CARDS, ...storeNow.customCards];
     const card = allCards.find((c) => c.id === cardId);
 
-    if (!card || typeof card.maxSupply !== 'number') {
-      res.status(400).json({ error: 'Карта не является лимитированной' });
+    if (!card || (typeof card.maxSupply !== 'number' && !card.isNft)) {
+      res.status(400).json({ error: 'Карта не имеет серийного номера' });
       return;
     }
 
     const result = await mutateStore((store) => {
       const currentMinted = Math.max(0, Math.floor(store.limitedMinted[cardId] ?? 0));
-      const remaining = Math.max(0, card.maxSupply! - currentMinted);
-      if (remaining <= 0) {
+      const hasSupplyCap = typeof card.maxSupply === 'number';
+      const remaining = hasSupplyCap ? Math.max(0, card.maxSupply! - currentMinted) : count;
+      if (hasSupplyCap && remaining <= 0) {
         return {
           mintedSerials: [] as number[],
           limitedMinted: { ...store.limitedMinted },
@@ -4237,7 +4734,7 @@ async function createServer() {
       return {
         mintedSerials,
         limitedMinted: { ...store.limitedMinted },
-        soldOut: store.limitedMinted[cardId] >= card.maxSupply!,
+        soldOut: hasSupplyCap && store.limitedMinted[cardId] >= card.maxSupply!,
       };
     });
 
@@ -4652,6 +5149,41 @@ async function createServer() {
     }
 
     res.json({ user: updated, currency, grantedAmount: amount });
+  });
+
+  // Admin Action: grant a specific card (automatically assigns sequential serial # for NFT / limited cards)
+  app.post('/api/admin/users/:telegramId/grant-card', async (req, res) => {
+    const { auth } = await isAdminRequest(req);
+    if (!auth.isAdmin) {
+      res.status(403).json({ error: 'Доступ запрещён.' });
+      return;
+    }
+
+    const telegramId = String(req.params.telegramId || '').trim();
+    const cardId = typeof req.body?.cardId === 'string' ? req.body.cardId.trim() : '';
+
+    if (!/^\d{1,20}$/.test(telegramId)) {
+      res.status(400).json({ error: 'Некорректный Telegram ID' });
+      return;
+    }
+    if (!cardId) {
+      res.status(400).json({ error: 'Укажите карточку для выдачи.' });
+      return;
+    }
+
+    const outcome = await mutateStore((store) => grantCardToBotUser(store, telegramId, cardId));
+    if (!outcome.ok) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+
+    const freshStore = await readStore();
+    res.json({
+      user: outcome.user,
+      card: outcome.card,
+      serialNumber: outcome.serialNumber,
+      limitedMinted: freshStore.limitedMinted,
+    });
   });
 
   // Admin Action: full progress wipe (preserves lastUpdateId so old Telegram updates never replay)

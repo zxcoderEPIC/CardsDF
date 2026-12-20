@@ -146,7 +146,7 @@ export function CardAlbum({
               className="df-panel-dark text-xs text-[#f4f1e1] px-2.5 py-1.5 focus:outline-none focus:border-[#f2cb46]"
             >
               <option value={0}>Любая</option>
-              {([1, 2, 3, 4, 5] as StarRarity[]).map((s) => (
+              {([1, 2, 3, 4, 5, 6] as StarRarity[]).map((s) => (
                 <option key={s} value={s}>
                   {s}★ {RARITY_LABELS[s]}
                 </option>
@@ -216,13 +216,15 @@ export function CardAlbum({
                       <span className="text-xs font-tactical-mono font-bold text-[#ffd84d] shrink-0">
                         {card.stars}★
                       </span>
-                      {card.maxSupply && (
+                      {(card.maxSupply || card.isNft || (ownedSerials[card.id]?.length ?? 0) > 0) && (
                         <span className="text-xs font-tactical-mono font-bold text-[#f472b6] shrink-0">
                           {ownedSerials[card.id]?.length
-                            ? ownedSerials[card.id]
+                            ? `${card.isNft && !card.maxSupply ? 'NFT ' : ''}${ownedSerials[card.id]
                                 .map((s) => formatSerialBadge(s, card.maxSupply))
-                                .join(', ')
-                            : `лимит /${card.maxSupply}`}
+                                .join(', ')}`
+                            : card.maxSupply
+                            ? `лимит /${card.maxSupply}`
+                            : '✦ NFT'}
                         </span>
                       )}
                       <span className="text-xs text-[#d2ccb0] shrink-0">

@@ -29,12 +29,12 @@ const lowCard: CardDefinition = {
   createdAt: 1,
 };
 
-test('all 50 starter cards map to valid 21 point values between 2 and 11', () => {
-  assert.equal(STARTER_CARDS.length, 50);
+test('all 55 starter cards map to valid 21 point values between 2 and 11', () => {
+  assert.equal(STARTER_CARDS.length, 55);
   for (const card of STARTER_CARDS) {
     const info = getCardTwentyOneInfo(card);
     assert.ok(info.baseValue >= 2 && info.baseValue <= 11, `${card.name} value out of range: ${info.baseValue}`);
-    if (card.stars === 5) {
+    if (card.stars >= 5) {
       assert.equal(info.isAce, true);
       assert.equal(info.baseValue, 11);
       assert.equal(info.label, '11/1');
@@ -69,9 +69,11 @@ test('resolveTwentyOneOutcome handles bust, natural 21, win, loss, and draw', ()
   assert.equal(resolveTwentyOneOutcome([tenCard, lowCard], [tenCard, tenCard, lowCard]), 'win');
 });
 
-test('runBotTurn respects difficulty stand threshold and smart catch-up rules', () => {
+test('runBotTurn plays blindly with randomized chances regardless of player hand or deck', () => {
   const map = new Map(STARTER_CARDS.map((c) => [c.id, c]));
   map.set(lowCard.id, lowCard);
+
+  // Low hand (12) always hits; with rng=0.5 it stands once reaching 17+
   const deck = [tenCard.id, tenCard.id, lowCard.id, lowCard.id];
   const botHand = [lowCard.id, tenCard.id]; // 12
   const res = runBotTurn({
@@ -79,35 +81,43 @@ test('runBotTurn respects difficulty stand threshold and smart catch-up rules', 
     deckCardIds: deck,
     cardMap: map,
     allCards: STARTER_CARDS,
-    difficulty: 'normal',
+    rng: () => 0.5,
   });
   assert.ok(res.drawsCount >= 1);
   const finalScore = scoreTwentyOneHand(botHand.map((id) => map.get(id)!));
   assert.ok(finalScore.total >= 17 || finalScore.isBust);
 
-  // Hard bot hits when standing at 18 behind a player at 19 (otherwise guaranteed loss)
-  const hardHand = [lowCard.id, lowCard.id, lowCard.id, lowCard.id, tenCard.id]; // 18
-  const hardDeck = [lowCard.id];
-  const hardRes = runBotTurn({
-    botHandIds: hardHand,
-    deckCardIds: hardDeck,
+  // Borderline 15 hand: hits on moderate roll (0.5 < 0.85) -> reaches 17 and stands (0.5 >= 0.2)
+  const sixCard = STARTER_CARDS.find((c) => c.stars === 3 && c.damage + c.defense === 5)!; // 6
+  const nineCard = STARTER_CARDS.find((c) => c.stars === 4 && c.damage + c.defense === 7)!; // 9
+  const hand15Hit = [sixCard.id, nineCard.id]; // 15
+  const hitRes = runBotTurn({
+    botHandIds: hand15Hit,
+    deckCardIds: [lowCard.id],
     cardMap: map,
     allCards: STARTER_CARDS,
-    difficulty: 'hard',
-    playerTotal: 19,
+    rng: () => 0.5,
   });
-  assert.equal(hardRes.drawsCount, 1);
+  assert.equal(hitRes.drawsCount, 1);
 
-  // Soft 17 (Ace + 6) hits on normal
-  const sixCard = STARTER_CARDS.find((c) => c.stars === 3 && c.damage + c.defense === 5)!;
+  const hand15Stand = [sixCard.id, nineCard.id]; // 15
+  const standRes = runBotTurn({
+    botHandIds: hand15Stand,
+    deckCardIds: [lowCard.id],
+    cardMap: map,
+    allCards: STARTER_CARDS,
+    rng: () => 0.95,
+  });
+  assert.equal(standRes.drawsCount, 0);
+
+  // Soft 17 (Ace + 6) hits on moderate random roll (0.5 < 0.65)
   const softHand = [aceCard.id, sixCard.id]; // 11 + 6 = soft 17
-  const softDeck = [lowCard.id];
   const softRes = runBotTurn({
     botHandIds: softHand,
-    deckCardIds: softDeck,
+    deckCardIds: [lowCard.id],
     cardMap: map,
     allCards: STARTER_CARDS,
-    difficulty: 'normal',
+    rng: () => 0.5,
   });
   assert.equal(softRes.drawsCount, 1);
 });
@@ -115,7 +125,6 @@ test('runBotTurn respects difficulty stand threshold and smart catch-up rules', 
 test('calculateRatingDelta and applyMatchResultToProfile reward streaks and 21 bonuses', () => {
   const winNormal = calculateRatingDelta({
     outcome: 'win',
-    difficulty: 'normal',
     playerTotal: 19,
     currentStreak: 0,
   });
@@ -123,15 +132,13 @@ test('calculateRatingDelta and applyMatchResultToProfile reward streaks and 21 b
 
   const winStreak21 = calculateRatingDelta({
     outcome: 'blackjack',
-    difficulty: 'hard',
     playerTotal: 21,
     currentStreak: 2,
   });
-  assert.equal(winStreak21, 40);
+  assert.equal(winStreak21, 35);
 
   const drawDelta = calculateRatingDelta({
     outcome: 'draw',
-    difficulty: 'hard',
     playerTotal: 20,
     currentStreak: 5,
   });

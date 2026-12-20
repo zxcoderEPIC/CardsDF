@@ -4,6 +4,7 @@ import {
   Clock,
   Coins,
   Download,
+  Gift,
   Plus,
   RefreshCw,
   Search,
@@ -16,6 +17,7 @@ import {
 } from 'lucide-react';
 import type { CardDefinition, PromoCodeRecord, PromoRewardType } from '../types/gacha';
 import type { BotUserRecord } from '../logic/telegramBotEngine';
+import { formatSerialBadge } from '../logic/marketEngine';
 import { formatPromoReward } from '../logic/promoEngine';
 import { buildAuthHeaders } from '../utils/telegramAuth';
 
@@ -106,6 +108,15 @@ export function AdminPanel({
   const [expandedUserId, setExpandedUserId] = useState<string | null>(null);
   const [grantSuccessMsg, setGrantSuccessMsg] = useState<string | null>(null);
 
+  // Card grant form state
+  const [grantTargetUserId, setGrantTargetUserId] = useState<string>('');
+  const [grantCardId, setGrantCardId] = useState<string>(allCards[0]?.id ?? '');
+  const [grantCardSubmitting, setGrantCardSubmitting] = useState(false);
+  const [grantCardFeedback, setGrantCardFeedback] = useState<{
+    type: 'ok' | 'err';
+    text: string;
+  } | null>(null);
+
   // Promocode creation form state
   const [promoCode, setPromoCode] = useState('');
   const [rewardType, setRewardType] = useState<PromoRewardType>('credits');
@@ -133,7 +144,11 @@ export function AdminPanel({
     if (!promoCardId && sortedCards.length > 0) {
       setPromoCardId(sortedCards[0].id);
     }
-  }, [promoCardId, sortedCards]);
+    if (!grantCardId && sortedCards.length > 0) {
+      const preferredNft = sortedCards.find((c) => c.isNft);
+      setGrantCardId((preferredNft ?? sortedCards[0]).id);
+    }
+  }, [promoCardId, grantCardId, sortedCards]);
 
   const cardById = useMemo(() => {
     const map = new Map<string, CardDefinition>();
@@ -158,6 +173,13 @@ export function AdminPanel({
       }
       const data = (await res.json()) as AdminOverviewResponse;
       setOverview(data);
+      if (data.users.length > 0) {
+        setGrantTargetUserId((prev) =>
+          prev && data.users.some((u) => u.telegramId === prev)
+            ? prev
+            : data.users[0].telegramId
+        );
+      }
     } catch (err) {
       setOverviewError(err instanceof Error ? err.message : 'Ошибка загрузки данных');
     } finally {
@@ -188,6 +210,55 @@ export function AdminPanel({
       }
     } catch {
       // ignore transient error
+    }
+  };
+
+  const handleGrantCard = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setGrantCardFeedback(null);
+    if (!grantTargetUserId || !grantCardId) {
+      setGrantCardFeedback({ type: 'err', text: 'Выберите игрока и карту.' });
+      return;
+    }
+    setGrantCardSubmitting(true);
+    try {
+      const res = await fetch(
+        `/api/admin/users/${encodeURIComponent(grantTargetUserId)}/grant-card`,
+        {
+          method: 'POST',
+          headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ cardId: grantCardId }),
+        }
+      );
+      const data = (await res.json()) as {
+        user?: BotUserRecord;
+        card?: CardDefinition;
+        serialNumber?: number;
+        error?: string;
+      };
+      if (!res.ok || !data.card || !data.user) {
+        setGrantCardFeedback({
+          type: 'err',
+          text: data.error || 'Не удалось выдать карту.',
+        });
+        return;
+      }
+      const serialText =
+        typeof data.serialNumber === 'number'
+          ? ` (${formatSerialBadge(data.serialNumber, data.card.maxSupply)})`
+          : '';
+      const playerLabel = data.user.username
+        ? `@${data.user.username}`
+        : `${data.user.firstName} (${data.user.telegramId})`;
+      setGrantCardFeedback({
+        type: 'ok',
+        text: `Выдана карта «${data.card.name}»${serialText} игроку ${playerLabel}.`,
+      });
+      await loadOverview();
+    } catch {
+      setGrantCardFeedback({ type: 'err', text: 'Сервер недоступен.' });
+    } finally {
+      setGrantCardSubmitting(false);
     }
   };
 
@@ -429,6 +500,97 @@ export function AdminPanel({
           {overviewError}
         </div>
       )}
+
+      {/* Grant Card to Player (auto assigns NFT / limited serial #) */}
+      <section className="df-panel p-5 space-y-4">
+        <div className="flex items-center gap-2 border-b border-[#635d38] pb-3.5">
+          <Gift className="w-5 h-5 text-[#f2cb46]" />
+          <h2 className="text-sm font-extrabold text-[#f2cb46] df-text-shadow">
+            Выдать карту игроку (с присвоением номера NFT)
+          </h2>
+        </div>
+
+        <form onSubmit={(e) => void handleGrantCard(e)} className="df-panel-dark p-4 space-y-3">
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+            <div className="md:col-span-4">
+              <label
+                htmlFor="admin-grant-user"
+                className="block text-xs font-bold text-[#e6e0c5] mb-1"
+              >
+                Игрок
+              </label>
+              <select
+                id="admin-grant-user"
+                value={grantTargetUserId}
+                onChange={(e) => setGrantTargetUserId(e.target.value)}
+                disabled={!overview || overview.users.length === 0}
+                className="w-full bg-[#181c12] border border-[#635d38] px-3 py-2 text-xs text-[#f4f1e1] focus:outline-none focus:border-[#f2cb46]"
+              >
+                {!overview || overview.users.length === 0 ? (
+                  <option value="">Нет зарегистрированных игроков</option>
+                ) : (
+                  overview.users.map((u) => (
+                    <option key={u.telegramId} value={u.telegramId}>
+                      {u.username ? `@${u.username}` : u.firstName} (ID: {u.telegramId})
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+
+            <div className="md:col-span-5">
+              <label
+                htmlFor="admin-grant-card"
+                className="block text-xs font-bold text-[#e6e0c5] mb-1"
+              >
+                Карточка
+              </label>
+              <select
+                id="admin-grant-card"
+                value={grantCardId}
+                onChange={(e) => setGrantCardId(e.target.value)}
+                className="w-full bg-[#181c12] border border-[#635d38] px-3 py-2 text-xs text-[#f4f1e1] focus:outline-none focus:border-[#f2cb46]"
+              >
+                {sortedCards.map((c) => {
+                  const tags = [
+                    c.isNft ? 'NFT' : '',
+                    typeof c.maxSupply === 'number' ? `лимит ${c.maxSupply}` : '',
+                  ]
+                    .filter(Boolean)
+                    .join(', ');
+                  return (
+                    <option key={c.id} value={c.id}>
+                      {c.stars}★ {c.name}
+                      {tags ? ` [${tags}]` : ''}
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+
+            <div className="md:col-span-3">
+              <button
+                type="submit"
+                disabled={grantCardSubmitting || !grantTargetUserId || !grantCardId}
+                className="w-full df-btn df-btn-amber px-4 py-2 text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+              >
+                <Gift className="w-4 h-4 shrink-0" />
+                <span>{grantCardSubmitting ? 'Выдача...' : 'Выдать карту'}</span>
+              </button>
+            </div>
+          </div>
+
+          {grantCardFeedback && (
+            <div
+              className={`text-xs font-bold ${
+                grantCardFeedback.type === 'ok' ? 'text-[#9be87a]' : 'text-rose-300'
+              }`}
+            >
+              {grantCardFeedback.text}
+            </div>
+          )}
+        </form>
+      </section>
 
       {/* Promocodes Manager */}
       <section className="df-panel p-5 space-y-5">
@@ -798,12 +960,22 @@ export function AdminPanel({
                         <div className="flex flex-wrap gap-2">
                           {ownedEntries.map(([cardId, qty]) => {
                             const card = cardById.get(cardId);
+                            const serials = user.ownedSerials?.[cardId];
+                            const serialSuffix =
+                              serials && serials.length > 0
+                                ? ` (${serials
+                                    .map((s) => formatSerialBadge(s, card?.maxSupply))
+                                    .join(', ')})`
+                                : '';
                             return (
                               <span
                                 key={cardId}
                                 className="bg-[#23281b] border border-[#635d38] px-2.5 py-1 font-tactical-mono text-[#f4f1e1]"
                               >
                                 {card ? `${card.stars}★ ${card.name}` : cardId} ×{qty}
+                                {serialSuffix && (
+                                  <span className="text-[#ffd84d]">{serialSuffix}</span>
+                                )}
                               </span>
                             );
                           })}

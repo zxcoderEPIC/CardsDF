@@ -44,7 +44,7 @@ test('processBotTextMessage does not claim or print farm on non-farm commands, o
 
   assert.equal(pullReply.isNewStart, false);
   assert.equal(pullReply.user.totalPulls, 1);
-  assert.equal(pullReply.user.credits, 500);
+  assert.equal(pullReply.user.credits, 450);
   assert.equal(pullReply.user.lastFarmClaimAt, 1_700_000_005_000);
 
   // 100 seconds later, checking /cards must NOT auto-claim or mention accumulated farm
@@ -56,7 +56,7 @@ test('processBotTextMessage does not claim or print farm on non-farm commands, o
     now: 1_700_000_105_000,
   });
 
-  assert.equal(cardsReply.user.credits, 500);
+  assert.equal(cardsReply.user.credits, 450);
   assert.equal(cardsReply.user.lastFarmClaimAt, 1_700_000_005_000);
   assert.doesNotMatch(cardsReply.text, /Пассивный фарм принёс/i);
   assert.ok(cardsReply.inlineKeyboard && cardsReply.inlineKeyboard.length === 1);
@@ -69,7 +69,7 @@ test('processBotTextMessage does not claim or print farm on non-farm commands, o
   assert.match(inspection.caption, /Урон:/);
   assert.match(inspection.caption, /Защита:/);
 
-  // Now /farm collects the accumulated passive credits cleanly (0.09/s * 120s = 10.8 -> 10)
+  // Now /farm collects the accumulated passive credits cleanly (0.0855/s * 120s = 10.26 -> 10)
   const farmReply = processBotTextMessage({
     existingUser: cardsReply.user,
     identity: { telegramId: '2002' },
@@ -78,7 +78,7 @@ test('processBotTextMessage does not claim or print farm on non-farm commands, o
     now: 1_700_000_125_000,
   });
 
-  assert.equal(farmReply.user.credits, 510);
+  assert.equal(farmReply.user.credits, 460);
   assert.match(farmReply.text, /Собрано с карт: \+10 кр\./i);
 });
 
@@ -348,7 +348,7 @@ test('Telegram bot supports /cardsdf with 3s cooldown, /balance, @bot suffixes, 
     rng: () => 0.1,
   });
   assert.equal(firstPull.user.totalPulls, 1);
-  assert.equal(firstPull.user.credits, 500);
+  assert.equal(firstPull.user.credits, 450);
   assert.equal(firstPull.user.lastGroupPullAt, t0);
   assert.ok(firstPull.photoCard);
   assert.match(firstPull.text, /\/cardsdf/);
@@ -363,7 +363,7 @@ test('Telegram bot supports /cardsdf with 3s cooldown, /balance, @bot suffixes, 
     rng: () => 0.1,
   });
   assert.equal(tooFast.user.totalPulls, 1);
-  assert.equal(tooFast.user.credits, 500);
+  assert.equal(tooFast.user.credits, 450);
   assert.match(tooFast.text, /Подожди/);
 
   // Allowed after 1.5 seconds
@@ -601,13 +601,13 @@ test('accrueBotUserIncome ignores invalid/zero/future timestamps and stays stric
     assert.equal(res.updatedUser.lastFarmClaimAt, t0);
   }
 
-  // Long elapsed time (5h) is capped strictly at MAX_OFFLINE_FARM_SECONDS (1h = 3600s -> 324)
+  // Long elapsed time (5h) is capped strictly at MAX_OFFLINE_FARM_SECONDS (1h = 3600s -> 307)
   const capped = accrueBotUserIncome(
     { ...cardOwner, lastFarmClaimAt: t0 - 5 * 60 * 60 * 1000 },
     STARTER_CARDS,
     t0
   );
-  assert.equal(capped.farmedCredits, Math.floor(0.09 * MAX_OFFLINE_FARM_SECONDS + 1e-9));
+  assert.equal(capped.farmedCredits, Math.floor(0.0855 * MAX_OFFLINE_FARM_SECONDS + 1e-9));
   assert.equal(capped.updatedUser.credits, 100 + capped.farmedCredits);
   assert.equal(capped.updatedUser.lastFarmClaimAt, t0);
 
@@ -684,15 +684,15 @@ test('checkpointBotUserIncome prevents retroactive farm inflation and resetEpoch
     ownedCounts: { [oneStarCard.id]: 1 },
     lastFarmClaimAt: t0,
   };
-  // After 100s at 0.09/s -> 9 credits earned
+  // After 100s at 0.0855/s -> 8 credits earned
   const cp = checkpointBotUserIncome(user, STARTER_CARDS, t0 + 100_000, 100);
-  assert.equal(cp.pendingFarmCredits, 9);
+  assert.equal(cp.pendingFarmCredits, 8);
   assert.equal(cp.lastFarmClaimAt, t0 + 100_000);
 
-  // Immediately gets a 5★ card (+0.9/s). Claiming right away MUST yield only 9, NOT 99!
+  // Immediately gets a 5★ card (+0.855/s). Claiming right away MUST yield only 8, NOT 93!
   const withLegend = { ...cp, ownedCounts: { ...cp.ownedCounts, [fiveStarCard.id]: 1 } };
   const claimNow = accrueBotUserIncome(withLegend, STARTER_CARDS, t0 + 100_000, 100);
-  assert.equal(claimNow.farmedCredits, 9);
+  assert.equal(claimNow.farmedCredits, 8);
   assert.equal(claimNow.updatedUser.pendingFarmCredits, 0);
 
   // If resetEpoch advances, stale pre-reset farm credits & timestamp MUST be discarded
@@ -704,4 +704,138 @@ test('checkpointBotUserIncome prevents retroactive farm inflation and resetEpoch
   );
   assert.equal(afterReset.farmedCredits, 0);
   assert.equal(afterReset.updatedUser.resetEpoch, 200);
+});
+
+test('Telegram bot /holders and /find search players holding a card including NFT serial numbers', () => {
+  const start = processBotTextMessage({
+    identity: { telegramId: '9801', username: 'finder', firstName: 'Искатель' },
+    rawText: '/start',
+    allCards: STARTER_CARDS,
+  });
+  const holderUser = {
+    ...start.user,
+    ownedCounts: { 'starter-epic-nft': 1 },
+    ownedSerials: { 'starter-epic-nft': [1] },
+  };
+
+  const reply = processBotTextMessage({
+    existingUser: holderUser,
+    identity: { telegramId: '9801', username: 'finder', firstName: 'Искатель' },
+    rawText: '/holders Epic NFT',
+    allCards: STARTER_CARDS,
+    allUsers: [holderUser],
+  });
+  assert.match(reply.text, /Epic NFT/);
+  assert.match(reply.text, /@finder/);
+  assert.match(reply.text, /#1\/2/);
+
+  const nftReply = processBotTextMessage({
+    existingUser: holderUser,
+    identity: { telegramId: '9801', username: 'finder', firstName: 'Искатель' },
+    rawText: '/find nft',
+    allCards: STARTER_CARDS,
+    allUsers: [holderUser],
+  });
+  assert.match(nftReply.text, /Epic NFT/);
+  assert.match(nftReply.text, /@finder/);
+});
+
+test('NFT pull5 attaches NFT photoCard, NFT promo assigns sequential serials, and buildShopRich switches selected card', async () => {
+  const { buildShopRich } = await import('../../server/telegramRich.ts');
+  const bakNft = STARTER_CARDS.find((c) => c.id === 'starter-bogatyy-bak-nft')!;
+  const starter1 = processBotTextMessage({
+    identity: { telegramId: '9911', username: 'nftfan', firstName: 'Энэфти' },
+    rawText: '/start',
+    allCards: STARTER_CARDS,
+  });
+
+  // pull5 against NFT-containing single card pool attaches photoCard even for 5x pull
+  const nftPull5 = processBotTextMessage({
+    existingUser: { ...starter1.user, credits: 5000 },
+    identity: { telegramId: '9911' },
+    rawText: '/pull5',
+    allCards: [bakNft],
+    now: 1_700_000_500_000,
+    rng: () => 0.2,
+  });
+  assert.equal(nftPull5.photoCard?.id, bakNft.id);
+  assert.deepEqual(nftPull5.user.ownedSerials?.[bakNft.id], [1, 2, 3, 4, 5]);
+  assert.match(nftPull5.text, /#1/);
+
+  // /cards and card inspection display unlimited NFT serials too
+  const cardsReply = processBotTextMessage({
+    existingUser: nftPull5.user,
+    identity: { telegramId: '9911' },
+    rawText: '/cards',
+    allCards: STARTER_CARDS,
+  });
+  assert.match(cardsReply.text, /Богатый бак NFT.*#1/);
+
+  const inspectNft = buildBotCardInspection(nftPull5.user, bakNft.id, STARTER_CARDS);
+  assert.match(inspectNft.caption, /Твои номера: #1, #2, #3, #4, #5/);
+
+  // NFT promo grants sequential serials (#1 then #2)
+  const promoList = [
+    {
+      id: 'p-nft',
+      code: 'BAKNFT',
+      rewardType: 'card' as const,
+      cardId: bakNft.id,
+      cardName: bakNft.name,
+      maxUses: 10,
+      usedBy: [],
+      expiresAt: null,
+      createdAt: 1000,
+      createdBy: 'admin',
+    },
+  ];
+  const p1 = processBotTextMessage({
+    existingUser: starter1.user,
+    identity: { telegramId: '9911' },
+    rawText: '/promo BAKNFT',
+    allCards: STARTER_CARDS,
+    promoCodes: promoList,
+    limitedMinted: {},
+  });
+  assert.deepEqual(p1.user.ownedSerials?.[bakNft.id], [1]);
+  assert.match(p1.text, /#1/);
+
+  const starter2 = processBotTextMessage({
+    identity: { telegramId: '9912', username: 'nftfan2', firstName: 'Второй' },
+    rawText: '/start',
+    allCards: STARTER_CARDS,
+  });
+  const p2 = processBotTextMessage({
+    existingUser: starter2.user,
+    identity: { telegramId: '9912' },
+    rawText: '/promo BAKNFT',
+    allCards: STARTER_CARDS,
+    promoCodes: promoList,
+    limitedMinted: { [bakNft.id]: 1 },
+  });
+  assert.deepEqual(p2.user.ownedSerials?.[bakNft.id], [2]);
+  assert.match(p2.text, /#2/);
+
+  // Shop rich switcher switches selected card & buy buttons cleanly
+  const epikCard = STARTER_CARDS.find((c) => c.id === 'starter-epik-ss')!;
+  const teleCard = STARTER_CARDS.find((c) => c.id === SHOP_TELECRYSTAL_CARD_ID)!;
+  const shopTele = buildShopRich({
+    user: starter1.user,
+    epikCard,
+    allCards: STARTER_CARDS,
+    selectedCardId: SHOP_TELECRYSTAL_CARD_ID,
+    photoMedia: 'tele-media',
+  });
+  const telePhoto = shopTele.blocks.find((b) => b.type === 'photo') as
+    | { type: 'photo'; photo?: { media?: string } }
+    | undefined;
+  assert.equal(telePhoto?.photo?.media, 'tele-media');
+  const teleSerialized = JSON.stringify(shopTele.blocks);
+  assert.match(teleSerialized, /Магазин: TeleCrystal/);
+  assert.doesNotMatch(teleSerialized, /Магазин: Епик/);
+  const buyBtns = shopTele.blocks
+    .filter((b) => b.type === 'buttons')
+    .flatMap((b) => (Array.isArray(b.buttons) ? (b.buttons as Array<{ callback_data?: string }>) : []));
+  assert.ok(buyBtns.some((b) => b.callback_data === `shop_buy:${teleCard.id}:stars`));
+  assert.ok(buyBtns.some((b) => b.callback_data === `shop_view:${epikCard.id}`));
 });

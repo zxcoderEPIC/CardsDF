@@ -1,5 +1,7 @@
-import { Shield, Star, Sword, Trash2, Wrench, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Shield, Star, Sword, Trash2, Users, Wrench, X } from 'lucide-react';
 import type { CardDefinition } from '../types/gacha';
+import type { CardHolderSearchGroup } from '../logic/leaderboardEngine';
 import {
   RARITY_LABELS,
   calculateDismantleCredits,
@@ -28,11 +30,47 @@ export function CardInspectorModal({
   onDismantleDuplicates,
   onDeleteCustomCard,
 }: CardInspectorModalProps) {
+  const [holderGroup, setHolderGroup] = useState<CardHolderSearchGroup | null>(null);
+  const [holdersLoading, setHoldersLoading] = useState(false);
+
+  useEffect(() => {
+    if (!card) {
+      setHolderGroup(null);
+      setHoldersLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    const controller = new AbortController();
+    setHoldersLoading(true);
+    setHolderGroup(null);
+
+    fetch(`/api/cards/holders?cardId=${encodeURIComponent(card.id)}`, {
+      signal: controller.signal,
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((payload: { groups?: CardHolderSearchGroup[] } | null) => {
+        if (cancelled) return;
+        setHolderGroup(payload?.groups?.[0] ?? null);
+      })
+      .catch(() => {
+        if (!cancelled) setHolderGroup(null);
+      })
+      .finally(() => {
+        if (!cancelled) setHoldersLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [card]);
+
   if (!card) return null;
 
   const dismantleGain = calculateDismantleCredits(card, ownedCount);
   const firstSerialBadge =
-    card.maxSupply && ownedSerials && ownedSerials.length > 0
+    (typeof card.maxSupply === 'number' || card.isNft) && ownedSerials && ownedSerials.length > 0
       ? formatSerialBadge(ownedSerials[0], card.maxSupply)
       : undefined;
 
@@ -61,7 +99,7 @@ export function CardInspectorModal({
             <div className="flex items-start justify-between gap-2 border-b border-[#635d38] pb-3 mb-4">
               <div>
                 <h2 className="text-base font-extrabold text-[#f4f1e1] df-text-shadow">{card.name}</h2>
-                <div className="flex items-center gap-1 mt-1">
+                <div className="flex items-center gap-1 mt-1 flex-wrap">
                   {Array.from({ length: card.stars }).map((_, i) => (
                     <Star key={i} className="w-3.5 h-3.5 fill-[#f2cb46] text-[#f2cb46]" />
                   ))}
@@ -99,7 +137,7 @@ export function CardInspectorModal({
               </div>
             </div>
 
-            <dl className="space-y-2 text-xs font-tactical-mono mb-5">
+            <dl className="space-y-2 text-xs font-tactical-mono mb-4">
               <div className="flex items-center justify-between border-b border-[#4b472c] pb-1.5">
                 <dt className="text-[#bdb696]">Класс</dt>
                 <dd className="text-[#f4f1e1]">{card.cardClass}</dd>
@@ -108,6 +146,12 @@ export function CardInspectorModal({
                 <dt className="text-[#bdb696]">Коллекция</dt>
                 <dd className="text-[#f2cb46]">{card.collection}</dd>
               </div>
+              {card.isNft && (
+                <div className="flex items-center justify-between border-b border-[#4b472c] pb-1.5">
+                  <dt className="text-[#bdb696]">Формат</dt>
+                  <dd className="text-[#7dd3fc] font-bold">✦ NFT</dd>
+                </div>
+              )}
               {card.ability && (
                 <div className="flex items-start justify-between gap-3 border-b border-[#4b472c] pb-1.5">
                   <dt className="text-[#bdb696] shrink-0">Способность</dt>
@@ -115,22 +159,26 @@ export function CardInspectorModal({
                 </div>
               )}
               {typeof card.maxSupply === 'number' && (
-                <>
-                  <div className="flex items-center justify-between border-b border-[#4b472c] pb-1.5">
-                    <dt className="text-[#bdb696]">Лимитированный тираж</dt>
-                    <dd className="text-[#f472b6] font-bold">
-                      {limitedMintedCount} / {card.maxSupply} выбито
-                    </dd>
-                  </div>
-                  {ownedSerials && ownedSerials.length > 0 && (
-                    <div className="flex items-start justify-between gap-3 border-b border-[#4b472c] pb-1.5">
-                      <dt className="text-[#bdb696] shrink-0">Ваши номера</dt>
-                      <dd className="text-[#ffd84d] font-bold text-right">
-                        {ownedSerials.map((s) => formatSerialBadge(s, card.maxSupply)).join(', ')}
-                      </dd>
-                    </div>
-                  )}
-                </>
+                <div className="flex items-center justify-between border-b border-[#4b472c] pb-1.5">
+                  <dt className="text-[#bdb696]">Лимитированный тираж</dt>
+                  <dd className="text-[#f472b6] font-bold">
+                    {limitedMintedCount} / {card.maxSupply} выбито
+                  </dd>
+                </div>
+              )}
+              {card.isNft && typeof card.maxSupply !== 'number' && limitedMintedCount > 0 && (
+                <div className="flex items-center justify-between border-b border-[#4b472c] pb-1.5">
+                  <dt className="text-[#bdb696]">Выпущено NFT</dt>
+                  <dd className="text-[#7dd3fc] font-bold">{limitedMintedCount} экз.</dd>
+                </div>
+              )}
+              {ownedSerials && ownedSerials.length > 0 && (
+                <div className="flex items-start justify-between gap-3 border-b border-[#4b472c] pb-1.5">
+                  <dt className="text-[#bdb696] shrink-0">Ваши номера</dt>
+                  <dd className="text-[#ffd84d] font-bold text-right">
+                    {ownedSerials.map((s) => formatSerialBadge(s, card.maxSupply)).join(', ')}
+                  </dd>
+                </div>
               )}
               <div className="flex items-center justify-between border-b border-[#4b472c] pb-1.5">
                 <dt className="text-[#bdb696]">В наличии</dt>
@@ -149,6 +197,57 @@ export function CardInspectorModal({
                 </dd>
               </div>
             </dl>
+
+            <div className="df-panel-dark p-3 mb-4 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs font-bold text-[#ffd84d]">
+                <span className="flex items-center gap-1.5">
+                  <Users className="w-3.5 h-3.5" />
+                  <span>У кого есть у игроков</span>
+                </span>
+                {holderGroup && (
+                  <span className="font-tactical-mono text-[11px] text-[#bdb696]">
+                    {holderGroup.totalHolders} игр. · {holderGroup.totalCopies} шт.
+                  </span>
+                )}
+              </div>
+
+              {holdersLoading && (
+                <div className="text-[11px] font-tactical-mono text-[#bdb696]">
+                  Поиск владельцев...
+                </div>
+              )}
+
+              {!holdersLoading && (!holderGroup || holderGroup.holders.length === 0) && (
+                <div className="text-[11px] font-tactical-mono text-[#bdb696]">
+                  Пока ни у кого из игроков нет этой карты.
+                </div>
+              )}
+
+              {!holdersLoading && holderGroup && holderGroup.holders.length > 0 && (
+                <div className="max-h-28 overflow-y-auto space-y-1 pr-1">
+                  {holderGroup.holders.map((holder, idx) => (
+                    <div
+                      key={holder.telegramId}
+                      className="flex items-center justify-between gap-2 text-[11px] font-tactical-mono bg-[#151811] border border-[#4b472c] px-2 py-1"
+                    >
+                      <span className="text-[#f4f1e1] truncate">
+                        {idx + 1}. {holder.displayName}
+                      </span>
+                      <span className="text-[#9be87a] font-bold shrink-0">
+                        {holder.serialNumbers.length > 0 && (
+                          <span className="text-[#ffd84d] mr-1.5">
+                            {holder.serialNumbers
+                              .map((s) => formatSerialBadge(s, card.maxSupply))
+                              .join(', ')}
+                          </span>
+                        )}
+                        ×{holder.count}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
@@ -179,3 +278,4 @@ export function CardInspectorModal({
     </div>
   );
 }
+

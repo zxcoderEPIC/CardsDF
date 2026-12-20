@@ -1,6 +1,6 @@
 export type CardFrameMode = 'raw-card' | 'tactical-frame' | 'kawaii-frame';
 
-export type StarRarity = 1 | 2 | 3 | 4 | 5;
+export type StarRarity = 1 | 2 | 3 | 4 | 5 | 6 | 7;
 
 export interface CardDefinition {
   id: string;
@@ -16,6 +16,7 @@ export interface CardDefinition {
   isStarter?: boolean;
   isCustom?: boolean;
   isHiddenInGacha?: boolean;
+  isNft?: boolean;
   maxSupply?: number;
   dropWeightOverride?: number;
   createdAt: number;
