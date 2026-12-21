@@ -744,6 +744,7 @@ export const STARTER_CARDS: CardDefinition[] = [
     imageUrl: '/assets/aistudio/655f5ece-30b3-431a-b7f6-3382b9f09d58_607b49dd.webp',
     frameMode: 'raw-card',
     isStarter: true,
+    isHiddenInGacha: true,
     isNft: true,
     createdAt: BASE_CREATED_AT + 53,
   },

@@ -1511,6 +1511,7 @@ export function buildAdminUsersRich(params: {
       )
     );
   }
+  blocks.push(btnRow(btn('✍️ Ввести любую сумму', { cb: 'adm:grant', style: 'primary' })));
 
   const nav: RichButton[] = [];
   if (safePage > 0) nav.push(btn('◀', { cb: `adm:users:${safePage - 1}` }));

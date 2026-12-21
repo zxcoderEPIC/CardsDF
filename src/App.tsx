@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { STARTER_CARDS } from './catalog/starterCards';
 import { addSerial, removeOneSerial } from './logic/marketEngine';
+import { applyCardDropOverrides } from './logic/gachaEngine';
 import type {
   AppTab,
   CardDefinition,
+  CardDropOverride,
   MarketListing,
   PlayerProgress,
 } from './types/gacha';
@@ -11,11 +13,13 @@ import { tacticalAudio } from './utils/audio';
 import {
   DEFAULT_PROGRESS,
   getOrCreateWebPlayerId,
+  loadCardDropOverrides,
   loadCustomCards,
   loadMutedPreference,
   loadPlayerProgress,
   loadResetEpoch,
   loadWebPlayerName,
+  saveCardDropOverrides,
   saveCustomCards,
   saveMutedPreference,
   savePlayerProgress,
@@ -70,6 +74,9 @@ export default function App() {
   const [leaderboardMetric, setLeaderboardMetric] = useState<LeaderboardMetric>('credits');
   const [progress, setProgress] = useState<PlayerProgress>(() => loadPlayerProgress());
   const [customCards, setCustomCards] = useState<CardDefinition[]>(() => loadCustomCards());
+  const [cardDropOverrides, setCardDropOverrides] = useState<Record<string, CardDropOverride>>(() =>
+    loadCardDropOverrides()
+  );
   const [muted, setMuted] = useState<boolean>(() => {
     const initial = loadMutedPreference();
     tacticalAudio.setMuted(initial);
@@ -100,7 +107,10 @@ export default function App() {
   const effectiveOwnedCounts = tgWallet ? tgWallet.ownedCounts : progress.ownedCounts;
   const effectiveOwnedSerials = tgWallet ? tgWallet.ownedSerials : (progress.ownedSerials ?? {});
 
-  const allCards = useMemo(() => [...STARTER_CARDS, ...customCards], [customCards]);
+  const allCards = useMemo(
+    () => applyCardDropOverrides([...STARTER_CARDS, ...customCards], cardDropOverrides),
+    [customCards, cardDropOverrides]
+  );
 
   const onlineLobby = useOnlineLobbySync({
     playerId: effectivePlayerId,
@@ -180,37 +190,40 @@ export default function App() {
     }
   }, [onlineLobby.trades.history, isTelegramUser, refreshAuth]);
 
-  // Sync custom cards from server (includes cards created in bot/web)
-  useEffect(() => {
-    let active = true;
-    const syncCards = async () => {
-      try {
-        const res = await fetch('/api/cards');
-        if (!res.ok) return;
-        const data = (await res.json()) as {
-          customCards?: CardDefinition[];
-          resetEpoch?: number;
-        };
-        const serverCards = Array.isArray(data.customCards) ? data.customCards : [];
-        if (!active) return;
-        setCustomCards(serverCards);
-        saveCustomCards(serverCards);
-        if (typeof data.resetEpoch === 'number' && data.resetEpoch > loadResetEpoch()) {
-          saveResetEpoch(data.resetEpoch);
-          setProgress({ ...DEFAULT_PROGRESS });
-          savePlayerProgress({ ...DEFAULT_PROGRESS });
-          setTgWallet(null);
-          void refreshAuth();
-        }
-      } catch {
-        // Fallback to localStorage customCards
+  // Sync custom cards & drop overrides from server (includes cards created in bot/web and admin limits)
+  const refreshCards = useCallback(async () => {
+    try {
+      const res = await fetch('/api/cards');
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        customCards?: CardDefinition[];
+        cardDropOverrides?: Record<string, CardDropOverride>;
+        resetEpoch?: number;
+      };
+      const serverCards = Array.isArray(data.customCards) ? data.customCards : [];
+      const serverOverrides =
+        data.cardDropOverrides && typeof data.cardDropOverrides === 'object'
+          ? data.cardDropOverrides
+          : {};
+      setCustomCards(serverCards);
+      saveCustomCards(serverCards);
+      setCardDropOverrides(serverOverrides);
+      saveCardDropOverrides(serverOverrides);
+      if (typeof data.resetEpoch === 'number' && data.resetEpoch > loadResetEpoch()) {
+        saveResetEpoch(data.resetEpoch);
+        setProgress({ ...DEFAULT_PROGRESS });
+        savePlayerProgress({ ...DEFAULT_PROGRESS });
+        setTgWallet(null);
+        void refreshAuth();
       }
-    };
-    void syncCards();
-    return () => {
-      active = false;
-    };
-  }, []);
+    } catch {
+      // Fallback to localStorage cached catalog
+    }
+  }, [refreshAuth]);
+
+  useEffect(() => {
+    void refreshCards();
+  }, [refreshCards]);
 
   const refreshMarket = useCallback(async () => {
     setMarketLoading(true);
@@ -287,14 +300,45 @@ export default function App() {
   };
 
   const handleGrantLocalCurrency = (currency: 'credits' | 'stars', amount: number) => {
+    const safeAmount = Math.max(1, Math.min(10_000_000, Math.floor(amount)));
     tacticalAudio.playSupply();
+    if (tgPlayerId && tgPlayerId.startsWith('tg:')) {
+      const tgId = tgPlayerId.slice(3);
+      void (async () => {
+        try {
+          const res = await fetch(`/api/admin/users/${encodeURIComponent(tgId)}/grant`, {
+            method: 'POST',
+            headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ amount: safeAmount, currency, mode: 'add' }),
+          });
+          if (res.ok) {
+            await refreshAuth();
+            return;
+          }
+        } catch {
+          // fallback below if transient
+        }
+        setTgWallet((prev) =>
+          prev
+            ? {
+                ...prev,
+                credits: currency === 'credits' ? prev.credits + safeAmount : prev.credits,
+                starsCurrency:
+                  currency === 'stars' ? prev.starsCurrency + safeAmount : prev.starsCurrency,
+              }
+            : prev
+        );
+      })();
+      return;
+    }
     if (tgWallet) {
       setTgWallet((prev) =>
         prev
           ? {
               ...prev,
-              credits: currency === 'credits' ? prev.credits + amount : prev.credits,
-              starsCurrency: currency === 'stars' ? prev.starsCurrency + amount : prev.starsCurrency,
+              credits: currency === 'credits' ? prev.credits + safeAmount : prev.credits,
+              starsCurrency:
+                currency === 'stars' ? prev.starsCurrency + safeAmount : prev.starsCurrency,
             }
           : prev
       );
@@ -302,9 +346,9 @@ export default function App() {
     }
     setProgress((prev) => ({
       ...prev,
-      credits: currency === 'credits' ? prev.credits + amount : prev.credits,
+      credits: currency === 'credits' ? prev.credits + safeAmount : prev.credits,
       starsCurrency:
-        currency === 'stars' ? (prev.starsCurrency ?? 0) + amount : (prev.starsCurrency ?? 0),
+        currency === 'stars' ? (prev.starsCurrency ?? 0) + safeAmount : (prev.starsCurrency ?? 0),
     }));
   };
 
@@ -823,6 +867,16 @@ export default function App() {
               onCardGranted={() => {
                 void refreshAuth();
                 void refreshMarket();
+                void refreshCards();
+              }}
+              onCatalogUpdated={(nextOverrides) => {
+                if (nextOverrides) {
+                  setCardDropOverrides(nextOverrides);
+                  saveCardDropOverrides(nextOverrides);
+                } else {
+                  void refreshCards();
+                }
+                void refreshMarket();
               }}
               onFullResetComplete={(newResetEpoch) => {
                 saveResetEpoch(newResetEpoch);
@@ -830,6 +884,8 @@ export default function App() {
                 savePlayerProgress({ ...DEFAULT_PROGRESS });
                 setCustomCards([]);
                 saveCustomCards([]);
+                setCardDropOverrides({});
+                saveCardDropOverrides({});
                 setMarketListings([]);
                 setRecentSales([]);
                 setPendingPayout(0);

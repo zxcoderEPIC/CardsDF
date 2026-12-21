@@ -1,22 +1,32 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Ban,
   Bot,
+  CheckCircle2,
   Clock,
   Coins,
   Download,
   Gift,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   Shuffle,
+  SlidersHorizontal,
   Star,
   Ticket,
   Trash2,
   Users,
 } from 'lucide-react';
-import type { CardDefinition, PromoCodeRecord, PromoRewardType } from '../types/gacha';
+import type {
+  CardDefinition,
+  CardDropOverride,
+  PromoCodeRecord,
+  PromoRewardType,
+} from '../types/gacha';
 import type { BotUserRecord } from '../logic/telegramBotEngine';
+import { RARITY_WEIGHTS } from '../logic/gachaEngine';
 import { formatSerialBadge } from '../logic/marketEngine';
 import { formatPromoReward } from '../logic/promoEngine';
 import { buildAuthHeaders } from '../utils/telegramAuth';
@@ -44,6 +54,8 @@ interface AdminOverviewResponse {
     lastPollAt: number | null;
   };
   users: AdminUserRow[];
+  cardDropOverrides?: Record<string, CardDropOverride>;
+  limitedMinted?: Record<string, number>;
   promoCodes?: PromoCodeRecord[];
 }
 
@@ -53,6 +65,7 @@ interface AdminPanelProps {
   localStars: number;
   onGrantLocalCurrency: (currency: 'credits' | 'stars', amount: number) => void;
   onCardGranted?: () => void;
+  onCatalogUpdated?: (nextOverrides?: Record<string, CardDropOverride>) => void;
   onFullResetComplete?: (resetEpoch: number) => void;
 }
 
@@ -101,6 +114,7 @@ export function AdminPanel({
   localStars,
   onGrantLocalCurrency,
   onCardGranted,
+  onCatalogUpdated,
   onFullResetComplete,
 }: AdminPanelProps) {
   const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
@@ -110,8 +124,22 @@ export function AdminPanel({
   const [expandedUserId, setExpandedUserId] = useState<string | null>(null);
   const [grantSuccessMsg, setGrantSuccessMsg] = useState<string | null>(null);
 
-  // Card grant form state
+  // Session self-issuance custom inputs
+  const [selfCreditsAmount, setSelfCreditsAmount] = useState('5000');
+  const [selfStarsAmount, setSelfStarsAmount] = useState('25');
+
+  // Card & Currency grant form state
   const [grantTargetUserId, setGrantTargetUserId] = useState<string>('');
+  const [grantCurrencyType, setGrantCurrencyType] = useState<'credits' | 'stars'>('credits');
+  const [grantCurrencyMode, setGrantCurrencyMode] = useState<'add' | 'subtract' | 'set'>('add');
+  const [grantCurrencyAmount, setGrantCurrencyAmount] = useState('10000');
+  const [grantCurrencySubmitting, setGrantCurrencySubmitting] = useState(false);
+  const [grantCurrencyFeedback, setGrantCurrencyFeedback] = useState<{
+    type: 'ok' | 'err';
+    text: string;
+  } | null>(null);
+  const [userCustomAmounts, setUserCustomAmounts] = useState<Record<string, string>>({});
+
   const [grantCardId, setGrantCardId] = useState<string>(allCards[0]?.id ?? '');
   const [grantCardSubmitting, setGrantCardSubmitting] = useState(false);
   const [grantCardFeedback, setGrantCardFeedback] = useState<{
@@ -133,6 +161,21 @@ export function AdminPanel({
     null
   );
 
+  // Card drop restrictions state
+  const [cardSearchQuery, setCardSearchQuery] = useState('');
+  const [cardDropFilter, setCardDropFilter] = useState<
+    'all' | 'hidden' | 'limited' | 'overridden'
+  >('all');
+  const [cardStarsFilter, setCardStarsFilter] = useState<string>('all');
+  const [draftCardLimits, setDraftCardLimits] = useState<
+    Record<string, { maxSupply: string; dropWeightOverride: string }>
+  >({});
+  const [savingCardDropId, setSavingCardDropId] = useState<string | null>(null);
+  const [cardDropFeedback, setCardDropFeedback] = useState<{
+    type: 'ok' | 'err';
+    text: string;
+  } | null>(null);
+
   const sortedCards = useMemo(
     () =>
       [...allCards].sort((a, b) => {
@@ -141,6 +184,177 @@ export function AdminPanel({
       }),
     [allCards]
   );
+
+  const cardDropOverrides = overview?.cardDropOverrides ?? {};
+  const limitedMintedMap = overview?.limitedMinted ?? {};
+
+  const filteredRestrictionCards = useMemo(() => {
+    const q = cardSearchQuery.trim().toLowerCase();
+    return sortedCards.filter((card) => {
+      if (cardDropFilter === 'hidden' && !card.isHiddenInGacha) return false;
+      if (cardDropFilter === 'limited' && typeof card.maxSupply !== 'number' && !card.isNft) {
+        return false;
+      }
+      if (cardDropFilter === 'overridden' && !cardDropOverrides[card.id]) return false;
+      if (cardStarsFilter !== 'all' && card.stars !== Number(cardStarsFilter)) return false;
+      if (!q) return true;
+      return (
+        card.name.toLowerCase().includes(q) ||
+        card.collection.toLowerCase().includes(q) ||
+        card.cardClass.toLowerCase().includes(q) ||
+        card.id.toLowerCase().includes(q)
+      );
+    });
+  }, [sortedCards, cardDropFilter, cardStarsFilter, cardSearchQuery, cardDropOverrides]);
+
+  const hiddenCardsCount = useMemo(
+    () => allCards.filter((c) => Boolean(c.isHiddenInGacha)).length,
+    [allCards]
+  );
+  const cappedCardsCount = useMemo(
+    () => allCards.filter((c) => typeof c.maxSupply === 'number').length,
+    [allCards]
+  );
+  const overriddenCardsCount = Object.keys(cardDropOverrides).length;
+
+  const getDraftForCard = (card: CardDefinition) => {
+    const existing = draftCardLimits[card.id];
+    if (existing) return existing;
+    return {
+      maxSupply: typeof card.maxSupply === 'number' ? String(card.maxSupply) : '',
+      dropWeightOverride:
+        typeof card.dropWeightOverride === 'number' ? String(card.dropWeightOverride) : '',
+    };
+  };
+
+  const updateCardDraft = (
+    card: CardDefinition,
+    patch: Partial<{ maxSupply: string; dropWeightOverride: string }>
+  ) => {
+    const current = getDraftForCard(card);
+    setDraftCardLimits((prev) => ({
+      ...prev,
+      [card.id]: {
+        ...current,
+        ...patch,
+      },
+    }));
+  };
+
+  const applyDropSettingsRequest = async (
+    card: CardDefinition,
+    payload: {
+      isHiddenInGacha?: boolean | null;
+      maxSupply?: number | null;
+      dropWeightOverride?: number | null;
+      reset?: boolean;
+    },
+    successText: string
+  ) => {
+    setSavingCardDropId(card.id);
+    setCardDropFeedback(null);
+    try {
+      const res = await fetch(
+        `/api/admin/cards/${encodeURIComponent(card.id)}/drop-settings`,
+        {
+          method: payload.reset ? 'DELETE' : 'POST',
+          headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: payload.reset ? undefined : JSON.stringify(payload),
+        }
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        card?: CardDefinition;
+        cardDropOverrides?: Record<string, CardDropOverride>;
+        limitedMinted?: Record<string, number>;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setCardDropFeedback({
+          type: 'err',
+          text: data.error || 'Не удалось обновить ограничения выпадения.',
+        });
+        return;
+      }
+
+      if (payload.reset) {
+        setDraftCardLimits((prev) => {
+          const next = { ...prev };
+          delete next[card.id];
+          return next;
+        });
+      } else if (data.card) {
+        setDraftCardLimits((prev) => ({
+          ...prev,
+          [card.id]: {
+            maxSupply:
+              typeof data.card!.maxSupply === 'number' ? String(data.card!.maxSupply) : '',
+            dropWeightOverride:
+              typeof data.card!.dropWeightOverride === 'number'
+                ? String(data.card!.dropWeightOverride)
+                : '',
+          },
+        }));
+      }
+
+      setCardDropFeedback({ type: 'ok', text: successText });
+      onCatalogUpdated?.(data.cardDropOverrides);
+      await loadOverview();
+    } catch {
+      setCardDropFeedback({ type: 'err', text: 'Сервер недоступен.' });
+    } finally {
+      setSavingCardDropId(null);
+    }
+  };
+
+  const handleToggleCardDrop = async (card: CardDefinition) => {
+    const nextHidden = !card.isHiddenInGacha;
+    await applyDropSettingsRequest(
+      card,
+      { isHiddenInGacha: nextHidden },
+      nextHidden
+        ? `Выпадение карты «${card.name}» запрещено в паках и баттлах.`
+        : `Выпадение карты «${card.name}» снова разрешено.`
+    );
+  };
+
+  const handleSaveCardLimits = async (card: CardDefinition) => {
+    const draft = getDraftForCard(card);
+    const maxRaw = draft.maxSupply.trim();
+    const weightRaw = draft.dropWeightOverride.trim();
+
+    let maxSupply: number | null = null;
+    if (maxRaw !== '') {
+      const parsedMax = Number(maxRaw);
+      if (!Number.isInteger(parsedMax) || parsedMax < 1 || parsedMax > 10000) {
+        setCardDropFeedback({
+          type: 'err',
+          text: `Для «${card.name}» укажите целый лимит от 1 до 10 000 (или очистите поле).`,
+        });
+        return;
+      }
+      maxSupply = parsedMax;
+    }
+
+    let dropWeightOverride: number | null = null;
+    if (weightRaw !== '') {
+      const parsedWeight = Number(weightRaw.replace(',', '.'));
+      if (!Number.isFinite(parsedWeight) || parsedWeight <= 0 || parsedWeight > 10000) {
+        setCardDropFeedback({
+          type: 'err',
+          text: `Для «${card.name}» вес шанса должен быть от 0.0001 до 10 000 (или очистите поле).`,
+        });
+        return;
+      }
+      dropWeightOverride = parsedWeight;
+    }
+
+    await applyDropSettingsRequest(
+      card,
+      { maxSupply, dropWeightOverride },
+      `Ограничения для карты «${card.name}» сохранены.`
+    );
+  };
 
   useEffect(() => {
     if (!promoCardId && sortedCards.length > 0) {
@@ -196,23 +410,98 @@ export function AdminPanel({
   const handleGrantCurrency = async (
     telegramId: string,
     currency: 'credits' | 'stars',
-    amount: number
-  ) => {
+    amount: number,
+    mode: 'add' | 'subtract' | 'set' = 'add'
+  ): Promise<{ ok: boolean; text: string }> => {
+    const minAllowed = mode === 'set' ? 0 : 1;
+    if (!Number.isFinite(amount) || !Number.isInteger(amount) || amount < minAllowed || amount > 10_000_000) {
+      return {
+        ok: false,
+        text: `Введите целое число от ${minAllowed.toLocaleString('ru-RU')} до 10 000 000.`,
+      };
+    }
+
     try {
       const res = await fetch(`/api/admin/users/${encodeURIComponent(telegramId)}/grant`, {
         method: 'POST',
         headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ amount, currency }),
+        body: JSON.stringify({ amount, currency, mode }),
       });
-      if (res.ok) {
-        const symbol = currency === 'stars' ? '⭐ звёзд' : 'кр.';
-        setGrantSuccessMsg(`Начислено +${amount} ${symbol} игроку ${telegramId}`);
-        setTimeout(() => setGrantSuccessMsg(null), 3000);
-        await loadOverview();
+      const data = (await res.json().catch(() => ({}))) as {
+        user?: BotUserRecord;
+        error?: string;
+      };
+      if (!res.ok || !data.user) {
+        const errText = data.error || 'Не удалось изменить баланс игрока.';
+        setGrantSuccessMsg(null);
+        return { ok: false, text: errText };
       }
+      const symbol = currency === 'stars' ? '⭐' : 'кр.';
+      const playerLabel = data.user.username
+        ? `@${data.user.username}`
+        : `${data.user.firstName} (${data.user.telegramId})`;
+      const formattedAmount = amount.toLocaleString('ru-RU');
+      const newBalance =
+        currency === 'stars'
+          ? (data.user.starsCurrency ?? 0).toLocaleString('ru-RU')
+          : data.user.credits.toLocaleString('ru-RU');
+      const actionVerb =
+        mode === 'subtract'
+          ? `Списано -${formattedAmount}`
+          : mode === 'set'
+          ? `Установлено =${formattedAmount}`
+          : `Начислено +${formattedAmount}`;
+      const okText = `${actionVerb} ${symbol} игроку ${playerLabel} (баланс: ${newBalance} ${symbol}).`;
+      setGrantSuccessMsg(okText);
+      setTimeout(() => setGrantSuccessMsg(null), 4000);
+      onCardGranted?.();
+      await loadOverview();
+      return { ok: true, text: okText };
     } catch {
-      // ignore transient error
+      return { ok: false, text: 'Сервер недоступен.' };
     }
+  };
+
+  const handleGrantCurrencySubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setGrantCurrencyFeedback(null);
+    if (!grantTargetUserId) {
+      setGrantCurrencyFeedback({ type: 'err', text: 'Выберите игрока.' });
+      return;
+    }
+    const parsedAmount = Number(grantCurrencyAmount.trim());
+    setGrantCurrencySubmitting(true);
+    try {
+      const result = await handleGrantCurrency(
+        grantTargetUserId,
+        grantCurrencyType,
+        parsedAmount,
+        grantCurrencyMode
+      );
+      setGrantCurrencyFeedback({
+        type: result.ok ? 'ok' : 'err',
+        text: result.text,
+      });
+    } finally {
+      setGrantCurrencySubmitting(false);
+    }
+  };
+
+  const handleSelfCustomGrant = (currency: 'credits' | 'stars') => {
+    const raw = currency === 'credits' ? selfCreditsAmount : selfStarsAmount;
+    const parsed = Math.floor(Number(raw.trim()));
+    if (!Number.isFinite(parsed) || parsed < 1 || parsed > 10_000_000) {
+      setGrantSuccessMsg('Введите сумму от 1 до 10 000 000.');
+      setTimeout(() => setGrantSuccessMsg(null), 3000);
+      return;
+    }
+    onGrantLocalCurrency(currency, parsed);
+    const symbol = currency === 'stars' ? '⭐' : 'кр.';
+    setGrantSuccessMsg(`Начислено себе +${parsed.toLocaleString('ru-RU')} ${symbol}.`);
+    setTimeout(() => setGrantSuccessMsg(null), 3000);
+    setTimeout(() => {
+      void loadOverview();
+    }, 350);
   };
 
   const handleGrantCard = async (e: React.FormEvent) => {
@@ -460,34 +749,80 @@ export function AdminPanel({
         </div>
 
         {/* Local Admin Self-Issuance */}
-        <div className="mt-4 pt-4 border-t border-[#635d38] flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div className="text-xs font-bold text-[#ffd84d] flex items-center gap-1.5">
-              <Star className="w-3.5 h-3.5 fill-[#ffd84d] text-[#ffd84d]" />
-              <span>Быстрое начисление в текущую сессию</span>
+        <div className="mt-4 pt-4 border-t border-[#635d38] space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="text-xs font-bold text-[#ffd84d] flex items-center gap-1.5">
+                <Star className="w-3.5 h-3.5 fill-[#ffd84d] text-[#ffd84d]" />
+                <span>Начисление валюты себе в текущую сессию</span>
+              </div>
+              <div className="text-[11px] text-[#bdb696] mt-0.5 font-tactical-mono">
+                Баланс: <strong className="text-[#f4f1e1]">{localCredits.toLocaleString('ru-RU')} кр.</strong> ·{' '}
+                <strong className="text-[#ffd84d]">⭐ {localStars.toLocaleString('ru-RU')}</strong>
+              </div>
             </div>
-            <div className="text-[11px] text-[#bdb696] mt-0.5 font-tactical-mono">
-              Баланс: <strong className="text-[#f4f1e1]">{localCredits.toLocaleString('ru-RU')} кр.</strong> ·{' '}
-              <strong className="text-[#ffd84d]">⭐ {localStars}</strong>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onGrantLocalCurrency('stars', 10)}
+                className="df-btn px-2.5 py-1 text-xs font-bold flex items-center gap-1 text-[#ffd84d] cursor-pointer"
+              >
+                <Star className="w-3 h-3 fill-[#ffd84d]" />
+                <span>+10 ⭐</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onGrantLocalCurrency('credits', 1000)}
+                className="df-btn df-btn-green px-2.5 py-1 text-xs font-bold flex items-center gap-1 cursor-pointer"
+              >
+                <Coins className="w-3 h-3" />
+                <span>+1000 кр.</span>
+              </button>
             </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => onGrantLocalCurrency('stars', 10)}
-              className="df-btn px-2.5 py-1 text-xs font-bold flex items-center gap-1 text-[#ffd84d] cursor-pointer"
-            >
-              <Star className="w-3 h-3 fill-[#ffd84d]" />
-              <span>+10 ⭐</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onGrantLocalCurrency('credits', 1000)}
-              className="df-btn df-btn-green px-2.5 py-1 text-xs font-bold flex items-center gap-1 cursor-pointer"
-            >
-              <Coins className="w-3 h-3" />
-              <span>+1000 кр.</span>
-            </button>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="flex items-center gap-1.5">
+              <input
+                type="number"
+                min={1}
+                max={10000000}
+                value={selfCreditsAmount}
+                onChange={(e) => setSelfCreditsAmount(e.target.value)}
+                aria-label="Сумма кредитов для начисления себе"
+                placeholder="Кредиты"
+                className="w-32 bg-[#181c12] border border-[#635d38] px-2.5 py-1 text-xs font-tactical-mono text-[#f4f1e1] focus:outline-none focus:border-[#f2cb46]"
+              />
+              <button
+                type="button"
+                onClick={() => handleSelfCustomGrant('credits')}
+                className="df-btn df-btn-green px-2.5 py-1 text-xs font-bold flex items-center gap-1 cursor-pointer"
+              >
+                <Coins className="w-3 h-3" />
+                <span>Выдать кр.</span>
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <input
+                type="number"
+                min={1}
+                max={10000000}
+                value={selfStarsAmount}
+                onChange={(e) => setSelfStarsAmount(e.target.value)}
+                aria-label="Сумма звёзд для начисления себе"
+                placeholder="Звёзды"
+                className="w-24 bg-[#181c12] border border-[#635d38] px-2.5 py-1 text-xs font-tactical-mono text-[#ffd84d] focus:outline-none focus:border-[#f2cb46]"
+              />
+              <button
+                type="button"
+                onClick={() => handleSelfCustomGrant('stars')}
+                className="df-btn df-btn-amber px-2.5 py-1 text-xs font-bold flex items-center gap-1 cursor-pointer"
+              >
+                <Star className="w-3 h-3 fill-current" />
+                <span>Выдать ⭐</span>
+              </button>
+            </div>
           </div>
         </div>
       </section>
@@ -503,6 +838,154 @@ export function AdminPanel({
           {overviewError}
         </div>
       )}
+
+      {/* Grant / Subtract / Set Currency for Any Player */}
+      <section className="df-panel p-5 space-y-4">
+        <div className="flex items-center gap-2 border-b border-[#635d38] pb-3.5">
+          <Coins className="w-5 h-5 text-[#9be87a]" />
+          <h2 className="text-sm font-extrabold text-[#f2cb46] df-text-shadow">
+            Выдача и изменение валюты игрока (до 10 000 000)
+          </h2>
+        </div>
+
+        <form onSubmit={(e) => void handleGrantCurrencySubmit(e)} className="df-panel-dark p-4 space-y-3">
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+            <div className="md:col-span-4">
+              <label
+                htmlFor="admin-currency-user"
+                className="block text-xs font-bold text-[#e6e0c5] mb-1"
+              >
+                Игрок
+              </label>
+              <select
+                id="admin-currency-user"
+                value={grantTargetUserId}
+                onChange={(e) => setGrantTargetUserId(e.target.value)}
+                disabled={!overview || overview.users.length === 0}
+                className="w-full bg-[#181c12] border border-[#635d38] px-3 py-2 text-xs text-[#f4f1e1] focus:outline-none focus:border-[#f2cb46]"
+              >
+                {!overview || overview.users.length === 0 ? (
+                  <option value="">Нет зарегистрированных игроков</option>
+                ) : (
+                  overview.users.map((u) => (
+                    <option key={u.telegramId} value={u.telegramId}>
+                      {u.username ? `@${u.username}` : u.firstName} · {u.credits.toLocaleString('ru-RU')} кр. · {u.starsCurrency ?? 0}⭐
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+
+            <div className="md:col-span-2">
+              <label
+                htmlFor="admin-currency-type"
+                className="block text-xs font-bold text-[#e6e0c5] mb-1"
+              >
+                Валюта
+              </label>
+              <select
+                id="admin-currency-type"
+                value={grantCurrencyType}
+                onChange={(e) => {
+                  const next = e.target.value as 'credits' | 'stars';
+                  setGrantCurrencyType(next);
+                  setGrantCurrencyAmount(next === 'stars' ? '25' : '10000');
+                }}
+                className="w-full bg-[#181c12] border border-[#635d38] px-3 py-2 text-xs text-[#f4f1e1] focus:outline-none focus:border-[#f2cb46]"
+              >
+                <option value="credits">Кредиты (кр.)</option>
+                <option value="stars">Звёзды (⭐)</option>
+              </select>
+            </div>
+
+            <div className="md:col-span-2">
+              <label
+                htmlFor="admin-currency-mode"
+                className="block text-xs font-bold text-[#e6e0c5] mb-1"
+              >
+                Действие
+              </label>
+              <select
+                id="admin-currency-mode"
+                value={grantCurrencyMode}
+                onChange={(e) => setGrantCurrencyMode(e.target.value as 'add' | 'subtract' | 'set')}
+                className="w-full bg-[#181c12] border border-[#635d38] px-3 py-2 text-xs text-[#f4f1e1] focus:outline-none focus:border-[#f2cb46]"
+              >
+                <option value="add">Выдать (+)</option>
+                <option value="subtract">Списать (-)</option>
+                <option value="set">Установить (=)</option>
+              </select>
+            </div>
+
+            <div className="md:col-span-2">
+              <label
+                htmlFor="admin-currency-amount"
+                className="block text-xs font-bold text-[#e6e0c5] mb-1"
+              >
+                Количество
+              </label>
+              <input
+                id="admin-currency-amount"
+                type="number"
+                min={grantCurrencyMode === 'set' ? 0 : 1}
+                max={10000000}
+                value={grantCurrencyAmount}
+                onChange={(e) => setGrantCurrencyAmount(e.target.value)}
+                placeholder="Введите сумму"
+                className="w-full bg-[#181c12] border border-[#635d38] px-3 py-2 text-xs font-tactical-mono text-[#f4f1e1] focus:outline-none focus:border-[#f2cb46]"
+              />
+            </div>
+
+            <div className="md:col-span-2">
+              <button
+                type="submit"
+                disabled={grantCurrencySubmitting || !grantTargetUserId}
+                className={`w-full df-btn ${
+                  grantCurrencyMode === 'subtract' ? 'df-btn-amber' : 'df-btn-green'
+                } px-3 py-2 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60`}
+              >
+                <Coins className="w-4 h-4 shrink-0" />
+                <span>
+                  {grantCurrencySubmitting
+                    ? 'Применение...'
+                    : grantCurrencyMode === 'subtract'
+                    ? 'Списать'
+                    : grantCurrencyMode === 'set'
+                    ? 'Установить'
+                    : 'Выдать'}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-tactical-mono">
+            <span className="text-[#bdb696] mr-1">Быстрый выбор:</span>
+            {(grantCurrencyType === 'credits'
+              ? [1000, 5000, 10000, 50000, 100000, 1000000]
+              : [5, 10, 25, 100, 500, 1000]
+            ).map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => setGrantCurrencyAmount(String(preset))}
+                className="df-btn px-2 py-0.5 text-[11px] cursor-pointer text-[#e6e0c5]"
+              >
+                {preset.toLocaleString('ru-RU')} {grantCurrencyType === 'stars' ? '⭐' : 'кр.'}
+              </button>
+            ))}
+          </div>
+
+          {grantCurrencyFeedback && (
+            <div
+              className={`text-xs font-bold ${
+                grantCurrencyFeedback.type === 'ok' ? 'text-[#9be87a]' : 'text-rose-300'
+              }`}
+            >
+              {grantCurrencyFeedback.text}
+            </div>
+          )}
+        </form>
+      </section>
 
       {/* Grant Card to Player (auto assigns NFT / limited serial #) */}
       <section className="df-panel p-5 space-y-4">
@@ -593,6 +1076,268 @@ export function AdminPanel({
             </div>
           )}
         </form>
+      </section>
+
+      {/* Card Drop Restrictions Manager */}
+      <section className="df-panel p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#635d38] pb-3.5">
+          <div className="flex items-center gap-2">
+            <SlidersHorizontal className="w-5 h-5 text-[#f2cb46]" />
+            <div>
+              <h2 className="text-sm font-extrabold text-[#f2cb46] df-text-shadow">
+                Ограничение выпадения карт (паки и баттлы)
+              </h2>
+              <p className="text-[11px] text-[#bdb696] mt-0.5">
+                Запрещайте дроп любых карт, задавайте максимальный тираж или свой вес шанса выпадения
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-[11px] font-tactical-mono">
+            <span className="bg-[#181c12] border border-[#635d38] px-2.5 py-1 text-rose-300">
+              Запрещено: <strong>{hiddenCardsCount}</strong>
+            </span>
+            <span className="bg-[#181c12] border border-[#635d38] px-2.5 py-1 text-[#ffd84d]">
+              С лимитом тиража: <strong>{cappedCardsCount}</strong>
+            </span>
+            <span className="bg-[#181c12] border border-[#635d38] px-2.5 py-1 text-[#9be87a]">
+              Изменено админом: <strong>{overriddenCardsCount}</strong>
+            </span>
+          </div>
+        </div>
+
+        <div className="df-panel-dark p-3.5 space-y-3">
+          <div className="flex flex-wrap items-center gap-2.5 justify-between">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: 'all', label: 'Все карты' },
+                  { id: 'hidden', label: `Запрещённые (${hiddenCardsCount})` },
+                  { id: 'limited', label: 'Лимит / NFT' },
+                  { id: 'overridden', label: `Изменённые (${overriddenCardsCount})` },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setCardDropFilter(tab.id)}
+                  className={`df-btn px-2.5 py-1 text-xs font-bold cursor-pointer ${
+                    cardDropFilter === tab.id ? 'df-btn-amber' : 'text-[#e6e0c5]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+              <select
+                value={cardStarsFilter}
+                onChange={(e) => setCardStarsFilter(e.target.value)}
+                aria-label="Фильтр по звёздности"
+                className="bg-[#181c12] border border-[#635d38] px-2.5 py-1.5 text-xs text-[#f4f1e1] focus:outline-none focus:border-[#f2cb46]"
+              >
+                <option value="all">Все ★</option>
+                <option value="7">7★</option>
+                <option value="6">6★</option>
+                <option value="5">5★</option>
+                <option value="4">4★</option>
+                <option value="3">3★</option>
+                <option value="2">2★</option>
+                <option value="1">1★</option>
+              </select>
+
+              <div className="relative flex-1 sm:w-64">
+                <Search className="w-3.5 h-3.5 text-[#bdb696] absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={cardSearchQuery}
+                  onChange={(e) => setCardSearchQuery(e.target.value)}
+                  placeholder="Поиск карты по названию..."
+                  className="w-full bg-[#181c12] border border-[#635d38] pl-8 pr-3 py-1.5 text-xs text-[#f4f1e1] focus:outline-none focus:border-[#f2cb46]"
+                />
+              </div>
+            </div>
+          </div>
+
+          {cardDropFeedback && (
+            <div
+              className={`text-xs font-bold ${
+                cardDropFeedback.type === 'ok' ? 'text-[#9be87a]' : 'text-rose-300'
+              }`}
+            >
+              {cardDropFeedback.text}
+            </div>
+          )}
+
+          {filteredRestrictionCards.length === 0 ? (
+            <div className="py-6 text-center text-xs text-[#bdb696]">
+              Подходящих карт не найдено.
+            </div>
+          ) : (
+            <div className="max-h-[420px] overflow-y-auto pr-1 space-y-2">
+              {filteredRestrictionCards.map((card) => {
+                const draft = getDraftForCard(card);
+                const minted = limitedMintedMap[card.id] ?? 0;
+                const isSoldOutNow =
+                  typeof card.maxSupply === 'number' && minted >= card.maxSupply;
+                const isBusy = savingCardDropId === card.id;
+                const hasOverride = Boolean(cardDropOverrides[card.id]);
+                const baseRarityWeight = RARITY_WEIGHTS[card.stars] ?? 10;
+
+                return (
+                  <div
+                    key={card.id}
+                    className={`border p-3 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 ${
+                      card.isHiddenInGacha
+                        ? 'bg-[#211618] border-rose-500/50'
+                        : isSoldOutNow
+                        ? 'bg-[#211e14] border-amber-500/50'
+                        : 'bg-[#181c12] border-[#4b472c]'
+                    }`}
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-xs font-black font-tactical-mono text-[#ffd84d]">
+                          {card.stars}★
+                        </span>
+                        <span className="text-sm font-bold text-[#f4f1e1] truncate">
+                          {card.name}
+                        </span>
+                        {card.isNft && (
+                          <span className="text-[10px] font-bold px-1.5 py-0.5 border border-[#ffd84d]/60 text-[#ffd84d]">
+                            NFT
+                          </span>
+                        )}
+                        {card.isHiddenInGacha ? (
+                          <span className="text-[10px] font-bold px-1.5 py-0.5 border border-rose-400/70 text-rose-300">
+                            Дроп запрещён
+                          </span>
+                        ) : isSoldOutNow ? (
+                          <span className="text-[10px] font-bold px-1.5 py-0.5 border border-amber-400/70 text-amber-300">
+                            Тираж исчерпан ({minted}/{card.maxSupply})
+                          </span>
+                        ) : (
+                          <span className="text-[10px] font-bold px-1.5 py-0.5 border border-[#9be87a]/50 text-[#9be87a]">
+                            Выпадает
+                          </span>
+                        )}
+                        {hasOverride && (
+                          <span className="text-[10px] font-bold px-1.5 py-0.5 border border-sky-400/60 text-sky-300">
+                            Настроено
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-3 text-[11px] font-tactical-mono text-[#bdb696]">
+                        <span>{card.collection}</span>
+                        <span>
+                          Тираж:{' '}
+                          {typeof card.maxSupply === 'number'
+                            ? `${minted}/${card.maxSupply} шт.`
+                            : minted > 0
+                            ? `${minted}/∞`
+                            : 'без лимита'}
+                        </span>
+                        <span>
+                          Вес:{' '}
+                          {typeof card.dropWeightOverride === 'number'
+                            ? `${card.dropWeightOverride} (база ${baseRarityWeight})`
+                            : `${baseRarityWeight} (по редкости)`}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <label className="flex items-center gap-1 text-[11px] text-[#d2ccb0]">
+                        <span>Лимит:</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={10000}
+                          value={draft.maxSupply}
+                          onChange={(e) =>
+                            updateCardDraft(card, { maxSupply: e.target.value })
+                          }
+                          placeholder="∞"
+                          aria-label={`Лимит тиража для ${card.name}`}
+                          className="w-20 bg-[#23281b] border border-[#635d38] px-2 py-1 text-xs font-tactical-mono text-[#f4f1e1] focus:outline-none focus:border-[#f2cb46]"
+                        />
+                      </label>
+
+                      <label className="flex items-center gap-1 text-[11px] text-[#d2ccb0]">
+                        <span>Вес:</span>
+                        <input
+                          type="number"
+                          step="any"
+                          min={0.0001}
+                          max={10000}
+                          value={draft.dropWeightOverride}
+                          onChange={(e) =>
+                            updateCardDraft(card, { dropWeightOverride: e.target.value })
+                          }
+                          placeholder={String(baseRarityWeight)}
+                          aria-label={`Вес шанса для ${card.name}`}
+                          className="w-20 bg-[#23281b] border border-[#635d38] px-2 py-1 text-xs font-tactical-mono text-[#f4f1e1] focus:outline-none focus:border-[#f2cb46]"
+                        />
+                      </label>
+
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleSaveCardLimits(card)}
+                        className="df-btn df-btn-green px-2.5 py-1 text-xs font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        Сохранить
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleToggleCardDrop(card)}
+                        className={`df-btn px-2.5 py-1 text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
+                          card.isHiddenInGacha
+                            ? 'df-btn-green'
+                            : 'text-rose-300'
+                        }`}
+                      >
+                        {card.isHiddenInGacha ? (
+                          <>
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Разрешить</span>
+                          </>
+                        ) : (
+                          <>
+                            <Ban className="w-3.5 h-3.5" />
+                            <span>Запретить</span>
+                          </>
+                        )}
+                      </button>
+
+                      {hasOverride && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          title="Сбросить ограничения к стандартным"
+                          onClick={() =>
+                            void applyDropSettingsRequest(
+                              card,
+                              { reset: true },
+                              `Ограничения для «${card.name}» сброшены к стандартным.`
+                            )
+                          }
+                          className="df-btn px-2 py-1 text-xs text-[#bdb696] cursor-pointer disabled:opacity-50"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
       </section>
 
       {/* Promocodes Manager */}
@@ -929,7 +1674,7 @@ export function AdminPanel({
                         onClick={() => setExpandedUserId(isExpanded ? null : user.telegramId)}
                         className="df-btn px-2.5 py-1 text-xs font-bold cursor-pointer"
                       >
-                        {isExpanded ? 'Скрыть' : 'Карты'}
+                        {isExpanded ? 'Скрыть' : 'Управление'}
                       </button>
 
                       <button
@@ -964,9 +1709,83 @@ export function AdminPanel({
                   </div>
 
                   {isExpanded && (
-                    <div className="mt-3 pt-3 border-t border-[#4b472c] text-xs">
+                    <div className="mt-3 pt-3 border-t border-[#4b472c] text-xs space-y-3">
+                      <div className="flex flex-wrap items-center gap-2 bg-[#181c12] border border-[#4b472c] p-2.5">
+                        <span className="text-[#e6e0c5] font-bold">Произвольная сумма:</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={10000000}
+                          value={userCustomAmounts[user.telegramId] ?? '10000'}
+                          onChange={(e) =>
+                            setUserCustomAmounts((prev) => ({
+                              ...prev,
+                              [user.telegramId]: e.target.value,
+                            }))
+                          }
+                          aria-label={`Сумма для игрока ${user.firstName}`}
+                          className="w-32 bg-[#23281b] border border-[#635d38] px-2.5 py-1 text-xs font-tactical-mono text-[#f4f1e1] focus:outline-none focus:border-[#f2cb46]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleGrantCurrency(
+                              user.telegramId,
+                              'credits',
+                              Number((userCustomAmounts[user.telegramId] ?? '10000').trim()),
+                              'add'
+                            )
+                          }
+                          className="df-btn df-btn-green px-2.5 py-1 text-xs font-bold cursor-pointer"
+                        >
+                          + Кредиты
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleGrantCurrency(
+                              user.telegramId,
+                              'credits',
+                              Number((userCustomAmounts[user.telegramId] ?? '10000').trim()),
+                              'subtract'
+                            )
+                          }
+                          className="df-btn px-2.5 py-1 text-xs font-bold text-rose-300 cursor-pointer"
+                        >
+                          - Кредиты
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleGrantCurrency(
+                              user.telegramId,
+                              'credits',
+                              Number((userCustomAmounts[user.telegramId] ?? '10000').trim()),
+                              'set'
+                            )
+                          }
+                          className="df-btn px-2.5 py-1 text-xs font-bold text-[#e6e0c5] cursor-pointer"
+                        >
+                          = Установить кр.
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleGrantCurrency(
+                              user.telegramId,
+                              'stars',
+                              Number((userCustomAmounts[user.telegramId] ?? '10000').trim()),
+                              'add'
+                            )
+                          }
+                          className="df-btn df-btn-amber px-2.5 py-1 text-xs font-bold cursor-pointer"
+                        >
+                          + Звёзды ⭐
+                        </button>
+                      </div>
+
                       {ownedEntries.length === 0 ? (
-                        <span className="text-[#bdb696]">У игрока пока нет открытых карт.</span>
+                        <span className="text-[#bdb696] block">У игрока пока нет открытых карт.</span>
                       ) : (
                         <div className="flex flex-wrap gap-2">
                           {ownedEntries.map(([cardId, qty]) => {
@@ -1010,10 +1829,14 @@ export function AdminPanel({
           <div>/start — регистрация и профиль</div>
           <div>/cardsdf — открыть 1 карту (1.5 с)</div>
           <div>/pull5 — открыть 5 карт (2 с)</div>
+          <div>/pull25 — открыть 25 карт</div>
           <div>/balance — баланс и звёзды</div>
           <div>/cards — список карт и доход</div>
           <div>/farm — забрать доход карт</div>
           <div>/market — рынок игроков (4★+)</div>
+          <div>/trade — обмены с игроками</div>
+          <div>/quests — задания и уровни</div>
+          <div>/holders — владельцы карт</div>
           <div>/sell &lt;название&gt; &lt;цена&gt;</div>
           <div>/promo &lt;код&gt; — промокод</div>
           <div>/bonus — бонус +500 кр.</div>

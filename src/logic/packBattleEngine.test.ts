@@ -91,7 +91,8 @@ test('resolvePackBattleMatch spins Fortune Wheel when all players pull equal sta
       (d) =>
         d.cardId !== 'starter-telecrystal' &&
         d.cardId !== 'starter-epik-ss' &&
-        d.cardId !== 'starter-eta-ti-no-pizdec'
+        d.cardId !== 'starter-eta-ti-no-pizdec' &&
+        d.cardId !== 'starter-kamen-nft'
     )
   );
 

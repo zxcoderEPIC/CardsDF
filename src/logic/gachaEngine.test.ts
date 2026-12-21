@@ -6,6 +6,7 @@ import {
   PULL_COST_SINGLE,
   PULL_COST_TWENTYFIVE,
   PITY_THRESHOLD,
+  applyCardDropOverrides,
   calculateDismantleCredits,
   calculateTotalIncomePerSecond,
   filterPoolByCollection,
@@ -558,6 +559,7 @@ test('STARTER_CARDS includes all 55 verified cards with correct IDs and properti
   assert.equal(kamenNft.cardClass, 'обычный');
   assert.equal(kamenNft.collection, 'Камень');
   assert.equal(kamenNft.isNft, true);
+  assert.equal(kamenNft.isHiddenInGacha, true);
   assert.equal(kamenNft.maxSupply, undefined);
   assert.equal(kamenNft.dropWeightOverride, undefined);
   assert.equal(
@@ -609,6 +611,7 @@ test('performGachaPull never drops isHiddenInGacha cards even on pity or sole ma
     assert.ok(result.items.every((item) => item.card.id !== 'starter-epik-ss'));
     assert.ok(result.items.every((item) => item.card.id !== 'starter-telecrystal'));
     assert.ok(result.items.every((item) => item.card.id !== 'starter-eta-ti-no-pizdec'));
+    assert.ok(result.items.every((item) => item.card.id !== 'starter-kamen-nft'));
     assert.ok(result.items.every((item) => !item.card.isHiddenInGacha));
   }
 
@@ -752,4 +755,38 @@ test('performGachaPull supports 25x bulk opening at 3000 credits', () => {
   });
   assert.equal(res25.spentCredits, 3000);
   assert.equal(res25.items.length, 25);
+});
+
+test('applyCardDropOverrides enforces admin drop ban, maxSupply limit, and custom weight', () => {
+  const firstCard = STARTER_CARDS[0];
+  const goldLegs = STARTER_CARDS.find((c) => c.id === 'starter-zolotye-nogi-o5')!;
+  const kamenNft = STARTER_CARDS.find((c) => c.id === 'starter-kamen-nft')!;
+
+  const overridden = applyCardDropOverrides([firstCard, goldLegs, kamenNft], {
+    [firstCard.id]: { isHiddenInGacha: true },
+    [goldLegs.id]: { maxSupply: null, dropWeightOverride: 25 },
+    [kamenNft.id]: { isHiddenInGacha: false, maxSupply: 5 },
+  });
+
+  const oFirst = overridden.find((c) => c.id === firstCard.id)!;
+  const oGold = overridden.find((c) => c.id === goldLegs.id)!;
+  const oKamen = overridden.find((c) => c.id === kamenNft.id)!;
+
+  assert.equal(oFirst.isHiddenInGacha, true);
+  assert.equal(oGold.maxSupply, undefined);
+  assert.equal(getCardEffectiveWeight(oGold), 25);
+  assert.equal(oKamen.isHiddenInGacha, false);
+  assert.equal(oKamen.maxSupply, 5);
+
+  const pull = performGachaPull({
+    pool: [oFirst, oKamen],
+    count: 1,
+    currentCredits: 500,
+    ownedCounts: {},
+    pityCounter: 0,
+    limitedMinted: { [oKamen.id]: 4 },
+    rng: () => 0.1,
+  });
+  assert.equal(pull.items[0].card.id, oKamen.id);
+  assert.equal(pull.items[0].serialNumber, 5);
 });

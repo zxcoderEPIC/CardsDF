@@ -15,6 +15,7 @@ import {
   PULL_COST_FIVE,
   PULL_COST_SINGLE,
   PULL_COST_TWENTYFIVE,
+  applyCardDropOverrides,
   calculateTotalIncomePerSecond,
   isCardSoldOut,
   performGachaPull,
@@ -97,6 +98,7 @@ import {
 } from './src/logic/leaderboardEngine.ts';
 import type {
   CardDefinition,
+  CardDropOverride,
   CardFrameMode,
   MarketListing,
   PromoCodeRecord,
@@ -997,8 +999,12 @@ async function prepareCardPhotoForRich(
   };
 }
 
+function getCatalogCards(store: Pick<PersistedBotStore, 'customCards' | 'cardDropOverrides'>): CardDefinition[] {
+  return applyCardDropOverrides([...STARTER_CARDS, ...store.customCards], store.cardDropOverrides);
+}
+
 function backfillExistingNftSerials(store: Awaited<ReturnType<typeof readStore>>): boolean {
-  const allCards = [...STARTER_CARDS, ...store.customCards];
+  const allCards = getCatalogCards(store);
   let changed = false;
 
   for (const card of allCards) {
@@ -1090,7 +1096,7 @@ function grantCardToBotUser(
   if (!target) {
     return { ok: false, status: 404, error: 'Пользователь не найден.' };
   }
-  const allCards = [...STARTER_CARDS, ...store.customCards];
+  const allCards = getCatalogCards(store);
   const card = allCards.find((c) => c.id === cardId);
   if (!card) {
     return { ok: false, status: 404, error: 'Карточка не найдена.' };
@@ -1283,7 +1289,7 @@ function acceptTradeOfferInStore(
     return { ok: false, status: 409, error: 'Этот трейд уже завершён или отменён.' };
   }
 
-  const allCards = [...STARTER_CARDS, ...store.customCards];
+  const allCards = getCatalogCards(store);
   const fromInventory = readPlayerTradeInventory(store, trade.fromPlayerId, allCards, now);
   const toInventory = readPlayerTradeInventory(store, trade.toPlayerId, allCards, now);
   if (!fromInventory || !toInventory) {
@@ -1483,7 +1489,7 @@ async function sendPullOutcomeRich(params: {
 
 function markGameVisit(store: PersistedBotStore, user: BotUserRecord, now = Date.now()) {
   const firstVisit = user.dailyProgression?.day !== questDay(now);
-  const catalog = [...STARTER_CARDS, ...store.customCards];
+  const catalog = getCatalogCards(store);
   const daily = visitProgression(user, catalog, now);
   if (firstVisit) {
     user.lastActiveAt = now;
@@ -1504,7 +1510,7 @@ function progressionView(store: PersistedBotStore, user: BotUserRecord, now: num
   const daily = markGameVisit(store, user, now);
   return {
     ...questBoard(daily),
-    exchanges: exchangeBoard(user, [...STARTER_CARDS, ...store.customCards], getListedCardIds(store, user.telegramId), daily)
+    exchanges: exchangeBoard(user, getCatalogCards(store), getListedCardIds(store, user.telegramId), daily)
       .map(({ sources: _sources, ...recipe }) => recipe),
   };
 }
@@ -1621,7 +1627,7 @@ async function executeUserPull(
       waitSec?: string;
     }
 > {
-  const allCards = [...STARTER_CARDS, ...store.customCards];
+  const allCards = getCatalogCards(store);
   const baseUser = hydrateUserWithTwentyOne(store, identity.telegramId, identity);
   const cost =
     count === 25 ? PULL_COST_TWENTYFIVE : count === 5 ? PULL_COST_FIVE : PULL_COST_SINGLE;
@@ -1807,7 +1813,7 @@ async function registerBotSettingsAndCommands(token: string): Promise<{ inlineOk
 async function buildAdminHomeScreenFromStore(): Promise<InputRichMessage> {
   const store = await readStore();
   const merged = getMergedUsers(store);
-  const allCards = [...STARTER_CARDS, ...store.customCards];
+  const allCards = getCatalogCards(store);
   void allCards;
   const users = Object.values(store.users);
   return buildAdminHomeRich({
@@ -1857,7 +1863,7 @@ async function handleAdminTextPrompt(
         if (!target) {
           return { ok: false as const, error: `Не нашёл игрока «${cardMatch[1]}» в базе бота.` };
         }
-        const allCards = [...STARTER_CARDS, ...store.customCards];
+        const allCards = getCatalogCards(store);
         const matchedCard = findBestCardByQuery(allCards, cardQuery);
         if (!matchedCard) {
           return { ok: false as const, error: `Карта «${cardMatch[2].trim()}» не найдена.` };
@@ -1893,7 +1899,7 @@ async function handleAdminTextPrompt(
       return true;
     }
 
-    const m = /^(@?[a-zA-Z0-9_]{3,64})\s+(\d+)(?:\s+(stars?|зв(?:ёзд|езд|ёзды|\.)?))?$/i.exec(trimmed);
+    const m = /^(@?[a-zA-Z0-9_]{1,64})\s+([+-=]?\d+)(?:\s+(stars?|зв(?:ёзд|езд|ёзды|\.)?))?$/i.exec(trimmed);
     if (!m) {
       await sendRichOrFallback(
         token,
@@ -1901,14 +1907,27 @@ async function handleAdminTextPrompt(
         buildNoticeRich({
           title: '💰 Выдача валюты или карты',
           body:
-            'Формат:\n• @username 1000 — кредиты\n• @username 10 зв — звёзды\n• @username карта Богатый бак NFT — выдать карту\nЛибо напиши «отмена».',
+            'Формат:\n' +
+            '• @username 50000 — выдать кредиты (до 10 000 000)\n' +
+            '• @username -1000 — списать кредиты\n' +
+            '• @username =25000 — установить точный баланс\n' +
+            '• @username 10 зв — выдать звёзды\n' +
+            '• @username карта Богатый бак NFT — выдать карту\n' +
+            'Либо напиши «отмена».',
           buttons: [btn('🔙 Админка', { cb: 'adm:home' })],
         })
       );
       return true;
     }
     const targetRef = m[1].replace(/^@/, '').toLowerCase();
-    const amount = Math.max(1, Math.min(10_000_000, Number(m[2])));
+    const rawAmountToken = m[2];
+    const mode: 'add' | 'subtract' | 'set' = rawAmountToken.startsWith('-')
+      ? 'subtract'
+      : rawAmountToken.startsWith('=')
+      ? 'set'
+      : 'add';
+    const numericVal = Math.abs(Number(rawAmountToken.replace(/^[+-=]/, '')));
+    const amount = Math.max(mode === 'set' ? 0 : 1, Math.min(10_000_000, numericVal));
     const isStars = Boolean(m[3]);
     const res = await mutateStore((store) => {
       const target =
@@ -1916,9 +1935,16 @@ async function handleAdminTextPrompt(
         Object.values(store.users).find((u) => u.username?.toLowerCase() === targetRef);
       if (!target) return null;
       if (isStars) {
-        target.starsCurrency = Math.max(0, (target.starsCurrency ?? 0) + amount);
+        const cur = target.starsCurrency ?? 0;
+        target.starsCurrency =
+          mode === 'set' ? amount : mode === 'subtract' ? Math.max(0, cur - amount) : cur + amount;
       } else {
-        target.credits = Math.max(0, target.credits + amount);
+        target.credits =
+          mode === 'set'
+            ? amount
+            : mode === 'subtract'
+            ? Math.max(0, target.credits - amount)
+            : target.credits + amount;
       }
       store.users[target.telegramId] = target;
       return target;
@@ -1936,12 +1962,15 @@ async function handleAdminTextPrompt(
       );
       return true;
     }
+    const formattedDelta = isStars ? fmtStars(amount) : fmtCredits(amount);
+    const actionLabel =
+      mode === 'set' ? `Установлен баланс: ${formattedDelta}` : mode === 'subtract' ? `Списано: -${formattedDelta}` : `Начислено: +${formattedDelta}`;
     await sendRichOrFallback(
       token,
       chatId,
       buildNoticeRich({
-        title: '✅ Выдано!',
-        body: `Игрок: ${fmtUserLabel(res)}\nНачислено: +${isStars ? fmtStars(amount) : fmtCredits(amount)}\nНовый баланс: ${fmtCredits(res.credits)} · ${fmtStars(res.starsCurrency ?? 0)}`,
+        title: '✅ Баланс обновлён!',
+        body: `Игрок: ${fmtUserLabel(res)}\n${actionLabel}\nНовый баланс: ${fmtCredits(res.credits)} · ${fmtStars(res.starsCurrency ?? 0)}`,
         buttons: [btn('💰 Выдать ещё', { cb: 'adm:grant' }), btn('🔙 Админка', { cb: 'adm:home' })],
       })
     );
@@ -1973,7 +2002,7 @@ async function handleAdminTextPrompt(
         : 'credits';
     const createdBy = identity.username ? `@${identity.username}` : identity.firstName || 'admin';
     const outcome = await mutateStore((store) => {
-      const allCards = [...STARTER_CARDS, ...store.customCards];
+      const allCards = getCatalogCards(store);
       let creditsAmount: number | undefined;
       let starsAmount: number | undefined;
       let cardId: string | undefined;
@@ -2180,7 +2209,7 @@ async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: st
         return {
           user,
           isNewStart,
-          allCards: [...STARTER_CARDS, ...store.customCards],
+          allCards: getCatalogCards(store),
           resetEpoch: store.resetEpoch,
           isAdmin: isBotAdminIdentity(identity, user),
         };
@@ -2206,7 +2235,7 @@ async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: st
     if (firstWord === '/balance' || firstWord === '/profile' || lowerText === 'баланс' || lowerText === 'профиль') {
       const snapshot = await readStore();
       const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
-      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      const allCards = getCatalogCards(snapshot);
       const lb = buildLeaderboard(getMergedUsers(snapshot), allCards, 'rating', Math.max(Object.keys(snapshot.users).length, 10));
       const pos = lb.find((e) => e.telegramId === identity.telegramId)?.rank;
       await sendRichOrFallback(
@@ -2241,7 +2270,7 @@ async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: st
       const argPart = lowerText.split(/\s+/).slice(1).join(' ');
       const metric = normalizeLeaderboardMetric(argPart);
       const snapshot = await readStore();
-      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      const allCards = getCatalogCards(snapshot);
       await sendRichOrFallback(
         token,
         chatId,
@@ -2354,7 +2383,7 @@ async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: st
           const waitSec = Math.max(0.1, (FARM_COOLDOWN_MS - (now - safeLastCmd)) / 1000).toFixed(1);
           return { cooldown: waitSec };
         }
-        const allCards = [...STARTER_CARDS, ...store.customCards];
+        const allCards = getCatalogCards(store);
         const accrued = collectFarm(store, user, allCards, now);
         const nextUser: BotUserRecord = {
           ...accrued.updatedUser,
@@ -2406,7 +2435,7 @@ async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: st
     ) {
       const snapshot = await readStore();
       const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
-      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      const allCards = getCatalogCards(snapshot);
       await sendRichOrFallback(
         token,
         chatId,
@@ -2423,7 +2452,7 @@ async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: st
     ) {
       const snapshot = await readStore();
       const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
-      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      const allCards = getCatalogCards(snapshot);
       await sendShopScreen(token, chatId, user, allCards, undefined, {
         replyToMessageId: isGroup ? msg.message_id : undefined,
       });
@@ -2434,7 +2463,7 @@ async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: st
     if (firstWord === '/market' || (!isSlashCmd && lowerText.includes('рынок'))) {
       const snapshot = await readStore();
       const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
-      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      const allCards = getCatalogCards(snapshot);
       await sendRichOrFallback(
         token,
         chatId,
@@ -2458,7 +2487,7 @@ async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: st
     ) {
       const snapshot = await readStore();
       const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
-      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      const allCards = getCatalogCards(snapshot);
       const buckets = filterTradesForPlayer(snapshot.tradeOffers, `tg:${identity.telegramId}`);
       await sendRichOrFallback(
         token,
@@ -2509,7 +2538,7 @@ async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: st
         .replace(/^(?:поиск карты|найти карту|кто владеет)\s*/i, '')
         .trim();
       const snapshot = await readStore();
-      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      const allCards = getCatalogCards(snapshot);
       const groups = holdersQuery
         ? searchCardHolders({
             users: Object.values(snapshot.users),
@@ -2533,7 +2562,7 @@ async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: st
       const existing = store.users[identity.telegramId]
         ? hydrateUserWithTwentyOne(store, identity.telegramId, identity)
         : undefined;
-      const allCards = [...STARTER_CARDS, ...store.customCards];
+      const allCards = getCatalogCards(store);
       const outcome = processBotTextMessage({
         existingUser: existing,
         identity,
@@ -2642,7 +2671,7 @@ async function processGuestMessage(msg: TelegramApiMessage, token: string): Prom
     const arg = lower.split(/\s+/).slice(1).join(' ');
     const metric = normalizeLeaderboardMetric(arg);
     const snapshot = await readStore();
-    const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+    const allCards = getCatalogCards(snapshot);
     rich = buildLeaderboardRich({
       users: getMergedUsers(snapshot),
       allCards,
@@ -2652,7 +2681,7 @@ async function processGuestMessage(msg: TelegramApiMessage, token: string): Prom
   } else if (lower === 'профиль' || lower === 'profile' || lower === 'баланс' || lower === 'balance') {
     const snapshot = await readStore();
     const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
-    const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+    const allCards = getCatalogCards(snapshot);
     const lb = buildLeaderboard(getMergedUsers(snapshot), allCards, 'rating', Math.max(Object.keys(snapshot.users).length, 10));
     const pos = lb.find((e) => e.telegramId === identity.telegramId)?.rank;
     rich = buildProfileRich({
@@ -2667,12 +2696,12 @@ async function processGuestMessage(msg: TelegramApiMessage, token: string): Prom
   } else if (lower === 'карты' || lower === 'cards' || lower === 'альбом') {
     const snapshot = await readStore();
     const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
-    const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+    const allCards = getCatalogCards(snapshot);
     rich = buildCardListRich({ user, allCards, page: 0 });
   } else if (lower === 'рынок' || lower === 'market') {
     const snapshot = await readStore();
     const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
-    const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+    const allCards = getCatalogCards(snapshot);
     rich = buildMarketRich({
       user,
       allCards,
@@ -2683,7 +2712,7 @@ async function processGuestMessage(msg: TelegramApiMessage, token: string): Prom
   } else if (lower === 'фарм' || lower === 'farm') {
     const outcome = await mutateStore((store) => {
       const user = hydrateUserWithTwentyOne(store, identity.telegramId, identity);
-      const allCards = [...STARTER_CARDS, ...store.customCards];
+      const allCards = getCatalogCards(store);
       const accrued = collectFarm(store, user, allCards, Date.now());
       const nextUser: BotUserRecord = { ...accrued.updatedUser, lastActiveAt: Date.now(), lastCommand: 'guest:farm' };
       store.users[identity.telegramId] = nextUser;
@@ -2732,7 +2761,7 @@ async function processGuestMessage(msg: TelegramApiMessage, token: string): Prom
       .replace(/^(?:кто(?:\s+владеет)?|holders|найти(?:\s+карту)?|поиск(?:\s+карты)?)\s+/i, '')
       .trim();
     const snapshot = await readStore();
-    const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+    const allCards = getCatalogCards(snapshot);
     const groups = searchCardHolders({
       users: Object.values(snapshot.users),
       allCards,
@@ -2745,7 +2774,7 @@ async function processGuestMessage(msg: TelegramApiMessage, token: string): Prom
     // Card search by name or query
     const queryClean = lower.replace(/^(?:карта|card)\s+/i, '').trim();
     const snapshot = await readStore();
-    const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+    const allCards = getCatalogCards(snapshot);
     const match =
       allCards.find((c) => c.name.trim().toLowerCase() === queryClean) ??
       allCards.find((c) => c.name.toLowerCase().includes(queryClean));
@@ -2800,7 +2829,7 @@ async function handleInlineQuery(iq: TelegramApiInlineQuery, token: string): Pro
   const q = rawQuery.toLowerCase();
 
   const snapshot = await readStore();
-  const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+  const allCards = getCatalogCards(snapshot);
   const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
   const mergedUsers = getMergedUsers(snapshot);
   const publicAppUrl = getPublicAppUrl();
@@ -3195,7 +3224,7 @@ async function processIncomingCallbackQuery(
       await ack();
       const snapshot = await readStore();
       const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
-      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      const allCards = getCatalogCards(snapshot);
       await render(
         buildHomeMenuRich({
           user,
@@ -3215,7 +3244,7 @@ async function processIncomingCallbackQuery(
       await ack();
       const snapshot = await readStore();
       const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
-      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      const allCards = getCatalogCards(snapshot);
       const merged = getMergedUsers(snapshot);
       const lb = buildLeaderboard(merged, allCards, 'rating', Math.max(merged.length, 10));
       const pos = lb.find((e) => e.telegramId === identity.telegramId)?.rank;
@@ -3239,7 +3268,7 @@ async function processIncomingCallbackQuery(
       const page = Number(data.slice('nav:cards:'.length)) || 0;
       const snapshot = await readStore();
       const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
-      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      const allCards = getCatalogCards(snapshot);
       await render(buildCardListRich({ user, allCards, page }), { preferEdit: true });
       return;
     }
@@ -3248,7 +3277,7 @@ async function processIncomingCallbackQuery(
       await ack();
       const snapshot = await readStore();
       const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
-      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      const allCards = getCatalogCards(snapshot);
       if (!chatId) {
         const selected = getShopSelectedCard(allCards);
         await render(
@@ -3267,7 +3296,7 @@ async function processIncomingCallbackQuery(
       const cardId = data.slice('shop_view:'.length).trim();
       const snapshot = await readStore();
       const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
-      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      const allCards = getCatalogCards(snapshot);
       const selected = getShopSelectedCard(allCards, cardId);
       await ack(selected ? `Выбрано: ${selected.name}` : undefined);
       if (!chatId) {
@@ -3289,7 +3318,7 @@ async function processIncomingCallbackQuery(
       const page = Number(data.slice('nav:market:'.length)) || 0;
       const snapshot = await readStore();
       const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
-      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      const allCards = getCatalogCards(snapshot);
       await render(
         buildMarketRich({
           user,
@@ -3307,7 +3336,7 @@ async function processIncomingCallbackQuery(
       await ack();
       const snapshot = await readStore();
       const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
-      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      const allCards = getCatalogCards(snapshot);
       const eligible = allCards.filter((c) => c.stars >= 4 && (user.ownedCounts[c.id] ?? 0) > 0);
       const body =
         eligible.length === 0
@@ -3398,7 +3427,7 @@ async function processIncomingCallbackQuery(
         if (now - safeLastCmd < FARM_COOLDOWN_MS) {
           return { cooldown: Math.max(0.1, (FARM_COOLDOWN_MS - (now - safeLastCmd)) / 1000).toFixed(1) };
         }
-        const allCards = [...STARTER_CARDS, ...store.customCards];
+        const allCards = getCatalogCards(store);
         const accrued = collectFarm(store, user, allCards, now);
         const nextUser: BotUserRecord = {
           ...accrued.updatedUser,
@@ -3479,7 +3508,7 @@ async function processIncomingCallbackQuery(
       await ack();
       const metric = normalizeLeaderboardMetric(data.slice('top:'.length));
       const snapshot = await readStore();
-      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      const allCards = getCatalogCards(snapshot);
       await render(
         buildLeaderboardRich({
           users: getMergedUsers(snapshot),
@@ -3497,7 +3526,7 @@ async function processIncomingCallbackQuery(
       await ack();
       const cardId = data.slice('inspect:'.length).trim();
       const store = await readStore();
-      const allCards = [...STARTER_CARDS, ...store.customCards];
+      const allCards = getCatalogCards(store);
       const card = allCards.find((c) => c.id === cardId);
       if (!card) {
         await render(buildNoticeRich({ title: '❌ Карта не найдена', body: 'Карта была удалена.' }));
@@ -3529,7 +3558,7 @@ async function processIncomingCallbackQuery(
       await ack();
       const cardId = data.slice('holders:'.length).trim();
       const store = await readStore();
-      const allCards = [...STARTER_CARDS, ...store.customCards];
+      const allCards = getCatalogCards(store);
       const card = allCards.find((c) => c.id === cardId);
       if (!card) {
         await render(buildNoticeRich({ title: '❌ Карта не найдена', body: 'Карта была удалена.' }));
@@ -3563,7 +3592,7 @@ async function processIncomingCallbackQuery(
         const existing = store.users[identity.telegramId]
           ? hydrateUserWithTwentyOne(store, identity.telegramId, identity)
           : undefined;
-        const allCards = [...STARTER_CARDS, ...store.customCards];
+        const allCards = getCatalogCards(store);
         const outcome = processBotShopPurchase({
           existingUser: existing,
           identity,
@@ -3598,7 +3627,7 @@ async function processIncomingCallbackQuery(
         }
         const sellerTgId = listing.sellerId.startsWith('tg:') ? listing.sellerId.slice(3) : undefined;
         const seller = sellerTgId ? store.users[sellerTgId] : undefined;
-        const allCards = [...STARTER_CARDS, ...store.customCards];
+        const allCards = getCatalogCards(store);
         const outcome = processBotMarketPurchase({ buyer, seller, listing, allCards });
         store.users[identity.telegramId] = outcome.buyer;
         if (outcome.ok) {
@@ -3647,7 +3676,7 @@ async function processIncomingCallbackQuery(
     if (data.startsWith('market_cancel:')) {
       const listingId = data.slice('market_cancel:'.length).trim();
       const resCancel = await mutateStore((store) => {
-        const allCards = [...STARTER_CARDS, ...store.customCards];
+        const allCards = getCatalogCards(store);
         const requester = checkpointBotUserIncome(
           hydrateUserWithTwentyOne(store, identity.telegramId, identity),
           allCards,
@@ -3682,7 +3711,7 @@ async function processIncomingCallbackQuery(
       await ack();
       const snapshot = await readStore();
       const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
-      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      const allCards = getCatalogCards(snapshot);
       const buckets = filterTradesForPlayer(snapshot.tradeOffers, `tg:${identity.telegramId}`);
       await render(
         buildTradesRich({
@@ -3733,7 +3762,7 @@ async function processIncomingCallbackQuery(
 
       const trade = tx.res.trade;
       const storeNow = await readStore();
-      const allCards = [...STARTER_CARDS, ...storeNow.customCards];
+      const allCards = getCatalogCards(storeNow);
       if (tx.action === 'acc') {
         await ack('Трейд выполнен!');
         await render(
@@ -3817,7 +3846,7 @@ async function processIncomingCallbackQuery(
       if (data.startsWith('adm:users:')) {
         await ack();
         const page = Number(data.slice('adm:users:'.length)) || 0;
-        const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+        const allCards = getCatalogCards(snapshot);
         await render(buildAdminUsersRich({ users: getMergedUsers(snapshot).filter((u) => !u.telegramId.startsWith('web:')), allCards, page }), {
           preferEdit: true,
         });
@@ -3828,7 +3857,7 @@ async function processIncomingCallbackQuery(
         const parts = data.split(':');
         const isStars = parts[1] === 'gs';
         const targetId = parts[2];
-        const amount = Math.max(1, Math.min(100000, Number(parts[3]) || 0));
+        const amount = Math.max(1, Math.min(10_000_000, Number(parts[3]) || 0));
         const updated = await mutateStore((store) => {
           const target = store.users[targetId];
           if (!target) return null;
@@ -3839,7 +3868,7 @@ async function processIncomingCallbackQuery(
         });
         await ack(updated ? `+${amount} ${isStars ? 'зв.' : 'кр.'} → ${fmtUserLabel(updated)}` : 'Игрок не найден', !updated);
         const fresh = await readStore();
-        const allCards = [...STARTER_CARDS, ...fresh.customCards];
+        const allCards = getCatalogCards(fresh);
         await render(buildAdminUsersRich({ users: getMergedUsers(fresh).filter((u) => !u.telegramId.startsWith('web:')), allCards, page: 0 }), {
           preferEdit: true,
         });
@@ -3854,7 +3883,9 @@ async function processIncomingCallbackQuery(
             title: '💰 Выдача валюты или карты',
             body:
               'Отправь сообщение в формате:\n' +
-              '• @username 1000 — выдать кредиты\n' +
+              '• @username 50000 — выдать кредиты (любая сумма)\n' +
+              '• @username -1000 — списать кредиты\n' +
+              '• @username =25000 — установить точный баланс\n' +
               '• @username 10 зв — выдать звёзды\n' +
               '• @username карта Богатый бак NFT — выдать карту (NFT получает #номер)\n' +
               '• 123456789 500 — по Telegram ID\n\n' +
@@ -4078,7 +4109,7 @@ async function createServer() {
   app.get('/api/card-photo/:cardId.jpg', async (req, res) => {
     const cardId = String(req.params.cardId || '').trim();
     const store = await readStore();
-    const allCards = [...STARTER_CARDS, ...store.customCards];
+    const allCards = getCatalogCards(store);
     const card = allCards.find((c) => c.id === cardId);
     if (!card) {
       res.status(404).end();
@@ -4206,7 +4237,7 @@ async function createServer() {
         });
         store = await readStore();
       }
-      const allCards = [...STARTER_CARDS, ...store.customCards];
+      const allCards = getCatalogCards(store);
       const existing = hydrateUserWithTwentyOne(store, auth.tgUser.id, tgIdentity);
       const incomePerSecond = calculateTotalIncomePerSecond(allCards, existing.ownedCounts);
       const displayName = existing.username ? `@${existing.username}` : existing.firstName;
@@ -4279,7 +4310,7 @@ async function createServer() {
         if (reward === null) error = 'Квест ещё не выполнен или награда уже получена.';
         else message = `Получено ${reward} кр.`;
       } else if (action === 'exchange') {
-        const catalog = [...STARTER_CARDS, ...store.customCards];
+        const catalog = getCatalogCards(store);
         const cardId = body?.cardId ?? '';
         const updated = exchangeDuplicates(user, catalog, getListedCardIds(store, tgUser.id), cardId, now, store.resetEpoch);
         if (!updated) {
@@ -4360,7 +4391,7 @@ async function createServer() {
         };
       }
 
-      const allCards = [...STARTER_CARDS, ...store.customCards];
+      const allCards = getCatalogCards(store);
       let grantedSerial: number | undefined;
       let grantedCard: CardDefinition | undefined;
 
@@ -4490,17 +4521,21 @@ async function createServer() {
     res.json(result);
   });
 
-  // Shared custom cards API (syncs browser-uploaded cards with Telegram bot)
+  // Shared custom cards & drop overrides API (syncs browser with server/Telegram bot)
   app.get('/api/cards', async (_req, res) => {
     const store = await readStore();
-    res.json({ customCards: store.customCards, resetEpoch: store.resetEpoch ?? 0 });
+    res.json({
+      customCards: store.customCards,
+      cardDropOverrides: store.cardDropOverrides ?? {},
+      resetEpoch: store.resetEpoch ?? 0,
+    });
   });
 
   // Public Leaderboard API (credits | income | cards | rating)
   app.get('/api/leaderboard', async (req, res) => {
     const metric = normalizeLeaderboardMetric(req.query.metric);
     const store = await readStore();
-    const allCards = [...STARTER_CARDS, ...store.customCards];
+    const allCards = getCatalogCards(store);
     const mergedUsers = getMergedUsers(store);
 
     if (metric === 'rating') {
@@ -4536,7 +4571,7 @@ async function createServer() {
     const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     const cardId = typeof req.query.cardId === 'string' ? req.query.cardId.trim() : '';
     const store = await readStore();
-    const allCards = [...STARTER_CARDS, ...store.customCards];
+    const allCards = getCatalogCards(store);
     const webUsers: BotUserRecord[] = Object.values(store.webWallets ?? {})
       .filter((w) => Object.values(w.ownedCounts ?? {}).some((qty) => qty > 0))
       .map((w) => ({
@@ -4721,7 +4756,7 @@ async function createServer() {
       const player = resolveTwentyOnePlayer(req, rawPlayerId, rawName, store.users);
       if (!player) return null;
 
-      const allCards = [...STARTER_CARDS, ...store.customCards];
+      const allCards = getCatalogCards(store);
       const cardMap = new Map(allCards.map((c) => [c.id, c]));
       const deckCardIds = buildShuffledDeckIds(allCards);
 
@@ -4811,7 +4846,7 @@ async function createServer() {
         return { error: 'Нет активной партии. Начни новую раздачу.', status: 409 as const };
       }
 
-      const allCards = [...STARTER_CARDS, ...store.customCards];
+      const allCards = getCatalogCards(store);
       const cardMap = new Map(allCards.map((c) => [c.id, c]));
       const nextCardId = drawNextCardId(match.deckCardIds, allCards);
       match.playerHand.push(nextCardId);
@@ -4861,7 +4896,7 @@ async function createServer() {
         return { error: 'Нет активной партии. Начни новую раздачу.', status: 409 as const };
       }
 
-      const allCards = [...STARTER_CARDS, ...store.customCards];
+      const allCards = getCatalogCards(store);
       const cardMap = new Map(allCards.map((c) => [c.id, c]));
       const pCards = match.playerHand
         .map((id) => cardMap.get(id))
@@ -5126,7 +5161,7 @@ async function createServer() {
       const existing = store.users[identity.telegramId]
         ? hydrateUserWithTwentyOne(store, identity.telegramId, identity)
         : undefined;
-      const allCards = [...STARTER_CARDS, ...store.customCards];
+      const allCards = getCatalogCards(store);
       const result = processBotShopPurchase({
         existingUser: existing,
         identity,
@@ -5271,7 +5306,7 @@ async function createServer() {
       });
 
       if (room.players.length >= room.maxPlayers) {
-        const allCards = [...STARTER_CARDS, ...store.customCards];
+        const allCards = getCatalogCards(store);
         finishPackBattleRoom(store, room, allCards, now);
       }
 
@@ -5307,7 +5342,7 @@ async function createServer() {
         return { error: 'Для старта нужно минимум 2 игрока.', status: 409 as const };
       }
 
-      const allCards = [...STARTER_CARDS, ...store.customCards];
+      const allCards = getCatalogCards(store);
       finishPackBattleRoom(store, room, allCards, now);
       return { room };
     });
@@ -5473,7 +5508,7 @@ async function createServer() {
     const cardId = typeof req.body?.cardId === 'string' ? req.body.cardId.trim() : '';
     const count = Math.max(1, Math.min(5, Math.floor(Number(req.body?.count) || 1)));
     const storeNow = await readStore();
-    const allCards = [...STARTER_CARDS, ...storeNow.customCards];
+    const allCards = getCatalogCards(storeNow);
     const card = allCards.find((c) => c.id === cardId);
 
     if (!card || (typeof card.maxSupply !== 'number' && !card.isNft)) {
@@ -5560,7 +5595,7 @@ async function createServer() {
     }
 
     const result = await mutateStore((store) => {
-      const allCards = [...STARTER_CARDS, ...store.customCards];
+      const allCards = getCatalogCards(store);
       const card = allCards.find((c) => c.id === cardId);
 
       let ownedCountForCheck = 1;
@@ -5685,7 +5720,7 @@ async function createServer() {
         return { ok: false as const, status: 400, error: 'Нельзя купить собственный лот.' };
       }
 
-      const allCards = [...STARTER_CARDS, ...store.customCards];
+      const allCards = getCatalogCards(store);
       if (tgUser) {
         const buyerRecord = store.users[tgUser.id] ?? createNewBotUser({
           telegramId: tgUser.id,
@@ -5801,7 +5836,7 @@ async function createServer() {
       if (tgUser) {
         const owner = store.users[tgUser.id];
         if (owner) {
-          const allCards = [...STARTER_CARDS, ...store.customCards];
+          const allCards = getCatalogCards(store);
           const cp = checkpointBotUserIncome(owner, allCards, Date.now(), store.resetEpoch);
           Object.assign(owner, cp);
           owner.ownedCounts[listing.cardId] = (owner.ownedCounts[listing.cardId] ?? 0) + 1;
@@ -5843,7 +5878,7 @@ async function createServer() {
     const rawPlayerId = typeof req.query.playerId === 'string' ? req.query.playerId : '';
     const store = await readStore();
     const caller = resolveTwentyOnePlayer(req, rawPlayerId, '', store.users);
-    const allCards = [...STARTER_CARDS, ...store.customCards];
+    const allCards = getCatalogCards(store);
     const players = buildTradePlayerDirectory({
       users: store.users,
       webWallets: store.webWallets,
@@ -5901,7 +5936,7 @@ async function createServer() {
         };
       }
 
-      const allCards = [...STARTER_CARDS, ...store.customCards];
+      const allCards = getCatalogCards(store);
       if (caller.tgId && !store.users[caller.tgId]) {
         const rawInit = String(req.headers['x-telegram-init-data'] || '').trim();
         const verifiedTg = rawInit ? verifyTelegramInitData(rawInit, getBotToken()) : null;
@@ -6113,7 +6148,7 @@ async function createServer() {
     }
 
     const store = await readStore();
-    const allCards = [...STARTER_CARDS, ...store.customCards];
+    const allCards = getCatalogCards(store);
     const rawUsers = Object.values(store.users).sort((a, b) => b.lastActiveAt - a.lastActiveAt);
 
     const users = rawUsers.map((u) => {
@@ -6147,6 +6182,8 @@ async function createServer() {
       summary,
       users,
       customCards: store.customCards,
+      cardDropOverrides: store.cardDropOverrides ?? {},
+      limitedMinted: store.limitedMinted ?? {},
       promoCodes: [...store.promoCodes].sort((a, b) => b.createdAt - a.createdAt),
     });
   });
@@ -6162,13 +6199,22 @@ async function createServer() {
     const telegramId = String(req.params.telegramId || '').trim();
     const amount = Number(req.body?.amount);
     const currency = req.body?.currency === 'stars' ? 'stars' : 'credits';
+    const mode: 'add' | 'subtract' | 'set' =
+      req.body?.mode === 'subtract'
+        ? 'subtract'
+        : req.body?.mode === 'set'
+        ? 'set'
+        : 'add';
 
     if (!/^\d{1,20}$/.test(telegramId)) {
       res.status(400).json({ error: 'Некорректный Telegram ID' });
       return;
     }
-    if (!Number.isInteger(amount) || amount < 1 || amount > 100000) {
-      res.status(400).json({ error: 'Сумма должна быть целым числом от 1 до 100000' });
+    const minAmount = mode === 'set' ? 0 : 1;
+    if (!Number.isInteger(amount) || amount < minAmount || amount > 10_000_000) {
+      res.status(400).json({
+        error: `Сумма должна быть целым числом от ${minAmount} до 10 000 000`,
+      });
       return;
     }
 
@@ -6176,10 +6222,18 @@ async function createServer() {
       const target = store.users[telegramId];
       if (!target) return null;
       if (currency === 'stars') {
-        target.starsCurrency = Math.max(0, (target.starsCurrency ?? 0) + amount);
+        const cur = target.starsCurrency ?? 0;
+        target.starsCurrency =
+          mode === 'set' ? amount : mode === 'subtract' ? Math.max(0, cur - amount) : cur + amount;
       } else {
-        target.credits = Math.max(0, target.credits + amount);
+        target.credits =
+          mode === 'set'
+            ? amount
+            : mode === 'subtract'
+            ? Math.max(0, target.credits - amount)
+            : target.credits + amount;
       }
+      store.users[telegramId] = target;
       return target;
     });
 
@@ -6188,7 +6242,7 @@ async function createServer() {
       return;
     }
 
-    res.json({ user: updated, currency, grantedAmount: amount });
+    res.json({ user: updated, currency, mode, grantedAmount: amount });
   });
 
   // Admin Action: grant a specific card (automatically assigns sequential serial # for NFT / limited cards)
@@ -6226,6 +6280,164 @@ async function createServer() {
     });
   });
 
+  // Admin Action: configure drop restrictions for any card (forbid drop, maxSupply limit, custom weight)
+  app.post('/api/admin/cards/:cardId/drop-settings', async (req, res) => {
+    const { auth } = await isAdminRequest(req);
+    if (!auth.isAdmin) {
+      res.status(403).json({ error: 'Доступ запрещён.' });
+      return;
+    }
+
+    const cardId = String(req.params.cardId || '').trim();
+    if (!cardId || !/^[a-zA-Z0-9_-]{2,64}$/.test(cardId)) {
+      res.status(400).json({ error: 'Некорректный ID карточки.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const wantsReset = body.reset === true;
+
+    const outcome = await mutateStore((store) => {
+      const baseCatalog = [...STARTER_CARDS, ...store.customCards];
+      const baseCard = baseCatalog.find((c) => c.id === cardId);
+      if (!baseCard) {
+        return { ok: false as const, status: 404, error: 'Карточка не найдена.' };
+      }
+
+      const nextOverrides: Record<string, CardDropOverride> = {
+        ...(store.cardDropOverrides ?? {}),
+      };
+
+      if (wantsReset) {
+        delete nextOverrides[cardId];
+      } else {
+        const nextOv: CardDropOverride = { ...(nextOverrides[cardId] ?? {}) };
+
+        if ('isHiddenInGacha' in body) {
+          if (body.isHiddenInGacha === null) {
+            delete nextOv.isHiddenInGacha;
+          } else if (typeof body.isHiddenInGacha === 'boolean') {
+            nextOv.isHiddenInGacha = body.isHiddenInGacha;
+          } else {
+            return { ok: false as const, status: 400, error: 'Некорректный флаг запрета выпадения.' };
+          }
+        }
+
+        if ('maxSupply' in body) {
+          if (body.maxSupply === null || body.maxSupply === '') {
+            nextOv.maxSupply = typeof baseCard.maxSupply === 'number' ? null : undefined;
+            if (nextOv.maxSupply === undefined) delete nextOv.maxSupply;
+          } else {
+            const parsedMax = Number(body.maxSupply);
+            if (!Number.isInteger(parsedMax) || parsedMax < 1 || parsedMax > 10000) {
+              return {
+                ok: false as const,
+                status: 400,
+                error: 'Лимит тиража должен быть целым числом от 1 до 10 000.',
+              };
+            }
+            nextOv.maxSupply = parsedMax;
+          }
+        }
+
+        if ('dropWeightOverride' in body) {
+          if (body.dropWeightOverride === null || body.dropWeightOverride === '') {
+            nextOv.dropWeightOverride =
+              typeof baseCard.dropWeightOverride === 'number' ? null : undefined;
+            if (nextOv.dropWeightOverride === undefined) delete nextOv.dropWeightOverride;
+          } else {
+            const parsedWeight = Number(body.dropWeightOverride);
+            if (!Number.isFinite(parsedWeight) || parsedWeight <= 0 || parsedWeight > 10000) {
+              return {
+                ok: false as const,
+                status: 400,
+                error: 'Вес шанса выпадения должен быть числом от 0.0001 до 10 000.',
+              };
+            }
+            nextOv.dropWeightOverride = Math.round(parsedWeight * 10000) / 10000;
+          }
+        }
+
+        if (Object.keys(nextOv).length === 0) {
+          delete nextOverrides[cardId];
+        } else {
+          nextOverrides[cardId] = nextOv;
+        }
+      }
+
+      const resultingCatalog = applyCardDropOverrides(baseCatalog, nextOverrides);
+      const hasPullableCard = resultingCatalog.some(
+        (c) => !c.isHiddenInGacha && !isCardSoldOut(c, store.limitedMinted)
+      );
+      if (!hasPullableCard) {
+        return {
+          ok: false as const,
+          status: 400,
+          error: 'Нельзя ограничить все карты — в паках должна оставаться хотя бы 1 доступная карта.',
+        };
+      }
+
+      store.cardDropOverrides = nextOverrides;
+      const updatedCard = resultingCatalog.find((c) => c.id === cardId)!;
+      return {
+        ok: true as const,
+        card: updatedCard,
+        cardDropOverrides: nextOverrides,
+        limitedMinted: store.limitedMinted ?? {},
+      };
+    });
+
+    if (!outcome.ok) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      card: outcome.card,
+      cardDropOverrides: outcome.cardDropOverrides,
+      limitedMinted: outcome.limitedMinted,
+    });
+  });
+
+  app.delete('/api/admin/cards/:cardId/drop-settings', async (req, res) => {
+    const { auth } = await isAdminRequest(req);
+    if (!auth.isAdmin) {
+      res.status(403).json({ error: 'Доступ запрещён.' });
+      return;
+    }
+
+    const cardId = String(req.params.cardId || '').trim();
+    const outcome = await mutateStore((store) => {
+      const baseCatalog = [...STARTER_CARDS, ...store.customCards];
+      if (!baseCatalog.some((c) => c.id === cardId)) {
+        return { ok: false as const, status: 404, error: 'Карточка не найдена.' };
+      }
+      const nextOverrides = { ...(store.cardDropOverrides ?? {}) };
+      delete nextOverrides[cardId];
+      const resultingCatalog = applyCardDropOverrides(baseCatalog, nextOverrides);
+      if (!resultingCatalog.some((c) => !c.isHiddenInGacha && !isCardSoldOut(c, store.limitedMinted))) {
+        return {
+          ok: false as const,
+          status: 400,
+          error: 'Нельзя сбросить ограничение: в паках не останется доступных карт.',
+        };
+      }
+      store.cardDropOverrides = nextOverrides;
+      return {
+        ok: true as const,
+        card: resultingCatalog.find((c) => c.id === cardId)!,
+        cardDropOverrides: nextOverrides,
+      };
+    });
+
+    if (!outcome.ok) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+    res.json({ ok: true, card: outcome.card, cardDropOverrides: outcome.cardDropOverrides });
+  });
+
   // Admin Action: full progress wipe (preserves lastUpdateId so old Telegram updates never replay)
   app.post('/api/admin/reset', async (req, res) => {
     const { auth } = await isAdminRequest(req);
@@ -6238,6 +6450,7 @@ async function createServer() {
     await mutateStore((store) => {
       store.users = {};
       store.customCards = [];
+      store.cardDropOverrides = {};
       store.limitedMinted = {};
       store.marketListings = [];
       store.tradeOffers = [];
@@ -6329,7 +6542,7 @@ async function createServer() {
       : 'admin';
 
     const result = await mutateStore((store) => {
-      const allCards = [...STARTER_CARDS, ...store.customCards];
+      const allCards = getCatalogCards(store);
       const validation = validateNewPromoInput({
         code: rawCode,
         rewardType,

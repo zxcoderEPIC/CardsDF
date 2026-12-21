@@ -1,10 +1,45 @@
 import type {
   CardDefinition,
+  CardDropOverride,
   CardFrameMode,
   PullBatchResult,
   PullOutcomeItem,
   StarRarity,
 } from '../types/gacha';
+
+export function applyCardDropOverrides(
+  cards: CardDefinition[],
+  overrides?: Record<string, CardDropOverride>
+): CardDefinition[] {
+  if (!overrides || Object.keys(overrides).length === 0) return cards;
+  return cards.map((card) => {
+    const ov = overrides[card.id];
+    if (!ov) return card;
+    const next: CardDefinition = { ...card };
+    if (typeof ov.isHiddenInGacha === 'boolean') {
+      next.isHiddenInGacha = ov.isHiddenInGacha;
+    }
+    if (ov.maxSupply === null) {
+      delete next.maxSupply;
+    } else if (
+      typeof ov.maxSupply === 'number' &&
+      Number.isFinite(ov.maxSupply) &&
+      ov.maxSupply >= 1
+    ) {
+      next.maxSupply = Math.floor(ov.maxSupply);
+    }
+    if (ov.dropWeightOverride === null) {
+      delete next.dropWeightOverride;
+    } else if (
+      typeof ov.dropWeightOverride === 'number' &&
+      Number.isFinite(ov.dropWeightOverride) &&
+      ov.dropWeightOverride > 0
+    ) {
+      next.dropWeightOverride = ov.dropWeightOverride;
+    }
+    return next;
+  });
+}
 
 export const PULL_COST_SINGLE = 150;
 export const PULL_COST_FIVE = 600;

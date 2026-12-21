@@ -1,7 +1,8 @@
-import type { CardDefinition, PlayerProgress } from '../types/gacha';
+import type { CardDefinition, CardDropOverride, PlayerProgress } from '../types/gacha';
 
 const PROGRESS_KEY = 'droneflames_bruh_progress_v1';
 const CUSTOM_CARDS_KEY = 'droneflames_bruh_custom_cards_v1';
+const CARD_DROP_OVERRIDES_KEY = 'droneflames_bruh_card_drop_overrides_v1';
 const MUTED_KEY = 'droneflames_bruh_muted_v1';
 const PLAYER_ID_KEY = 'droneflames_bruh_player_id_v1';
 const PLAYER_NAME_KEY = 'droneflames_bruh_player_name_v1';
@@ -111,6 +112,28 @@ export function loadCustomCards(): CardDefinition[] {
 export function saveCustomCards(cards: CardDefinition[]): boolean {
   try {
     localStorage.setItem(CUSTOM_CARDS_KEY, JSON.stringify(cards));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function loadCardDropOverrides(): Record<string, CardDropOverride> {
+  try {
+    const raw = localStorage.getItem(CARD_DROP_OVERRIDES_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, CardDropOverride>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveCardDropOverrides(overrides: Record<string, CardDropOverride>): boolean {
+  try {
+    localStorage.setItem(CARD_DROP_OVERRIDES_KEY, JSON.stringify(overrides));
     return true;
   } catch {
     return false;

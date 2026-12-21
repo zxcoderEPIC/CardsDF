@@ -22,6 +22,12 @@ export interface CardDefinition {
   createdAt: number;
 }
 
+export interface CardDropOverride {
+  isHiddenInGacha?: boolean;
+  maxSupply?: number | null;
+  dropWeightOverride?: number | null;
+}
+
 export interface PullOutcomeItem {
   card: CardDefinition;
   isNew: boolean;

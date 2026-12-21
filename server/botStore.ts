@@ -2,7 +2,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { eq } from 'drizzle-orm';
-import type { CardDefinition, MarketListing, PromoCodeRecord, TradeOffer } from '../src/types/gacha.ts';
+import type {
+  CardDefinition,
+  CardDropOverride,
+  MarketListing,
+  PromoCodeRecord,
+  TradeOffer,
+} from '../src/types/gacha.ts';
 import type { BotUserRecord } from '../src/logic/telegramBotEngine.ts';
 import type { TwentyOneMatchRecord, TwentyOneProfile } from '../src/logic/twentyOneEngine.ts';
 import { INITIAL_RATING } from '../src/logic/twentyOneEngine.ts';
@@ -40,6 +46,7 @@ export interface PersistedBotStore {
   packBattleRooms: Record<string, PackBattleRoom>;
   webWallets: Record<string, WebWalletRecord>;
   tradeOffers: TradeOffer[];
+  cardDropOverrides: Record<string, CardDropOverride>;
   economyOutbox?: EconomyFrame[];
   progressionPromoSeeded?: boolean;
 }
@@ -70,6 +77,7 @@ const DEFAULT_STORE: PersistedBotStore = {
   packBattleRooms: {},
   webWallets: {},
   tradeOffers: [],
+  cardDropOverrides: {},
 };
 
 let writeQueue: Promise<void> = Promise.resolve();
@@ -105,6 +113,7 @@ function createEmptyStore(): PersistedBotStore {
     packBattleRooms: {},
     webWallets: {},
     tradeOffers: [],
+    cardDropOverrides: {},
   };
 }
 
@@ -209,6 +218,41 @@ function normalizeStore(raw: unknown): PersistedBotStore {
     }
   }
 
+  const normalizedDropOverrides: Record<string, CardDropOverride> = {};
+  if (parsed.cardDropOverrides && typeof parsed.cardDropOverrides === 'object') {
+    for (const [cardId, rawOv] of Object.entries(parsed.cardDropOverrides)) {
+      if (!rawOv || typeof rawOv !== 'object') continue;
+      const ov = rawOv as CardDropOverride;
+      const clean: CardDropOverride = {};
+      if (typeof ov.isHiddenInGacha === 'boolean') {
+        clean.isHiddenInGacha = ov.isHiddenInGacha;
+      }
+      if (ov.maxSupply === null) {
+        clean.maxSupply = null;
+      } else if (
+        typeof ov.maxSupply === 'number' &&
+        Number.isInteger(ov.maxSupply) &&
+        ov.maxSupply >= 1 &&
+        ov.maxSupply <= 10000
+      ) {
+        clean.maxSupply = ov.maxSupply;
+      }
+      if (ov.dropWeightOverride === null) {
+        clean.dropWeightOverride = null;
+      } else if (
+        typeof ov.dropWeightOverride === 'number' &&
+        Number.isFinite(ov.dropWeightOverride) &&
+        ov.dropWeightOverride > 0 &&
+        ov.dropWeightOverride <= 10000
+      ) {
+        clean.dropWeightOverride = Math.round(ov.dropWeightOverride * 10000) / 10000;
+      }
+      if (Object.keys(clean).length > 0) {
+        normalizedDropOverrides[cardId] = clean;
+      }
+    }
+  }
+
   return {
     users: normalizedUsers,
     customCards: Array.isArray(parsed.customCards) ? parsed.customCards : [],
@@ -241,6 +285,7 @@ function normalizeStore(raw: unknown): PersistedBotStore {
         ? parsed.webWallets
         : {},
     tradeOffers: Array.isArray(parsed.tradeOffers) ? parsed.tradeOffers : [],
+    cardDropOverrides: normalizedDropOverrides,
     economyOutbox: Array.isArray(parsed.economyOutbox) ? parsed.economyOutbox : [],
     progressionPromoSeeded: parsed.progressionPromoSeeded === true,
   };

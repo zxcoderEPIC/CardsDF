@@ -118,6 +118,7 @@ export function makeEconomyFrame(
     promos: changed(promos(before), promos(after)),
     promoRedemptions,
     catalog: changed(catalog(before), catalog(after)),
+    dropOverrides: changed(before.cardDropOverrides ?? {}, after.cardDropOverrides ?? {}),
     packBattles: changed(rooms(before), rooms(after)),
     twentyOne: changed(hands(before), hands(after)),
     reset: changed({ epoch: before.resetEpoch }, { epoch: after.resetEpoch }),
