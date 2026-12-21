@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Shield, Sword, Star } from 'lucide-react';
 import type { CardDefinition } from '../types/gacha';
 import { RARITY_COLORS, RARITY_LABELS } from '../logic/gachaEngine';
+import { cardPhotoPath } from '../utils/cardPhoto';
 
 interface CardVisualProps {
   card: CardDefinition;
@@ -23,6 +24,8 @@ export function CardVisual({
   onClick,
 }: CardVisualProps) {
   const [imgError, setImgError] = useState(false);
+  const [renderError, setRenderError] = useState<string>();
+  const showRendered = card.id !== 'preview' && renderError !== card.id;
   const rarityStyle = RARITY_COLORS[card.stars];
 
   const renderFallbackArt = () => (
@@ -37,6 +40,15 @@ export function CardVisual({
   );
 
   const renderInnerCard = () => {
+    if (showRendered) {
+      return <img
+        src={cardPhotoPath(card.id)}
+        alt={card.name}
+        loading="lazy"
+        onError={() => setRenderError(card.id)}
+        className={`h-full w-full object-contain ${locked ? 'grayscale brightness-[0.35]' : ''}`}
+      />;
+    }
     if (card.frameMode === 'raw-card') {
       return (
         <div className="relative w-full h-full bg-[#0d1219] overflow-hidden">
@@ -193,7 +205,7 @@ export function CardVisual({
       type={onClick ? 'button' : undefined}
       onClick={onClick}
       aria-label={onClick ? `Открыть карту ${card.name}` : undefined}
-      className={`group relative w-full aspect-[3/4] text-left border-2 ${rarityStyle.border} bg-[#0b1016] overflow-hidden transition-transform duration-150 ${
+      className={`group relative w-full aspect-[52/74] text-left ${showRendered ? 'bg-[#1c1910]' : `border-2 ${rarityStyle.border} bg-[#0b1016]`} overflow-hidden transition-transform duration-150 ${
         onClick
           ? 'cursor-pointer hover:-translate-y-1 focus-visible:outline-2 focus-visible:outline-amber-400'
           : ''
@@ -205,14 +217,14 @@ export function CardVisual({
         <div className="absolute top-2 right-2 bg-emerald-500 text-slate-950 font-pixel text-[9px] px-1.5 py-1 border border-emerald-200 shadow">
           НОВАЯ
         </div>
-      ) : card.isNft ? (
+      ) : card.isNft && !showRendered ? (
         <div className="absolute top-2 right-2 bg-[#1e2640]/95 text-[#ffe680] border border-[#f2cb46] px-1.5 py-0.5 text-[10px] font-pixel shadow">
           NFT
         </div>
       ) : null}
 
-      {(serialLabel || typeof card.maxSupply === 'number') && (
-        <div className="absolute top-2 left-2 bg-[#4a1030]/95 text-[#ffe1f0] border border-[#f472b6] px-1.5 py-0.5 text-[10px] font-tactical-mono font-bold shadow">
+      {(serialLabel || (!showRendered && typeof card.maxSupply === 'number')) && (
+        <div className="absolute top-2 left-2 bg-[#14130d]/95 text-[#f7e3ba] border border-[#8c794d] px-1.5 py-0.5 text-[10px] font-tactical-mono font-bold shadow">
           {typeof card.maxSupply === 'number'
             ? serialLabel
               ? `ЛИМИТ ${serialLabel}`

@@ -13,6 +13,7 @@ export interface CardDefinition {
   ability?: string;
   imageUrl: string;
   frameMode: CardFrameMode;
+  frameFinish?: 'gold' | 'olive' | 'steel';
   isStarter?: boolean;
   isCustom?: boolean;
   isHiddenInGacha?: boolean;

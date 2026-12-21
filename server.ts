@@ -1,4 +1,27 @@
 import 'dotenv/config';
+import { renderCard } from './server/cardRender.ts';
+import { cardPhotoPath } from './src/utils/cardPhoto.ts';
+import {
+  CARD_ART_URL, CARD_CLASSES, CARD_FINISHES, SUGGESTION_ART_DIR, SUGGESTION_BONUS, SUGGESTION_FEE,
+  decideSuggestion, editSuggestionCard, listCatalogClasses, listCatalogCollections,
+  submitSuggestion, suggestionEligibility, updateSuggestionCardField,
+  type CardEditField, type CardSuggestion,
+} from './server/cardSuggestions.ts';
+import {
+  buildSuggestionAskNameRich,
+  buildSuggestionAuthorNoticeRich,
+  buildSuggestionCustomPromptRich,
+  buildSuggestionDecisionRich,
+  buildSuggestionDraftPreviewRich,
+  buildSuggestionFieldMenuRich,
+  buildSuggestionQueueRich,
+  buildSuggestionRejectConfirmRich,
+  buildSuggestionReviewRich,
+  buildSuggestionStartRich,
+  buildSuggestionSubmittedRich,
+  type SuggestionFieldMenu,
+} from './server/cardSuggestionRich.ts';
+
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
@@ -158,6 +181,8 @@ interface TelegramApiUser {
 
 interface TelegramApiMessage {
   message_id: number;
+  caption?: string;
+  photo?: Array<{ file_id: string }>;
   text?: string;
   chat?: {
     id: number;
@@ -456,7 +481,11 @@ const botRuntime: BotRuntimeState = {
 const cardPhotoFileIdCache = new Map<string, string>();
 const userActionQueues = new Map<string, Promise<void>>();
 const consumedPullNonces = new Map<string, number>();
-const adminPromptSessions = new Map<string, { mode: 'grant' | 'promo'; expiresAt: number }>();
+const adminPromptSessions = new Map<
+  string,
+  | { mode: 'grant' | 'promo'; expiresAt: number }
+  | { mode: 'card_field'; suggestionId: string; field: CardEditField; expiresAt: number }
+>();
 
 function enqueueUserAction(userId: string, fn: () => Promise<void>): Promise<void> {
   const key = userId || 'anon';
@@ -546,17 +575,6 @@ function toTelegramIdentity(u: TelegramApiUser): TelegramIdentity {
     firstName: u.first_name,
     lastName: u.last_name,
   };
-}
-
-function resolvePublicAssetUrl(imageUrl: string): string | null {
-  const base = getPublicAppUrl();
-  if (!base) return null;
-  if (!imageUrl.startsWith('/assets/')) return null;
-  try {
-    return new URL(imageUrl, base).toString();
-  } catch {
-    return null;
-  }
 }
 
 const recentGroupWelcomes = new Map<number, number>();
@@ -717,6 +735,15 @@ async function resolveCardImageBuffer(
     return null;
   }
 
+  const localArt = CARD_ART_URL.exec(imageUrl);
+  if (localArt) {
+    try {
+      return { buffer: await fsPromises.readFile(path.join(SUGGESTION_ART_DIR, `${localArt[1]}.jpg`)), mime: 'image/jpeg', filename: 'art.jpg' };
+    } catch {
+      return null;
+    }
+  }
+
   if (imageUrl.startsWith('/assets/')) {
     const publicDir = path.resolve(process.cwd(), 'public');
     const resolved = path.resolve(publicDir, imageUrl.replace(/^\/+/, ''));
@@ -750,6 +777,23 @@ async function resolveCardImageBuffer(
   }
 
   return null;
+}
+
+const renderedCards = new Map<string, Promise<{ buffer: Buffer; mime: string; filename: string } | null>>();
+
+function resolveRenderedCard(card: CardDefinition) {
+  const key = card.id;
+  const cached = renderedCards.get(key);
+  if (cached) return cached;
+  const rendered = (async () => {
+    const art = await resolveCardImageBuffer(card.imageUrl);
+    if (!art) return null;
+    return { buffer: await renderCard(card, art.buffer), mime: 'image/jpeg', filename: 'card.jpg' };
+  })().catch(() => null);
+  if (renderedCards.size >= 96) renderedCards.delete(renderedCards.keys().next().value!);
+  renderedCards.set(key, rendered);
+  void rendered.then((result) => { if (!result && renderedCards.get(key) === rendered) renderedCards.delete(key); });
+  return rendered;
 }
 
 async function callTelegramApiMultipart<T>(
@@ -817,11 +861,11 @@ function extractFileIdFromRichResult(res: unknown): string | undefined {
 }
 
 async function ensureCardPhotoFileId(_token: string, card: CardDefinition): Promise<string | undefined> {
-  const cached = cardPhotoFileIdCache.get(card.imageUrl);
+  const cached = cardPhotoFileIdCache.get(card.id);
   if (cached) return cached;
   const publicUrl = getPublicAppUrl();
   if (publicUrl) {
-    return `${publicUrl}/api/card-photo/${encodeURIComponent(card.id)}.jpg`;
+    return `${publicUrl}${cardPhotoPath(card.id)}`;
   }
   return undefined;
 }
@@ -892,7 +936,7 @@ async function sendRichOrFallback(
     if (edited.ok) {
       if (opts?.cardForPhoto) {
         const fid = extractFileIdFromRichResult(edited.result);
-        if (fid) cardPhotoFileIdCache.set(opts.cardForPhoto.imageUrl, fid);
+        if (fid) cardPhotoFileIdCache.set(opts.cardForPhoto.id, fid);
       }
       return edited.msgId ?? editMsgId;
     }
@@ -906,7 +950,7 @@ async function sendRichOrFallback(
   if (sent.ok) {
     if (opts?.cardForPhoto) {
       const fid = extractFileIdFromRichResult(sent.result);
-      if (fid) cardPhotoFileIdCache.set(opts.cardForPhoto.imageUrl, fid);
+      if (fid) cardPhotoFileIdCache.set(opts.cardForPhoto.id, fid);
     }
     if (editMsgId && sent.msgId && sent.msgId !== editMsgId) {
       callTelegramApi(token, 'deleteMessage', { chat_id: chatId, message_id: editMsgId }).catch(() => undefined);
@@ -938,6 +982,28 @@ async function sendRichOrFallback(
       callTelegramApi(token, 'deleteMessage', { chat_id: chatId, message_id: editMsgId }).catch(() => undefined);
     }
     return null;
+  }
+  if (attach) {
+    const res = await callTelegramApiMultipart<{ message_id?: number }>(
+      token,
+      'sendPhoto',
+      {
+        chat_id: chatId,
+        caption: plainText.slice(0, 1000),
+        ...(opts?.replyToMessageId ? { reply_to_message_id: opts.replyToMessageId } : {}),
+        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+      },
+      {
+        name: 'photo',
+        buffer: attach.buffer,
+        mime: attach.mime,
+        filename: attach.filename,
+      }
+    );
+    if (editMsgId && res.ok) {
+      callTelegramApi(token, 'deleteMessage', { chat_id: chatId, message_id: editMsgId }).catch(() => undefined);
+    }
+    return typeof res.result?.message_id === 'number' ? res.result.message_id : null;
   }
   const msg = await callTelegramApi<{ message_id?: number }>(token, 'sendMessage', {
     chat_id: chatId,
@@ -983,15 +1049,15 @@ async function prepareCardPhotoForRich(
   media?: string;
   attachFile?: { buffer: Buffer; mime: string; filename: string };
 }> {
-  const cached = cardPhotoFileIdCache.get(card.imageUrl);
+  const cached = cardPhotoFileIdCache.get(card.id);
   if (cached) {
     return { media: cached };
   }
   if (!allowAttach) {
     const publicUrl = getPublicAppUrl();
-    return publicUrl ? { media: `${publicUrl}/api/card-photo/${encodeURIComponent(card.id)}.jpg` } : {};
+    return publicUrl ? { media: `${publicUrl}${cardPhotoPath(card.id)}` } : {};
   }
-  const buf = await resolveCardImageBuffer(card.imageUrl);
+  const buf = await resolveRenderedCard(card);
   if (!buf) return {};
   return {
     media: 'attach://card_img',
@@ -1761,6 +1827,7 @@ async function registerBotSettingsAndCommands(token: string): Promise<{ inlineOk
   const privateCommands = [
     { command: 'start', description: 'Меню с кнопками и профиль' },
     { command: 'quests', description: 'Квесты, огонёк и обмен дублей' },
+    { command: 'suggestcard', description: 'Предложить свою карту' },
     { command: 'daily', description: 'Ежедневный бонус +300–500 кр.' },
     { command: 'cardsdf', description: `Открыть 1 карту (${PULL_COST_SINGLE} кр.)` },
     { command: 'pull5', description: `Открыть 5 карт (${PULL_COST_FIVE} кр.)` },
@@ -1790,6 +1857,8 @@ async function registerBotSettingsAndCommands(token: string): Promise<{ inlineOk
   const adminCommands = [
     ...privateCommands,
     { command: 'admin', description: 'Админ-панель бота' },
+    { command: 'cardsuggest', description: 'Рассмотреть предложенные карты' },
+    { command: 'newcard', description: 'Создать карту от админа' },
   ];
 
   await callTelegramApi(token, 'setMyCommands', {
@@ -1846,7 +1915,45 @@ async function handleAdminTextPrompt(
   const trimmed = rawText.trim();
   if (trimmed.toLowerCase() === 'отмена' || trimmed.toLowerCase() === '/cancel') {
     adminPromptSessions.delete(identity.telegramId);
-    await sendRichOrFallback(token, chatId, await buildAdminHomeScreenFromStore());
+    if (session.mode === 'card_field') {
+      await openSuggestionReview(token, chatId, session.suggestionId, identity.telegramId);
+    } else {
+      await sendRichOrFallback(token, chatId, await buildAdminHomeScreenFromStore());
+    }
+    return true;
+  }
+
+  if (session.mode === 'card_field') {
+    const snapshot = await readStore();
+    const existing = snapshot.cardSuggestions?.[session.suggestionId];
+    if (!existing || existing.status !== 'pending') {
+      adminPromptSessions.delete(identity.telegramId);
+      await sendRichOrFallback(token, chatId, buildNoticeRich({
+        title: '⚠️ Заявка недоступна',
+        body: 'Эта заявка уже рассмотрена или не найдена.',
+        buttons: [btn('📋 Очередь', { cb: 'adm:sq:0', style: 'primary' }), btn('🛡 Админка', { cb: 'adm:home' })],
+      }));
+      return true;
+    }
+    const updated = await mutateStore((store) => {
+      const item = store.cardSuggestions?.[session.suggestionId];
+      if (!item || item.status !== 'pending') return { error: 'Эта заявка уже рассмотрена или не найдена.' };
+      const revised = updateSuggestionCardField(item.card, session.field, trimmed);
+      if (revised.error || !revised.card) return { error: revised.error ?? 'Некорректное значение.' };
+      item.card = revised.card;
+      item.revision = (item.revision ?? 0) + 1;
+      return { ok: true as const };
+    });
+    if ('error' in updated && updated.error) {
+      await sendRichOrFallback(token, chatId, buildSuggestionCustomPromptRich({
+        entry: existing,
+        field: session.field,
+        error: updated.error,
+      }));
+      return true;
+    }
+    adminPromptSessions.delete(identity.telegramId);
+    await openSuggestionReview(token, chatId, session.suggestionId, identity.telegramId);
     return true;
   }
 
@@ -2107,6 +2214,262 @@ async function handleIncomingTelegramMessage(msg: TelegramApiMessage, token: str
   );
 }
 
+interface SuggestionDraft {
+  stage: 'awaiting_photo' | 'awaiting_name' | 'preview' | 'renaming';
+  expiresAt: number;
+  admin?: boolean;
+  entry?: CardSuggestion;
+  art?: Buffer;
+}
+const drafts = new Map<string, SuggestionDraft>();
+const DRAFT_TTL = 15 * 60_000;
+const ART_LIMIT = 8 * 1024 * 1024;
+const SUGGESTION_FIELD_MENU_SET = new Set<string>(['name', 'stars', 'class', 'col', 'dmg', 'def', 'fin', 'abi', 'nft']);
+const SUGGESTION_CUSTOM_FIELDS = new Set<string>([
+  'name', 'stars', 'cardClass', 'collection', 'frameFinish',
+  'damage', 'defense', 'ability', 'isNft', 'maxSupply', 'isHiddenInGacha',
+]);
+
+function getDraft(id: string) {
+  const draft = drafts.get(id);
+  if (draft && draft.expiresAt > Date.now()) return draft;
+  drafts.delete(id);
+}
+
+function getProposerDisplayLabel(store: Awaited<ReturnType<typeof readStore>>, proposerId: string): string {
+  const user = store.users[proposerId];
+  if (!user) return `id:${proposerId}`;
+  return fmtUserLabel(user);
+}
+
+async function startSuggestion(
+  token: string,
+  chatId: number,
+  identity: TelegramIdentity,
+  admin = false,
+  editMessageId?: number
+) {
+  const now = Date.now();
+  const error = admin ? undefined : suggestionEligibility(await readStore(), identity.telegramId, now);
+  if (!error) {
+    adminPromptSessions.delete(identity.telegramId);
+    for (const [id, draft] of drafts) if (draft.expiresAt <= now) drafts.delete(id);
+    if (drafts.size >= 50 && !drafts.has(identity.telegramId)) {
+      await sendRichOrFallback(token, chatId, buildNoticeRich({
+        title: '⏳ Слишком много черновиков',
+        body: 'Сейчас много активных заявок. Попробуй снова через пару минут.',
+        buttons: [btn('🏠 Меню', { cb: 'nav:home' })],
+      }), { editMessageId });
+      return;
+    }
+    drafts.set(identity.telegramId, { stage: 'awaiting_photo', expiresAt: now + DRAFT_TTL, admin });
+  }
+  await sendRichOrFallback(token, chatId, buildSuggestionStartRich({ admin, error }), { editMessageId });
+}
+
+async function downloadSuggestionPhoto(token: string, fileId: string): Promise<Buffer> {
+  const file = await callTelegramApi<{ file_path?: string; file_size?: number }>(token, 'getFile', { file_id: fileId });
+  const filePath = file?.file_path ?? '';
+  if (!/^photos\/[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|webp)$/i.test(filePath) || (file.file_size ?? 0) > ART_LIMIT) {
+    throw new Error('Unsupported art attachment');
+  }
+  const response = await fetch(`https://api.telegram.org/file/bot${token}/${filePath}`, {
+    redirect: 'error', signal: AbortSignal.timeout(12_000),
+  });
+  if (!response.ok || !response.body) throw new Error('Photo unavailable');
+  const chunks: Buffer[] = [];
+  let length = 0;
+  const reader = response.body.getReader();
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      length += value.length;
+      if (length > ART_LIMIT) throw new Error('Photo too large');
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+  return sharp(Buffer.concat(chunks), { limitInputPixels: 25_000_000 })
+    .rotate().resize(1400, 1400, { fit: 'inside', withoutEnlargement: true })
+    .flatten({ background: '#181610' }).jpeg({ quality: 88 }).toBuffer();
+}
+
+function createSuggestionEntry(id: string, identity: TelegramIdentity, name: string, isAdminDraft: boolean, now: number): CardSuggestion {
+  return {
+    id,
+    proposerId: identity.telegramId,
+    createdAt: now,
+    fee: isAdminDraft ? 0 : SUGGESTION_FEE,
+    status: 'pending',
+    ...(isAdminDraft ? { origin: 'admin' as const } : {}),
+    card: {
+      id: `suggestion-${id}`,
+      name,
+      stars: 2,
+      ...CARD_CLASSES.standard,
+      collection: 'Сообщество',
+      frameMode: 'tactical-frame',
+      frameFinish: 'gold',
+      isCustom: true,
+      imageUrl: `/api/card-art/${id}.jpg`,
+      createdAt: now,
+    },
+  };
+}
+
+async function sendSuggestionPreview(
+  token: string,
+  chatId: number,
+  entry: CardSuggestion,
+  artwork: Buffer,
+  review: boolean,
+  opts?: { proposerLabel?: string; isSelfReview?: boolean; editMessageId?: number }
+) {
+  const preview = await renderCard(entry.card, artwork);
+  const rich = review
+    ? buildSuggestionReviewRich({
+        entry,
+        photoMedia: 'attach://card_img',
+        proposerLabel: opts?.proposerLabel,
+        isSelfReview: opts?.isSelfReview,
+      })
+    : buildSuggestionDraftPreviewRich({
+        entry,
+        photoMedia: 'attach://card_img',
+      });
+  await sendRichOrFallback(token, chatId, rich, {
+    editMessageId: opts?.editMessageId,
+    attachFile: { buffer: preview, mime: 'image/jpeg', filename: 'card-preview.jpg' },
+  });
+}
+
+async function receiveSuggestionPhoto(token: string, chatId: number, identity: TelegramIdentity, message: TelegramApiMessage) {
+  const draft = getDraft(identity.telegramId);
+  const photo = message.photo?.at(-1);
+  if (!draft || !photo) return false;
+  const rawName = message.caption?.trim() ?? '';
+  try {
+    const art = await downloadSuggestionPhoto(token, photo.file_id);
+    const now = Date.now();
+    if (!rawName) {
+      drafts.set(identity.telegramId, {
+        stage: 'awaiting_name',
+        expiresAt: now + DRAFT_TTL,
+        admin: draft.admin,
+        art,
+      });
+      await sendRichOrFallback(token, chatId, buildSuggestionAskNameRich());
+      return true;
+    }
+    if (rawName.length > 48 || /[\r\n]/.test(rawName)) {
+      drafts.set(identity.telegramId, {
+        stage: 'awaiting_name',
+        expiresAt: now + DRAFT_TTL,
+        admin: draft.admin,
+        art,
+      });
+      await sendRichOrFallback(token, chatId, buildSuggestionAskNameRich({
+        error: 'Название должно быть до 48 символов в одну строку. Фото я уже сохранил — просто отправь название текстом!',
+      }));
+      return true;
+    }
+    const id = draft.entry?.id ?? crypto.randomBytes(6).toString('hex');
+    const entry = createSuggestionEntry(id, identity, rawName, Boolean(draft.admin), now);
+    drafts.set(identity.telegramId, { stage: 'preview', expiresAt: now + DRAFT_TTL, admin: draft.admin, entry, art });
+    await sendSuggestionPreview(token, chatId, entry, art, false);
+  } catch {
+    await sendRichOrFallback(token, chatId, buildNoticeRich({
+      title: '⚠️ Не удалось подготовить фото',
+      body: 'Пришли изображение ещё раз как обычную фотографию размером до 8 МБ (JPG, PNG или WebP).',
+      buttons: [btn('✖️ Отмена', { cb: 'suggest:abort', style: 'danger' }), btn('🏠 Меню', { cb: 'nav:home' })],
+    }));
+  }
+  return true;
+}
+
+async function receiveSuggestionText(token: string, chatId: number, identity: TelegramIdentity, text: string): Promise<boolean> {
+  const draft = getDraft(identity.telegramId);
+  if (!draft || (draft.stage !== 'awaiting_name' && draft.stage !== 'renaming')) return false;
+  const trimmed = text.trim();
+  if (trimmed.toLowerCase() === 'отмена' || trimmed.toLowerCase() === '/cancel') {
+    drafts.delete(identity.telegramId);
+    await sendRichOrFallback(token, chatId, buildNoticeRich({
+      title: '✖️ Подача отменена',
+      body: 'Черновик удалён. Кредиты не списывались.',
+      buttons: [btn('🎨 Попробовать снова', { cb: 'nav:suggest', style: 'primary' }), btn('🏠 Меню', { cb: 'nav:home' })],
+    }));
+    return true;
+  }
+  if (!trimmed || trimmed.length > 48 || /[\r\n]/.test(trimmed)) {
+    await sendRichOrFallback(token, chatId, buildSuggestionAskNameRich({
+      renaming: draft.stage === 'renaming',
+      currentName: draft.entry?.card.name,
+      error: 'Название должно быть от 1 до 48 символов в одну строку. Попробуй ещё раз.',
+    }));
+    return true;
+  }
+  if (!draft.art) {
+    drafts.delete(identity.telegramId);
+    await sendRichOrFallback(token, chatId, buildSuggestionStartRich({ admin: draft.admin }));
+    return true;
+  }
+  const now = Date.now();
+  const entry = draft.entry
+    ? { ...draft.entry, card: { ...draft.entry.card, name: trimmed } }
+    : createSuggestionEntry(crypto.randomBytes(6).toString('hex'), identity, trimmed, Boolean(draft.admin), now);
+  drafts.set(identity.telegramId, { stage: 'preview', expiresAt: now + DRAFT_TTL, admin: draft.admin, entry, art: draft.art });
+  await sendSuggestionPreview(token, chatId, entry, draft.art, false);
+  return true;
+}
+
+async function openSuggestionReview(
+  token: string,
+  chatId: number,
+  id: string,
+  reviewerId?: string,
+  editMessageId?: number
+) {
+  const store = await readStore();
+  const entry = store.cardSuggestions?.[id];
+  if (!entry || entry.status !== 'pending') {
+    await sendRichOrFallback(token, chatId, buildNoticeRich({
+      title: '⚠️ Заявка недоступна',
+      body: 'Заявка уже закрыта или не найдена.',
+      buttons: [btn('📋 Очередь', { cb: 'adm:sq:0', style: 'primary' }), btn('🛡 Админка', { cb: 'adm:home' })],
+    }), { editMessageId });
+    return;
+  }
+  try {
+    const art = await fsPromises.readFile(path.join(SUGGESTION_ART_DIR, `${entry.id}.jpg`));
+    await sendSuggestionPreview(token, chatId, entry, art, true, {
+      proposerLabel: getProposerDisplayLabel(store, entry.proposerId),
+      isSelfReview: Boolean(reviewerId && reviewerId === entry.proposerId && entry.origin !== 'admin'),
+      editMessageId,
+    });
+  } catch {
+    await sendRichOrFallback(token, chatId, buildNoticeRich({
+      title: '⚠️ Ошибка изображения',
+      body: 'Не удалось загрузить изображение заявки. Решение не принято.',
+      buttons: [btn('📋 Очередь', { cb: 'adm:sq:0', style: 'primary' }), btn('🛡 Админка', { cb: 'adm:home' })],
+    }), { editMessageId });
+  }
+}
+
+async function showSuggestionQueue(token: string, chatId: number, page: number, editMessageId?: number) {
+  const store = await readStore();
+  const queue = Object.values(store.cardSuggestions ?? {})
+    .filter((entry) => entry.status === 'pending')
+    .sort((a, b) => a.createdAt - b.createdAt);
+  const proposerLabels: Record<string, string> = {};
+  for (const entry of queue) {
+    proposerLabels[entry.proposerId] = getProposerDisplayLabel(store, entry.proposerId);
+  }
+  await sendRichOrFallback(token, chatId, buildSuggestionQueueRich({ queue, page, proposerLabels }), { editMessageId });
+}
+
 async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: string): Promise<void> {
   if (!msg.chat) return;
   const chatId = msg.chat.id;
@@ -2130,7 +2493,7 @@ async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: st
   if (!msg.from || msg.from.is_bot) return;
   if (!claimMessageKey(`msg:${chatId}:${msg.message_id}`)) return;
   const text = typeof msg.text === 'string' ? msg.text : '';
-  if (!text.trim()) return;
+  if (!text.trim() && !(isPrivate && msg.photo?.length)) return;
 
   if (isGroup) {
     const trimmed = text.trim();
@@ -2147,9 +2510,54 @@ async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: st
 
   const identity = toTelegramIdentity(msg.from);
   await enqueueUserAction(identity.telegramId, async () => {
+    if (isPrivate && msg.photo?.length) {
+      await receiveSuggestionPhoto(token, chatId, identity, msg);
+      return;
+    }
     const lowerText = text.trim().toLowerCase();
     const firstWord = lowerText.split(/\s+/)[0]?.split('@')[0] ?? '';
     if (GAME_COMMANDS.has(firstWord)) await checkInExistingTelegramPlayer(identity);
+
+    if (isPrivate && firstWord === '/suggestcard') {
+      await startSuggestion(token, chatId, identity);
+      return;
+    }
+    if (isPrivate && (firstWord === '/cardsuggest' || firstWord === '/cardedit' || firstWord === '/newcard')) {
+      const current = await readStore();
+      if (!isBotAdminIdentity(identity, current.users[identity.telegramId])) return;
+      if (firstWord === '/newcard') {
+        await startSuggestion(token, chatId, identity, true);
+        return;
+      }
+      if (firstWord === '/cardsuggest') {
+        await showSuggestionQueue(token, chatId, 0);
+        return;
+      }
+      const match = /^\/cardedit(?:@\w+)?\s+([a-f0-9]{12})\s+(.+)$/is.exec(text.trim());
+      const saved = match ? await mutateStore((store) => {
+        const entry = store.cardSuggestions?.[match[1]];
+        if (!entry || entry.status !== 'pending') return { error: 'Заявка уже закрыта или не найдена.' };
+        const revised = editSuggestionCard(entry.card, match[2]);
+        if (revised.card) {
+          entry.card = revised.card;
+          entry.revision = (entry.revision ?? 0) + 1;
+        }
+        return revised;
+      }) : { error: 'Формат: /cardedit ID название | звёзды | урон | защита | коллекция | способность' };
+      if (saved.error) {
+        await sendRichOrFallback(token, chatId, buildNoticeRich({
+          title: '⚠️ Не удалось изменить карту',
+          body: saved.error,
+          buttons: [
+            ...(match ? [btn('🔙 К карточке', { cb: `adm:sv:${match[1]}`, style: 'primary' })] : []),
+            btn('📋 Очередь', { cb: 'adm:sq:0' }),
+          ],
+        }));
+      } else if (match) {
+        await openSuggestionReview(token, chatId, match[1], identity.telegramId);
+      }
+      return;
+    }
 
     if (isPrivate && firstWord === '/quests') {
       const progress = await mutateStore((store) => {
@@ -2162,14 +2570,16 @@ async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: st
       return;
     }
 
-    // Check active admin text prompt in DM
-    if (isPrivate && !firstWord.startsWith('/')) {
+    // Check active admin text prompt in DM (allow /cancel as well)
+    if (isPrivate && (!firstWord.startsWith('/') || firstWord === '/cancel')) {
       const snapshotForAdmin = await readStore();
       const userRec = snapshotForAdmin.users[identity.telegramId];
       if (isBotAdminIdentity(identity, userRec)) {
         const handled = await handleAdminTextPrompt(token, chatId, identity, text);
         if (handled) return;
       }
+      const handledDraftText = await receiveSuggestionText(token, chatId, identity, text);
+      if (handledDraftText) return;
     }
 
     // /admin command (strictly private DM & admin verified)
@@ -2833,7 +3243,7 @@ async function handleInlineQuery(iq: TelegramApiInlineQuery, token: string): Pro
   const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
   const mergedUsers = getMergedUsers(snapshot);
   const publicAppUrl = getPublicAppUrl();
-  const thumbFallback = resolvePublicAssetUrl('/assets/df/icon.png') || undefined;
+  const thumbFallback = publicAppUrl ? `${publicAppUrl}/assets/df/icon.png` : undefined;
 
   const lbRating = buildLeaderboard(mergedUsers, allCards, 'rating', Math.max(mergedUsers.length, 10));
   const myRatingPos = lbRating.find((e) => e.telegramId === identity.telegramId)?.rank;
@@ -2959,7 +3369,7 @@ async function handleInlineQuery(iq: TelegramApiInlineQuery, token: string): Pro
   });
 
   for (const card of sortedCards.slice(0, Math.max(0, 20 - results.length))) {
-    const cachedFileId = cardPhotoFileIdCache.get(card.imageUrl);
+    const cachedFileId = cardPhotoFileIdCache.get(card.id);
     const ownedQty = user.ownedCounts[card.id] ?? 0;
     const caption =
       `🃏 ${card.name} (${starsStr(card.stars)})\n` +
@@ -2981,13 +3391,10 @@ async function handleInlineQuery(iq: TelegramApiInlineQuery, token: string): Pro
         },
       });
     } else {
-      const rawCardPhotoUrl = resolvePublicAssetUrl(card.imageUrl);
-      const cardPhotoUrl =
-        rawCardPhotoUrl && /\.webp$/i.test(rawCardPhotoUrl) && publicAppUrl
-          ? `${publicAppUrl}/api/card-photo/${encodeURIComponent(card.id)}.jpg`
-          : rawCardPhotoUrl;
-      const isSupportedPhoto = cardPhotoUrl && /\.(jpe?g|png)$/i.test(cardPhotoUrl);
-      if (isSupportedPhoto && cardPhotoUrl) {
+      const cardPhotoUrl = publicAppUrl
+        ? `${publicAppUrl}${cardPhotoPath(card.id)}`
+        : null;
+      if (cardPhotoUrl) {
         results.push({
           type: 'photo',
           id: `card-${card.id}`,
@@ -3055,7 +3462,7 @@ async function sendTelegramCardPhoto(
     });
 
   // Fast path: reuse cached Telegram file_id (~80ms instead of re-uploading image bytes)
-  const cachedFileId = cardPhotoFileIdCache.get(card.imageUrl);
+  const cachedFileId = cardPhotoFileIdCache.get(card.id);
   if (cachedFileId) {
     try {
       await callTelegramApi(token, 'sendPhoto', {
@@ -3070,14 +3477,14 @@ async function sendTelegramCardPhoto(
       const msg = err instanceof Error ? err.message : '';
       // Only evict and re-upload on explicit Telegram rejection (not ambiguous network timeout)
       if (/wrong file|invalid file|file reference|bad request|400/i.test(msg)) {
-        cardPhotoFileIdCache.delete(card.imageUrl);
+        cardPhotoFileIdCache.delete(card.id);
       } else {
         return;
       }
     }
   }
 
-  const image = await resolveCardImageBuffer(card.imageUrl);
+  const image = await resolveRenderedCard(card);
   if (!image) {
     await sendTextFallback();
     return;
@@ -3113,7 +3520,7 @@ async function sendTelegramCardPhoto(
     const photos = data.result?.photo;
     const bestFileId = Array.isArray(photos) ? photos[photos.length - 1]?.file_id : undefined;
     if (bestFileId) {
-      cardPhotoFileIdCache.set(card.imageUrl, bestFileId);
+      cardPhotoFileIdCache.set(card.id, bestFileId);
     }
   } catch {
     // Only fall back to sendMessage when Telegram explicitly rejected the upload before delivering
@@ -3202,6 +3609,74 @@ async function processIncomingCallbackQuery(
   };
 
   await enqueueUserAction(identity.telegramId, async () => {
+    if (isPrivate && data === 'nav:suggest') {
+      await ack();
+      await startSuggestion(token, chatId!, identity, false, messageId);
+      return;
+    }
+    if (isPrivate && data === 'suggest:abort') {
+      drafts.delete(identity.telegramId);
+      await ack('Подача отменена');
+      await render(buildNoticeRich({
+        title: '✖️ Подача отменена',
+        body: 'Черновик удалён. Кредиты не списывались.',
+        buttons: [btn('🎨 Предложить карту', { cb: 'nav:suggest', style: 'primary' }), btn('🏠 Меню', { cb: 'nav:home' })],
+      }), { preferEdit: true });
+      return;
+    }
+    if (isPrivate && /^suggest:(send|cancel|rename):[a-f0-9]{12}$/.test(data)) {
+      const [, action, id] = data.split(':');
+      const draft = getDraft(identity.telegramId);
+      if (!draft?.entry || !draft.art || draft.entry.id !== id) {
+        await ack('Черновик истёк. Начни заново через /suggestcard.', true);
+        return;
+      }
+      if (action === 'cancel') {
+        drafts.delete(identity.telegramId);
+        await ack('Черновик отменён');
+        await render(buildNoticeRich({
+          title: '✖️ Черновик отменён',
+          body: 'Заявка не отправлена, кредиты не списывались.',
+          buttons: [btn('🎨 Предложить карту', { cb: 'nav:suggest', style: 'primary' }), btn('🏠 Меню', { cb: 'nav:home' })],
+        }), { preferEdit: true });
+        return;
+      }
+      if (action === 'rename') {
+        drafts.set(identity.telegramId, { ...draft, stage: 'renaming', expiresAt: Date.now() + DRAFT_TTL });
+        await ack();
+        await render(buildSuggestionAskNameRich({ renaming: true, currentName: draft.entry.card.name }), { preferEdit: true });
+        return;
+      }
+      const entry = draft.entry;
+      const filename = path.join(SUGGESTION_ART_DIR, `${id}.jpg`);
+      let isAdminUser = false;
+      try {
+        await fsPromises.mkdir(SUGGESTION_ART_DIR, { recursive: true, mode: 0o700 });
+        await fsPromises.writeFile(filename, draft.art, { mode: 0o600 });
+        const result = await mutateStore((store) => {
+          const adminNow = isBotAdminIdentity(identity, store.users[identity.telegramId]);
+          if (entry.origin === 'admin' && !adminNow) return { error: 'Доступ запрещён.', isAdminUser: false };
+          return { error: submitSuggestion(store, entry, Date.now()), isAdminUser: adminNow };
+        });
+        isAdminUser = result.isAdminUser;
+        if (result.error) {
+          if (!(await readStore()).cardSuggestions?.[id]) await fsPromises.unlink(filename).catch(() => undefined);
+          await ack(result.error, true);
+          return;
+        }
+        drafts.delete(identity.telegramId);
+      } catch {
+        await ack('Не удалось сохранить заявку. Проверь баланс и статус перед повтором.', true);
+        return;
+      }
+      await ack(entry.origin === 'admin' ? 'Черновик сохранён' : 'Карта отправлена на рассмотрение');
+      if (entry.origin === 'admin') {
+        await openSuggestionReview(token, chatId!, id, identity.telegramId, messageId);
+        return;
+      }
+      await render(buildSuggestionSubmittedRich({ entry, isAdmin: isAdminUser }), { preferEdit: true });
+      return;
+    }
     if (isPrivate && (data === 'nav:quests' || data.startsWith('quest:claim:'))) {
       const [, , id, day] = data.split(':');
       const result = await mutateStore((store) => {
@@ -3843,6 +4318,201 @@ async function processIncomingCallbackQuery(
         return;
       }
 
+      if (data === 'adm:newcard') {
+        adminPromptSessions.delete(identity.telegramId);
+        await ack();
+        await startSuggestion(token, chatId!, identity, true, messageId);
+        return;
+      }
+
+      if (data.startsWith('adm:sq:')) {
+        adminPromptSessions.delete(identity.telegramId);
+        await ack();
+        await showSuggestionQueue(token, chatId!, Math.floor(Number(data.split(':')[2]) || 0), messageId);
+        return;
+      }
+
+      const menuMatch = /^adm:sm:([a-z]+):([a-f0-9]{12})$/.exec(data);
+      if (menuMatch && SUGGESTION_FIELD_MENU_SET.has(menuMatch[1])) {
+        const [, menu, id] = menuMatch;
+        const entry = snapshot.cardSuggestions?.[id];
+        if (!entry || entry.status !== 'pending') {
+          await ack('Предложение уже рассмотрено.', true);
+          return;
+        }
+        adminPromptSessions.delete(identity.telegramId);
+        await ack();
+        const catalog = [...STARTER_CARDS, ...snapshot.customCards];
+        await render(buildSuggestionFieldMenuRich({
+          entry,
+          menu: menu as SuggestionFieldMenu,
+          catalogClasses: listCatalogClasses(catalog),
+          catalogCollections: listCatalogCollections(catalog),
+        }), { preferEdit: true });
+        return;
+      }
+
+      const inputMatch = /^adm:si:([a-f0-9]{12}):([A-Za-z]+)$/.exec(data);
+      if (inputMatch && SUGGESTION_CUSTOM_FIELDS.has(inputMatch[2])) {
+        const [, id, field] = inputMatch;
+        const entry = snapshot.cardSuggestions?.[id];
+        if (!entry || entry.status !== 'pending') {
+          await ack('Предложение уже рассмотрено.', true);
+          return;
+        }
+        adminPromptSessions.set(identity.telegramId, {
+          mode: 'card_field',
+          suggestionId: id,
+          field: field as CardEditField,
+          expiresAt: Date.now() + 10 * 60_000,
+        });
+        await ack();
+        await render(buildSuggestionCustomPromptRich({ entry, field: field as CardEditField }), { preferEdit: true });
+        return;
+      }
+
+      const cancelInputMatch = /^adm:sxin:([a-f0-9]{12})$/.exec(data);
+      if (cancelInputMatch) {
+        adminPromptSessions.delete(identity.telegramId);
+        await ack();
+        await openSuggestionReview(token, chatId!, cancelInputMatch[1], identity.telegramId, messageId);
+        return;
+      }
+
+      const patchMatch = /^adm:sp:([a-f0-9]{12}):(cls|cx|col|st|dg|df|fn|ab|nf|hd|sp):([a-z0-9]+)$/.exec(data);
+      if (patchMatch) {
+        const [, id, key, val] = patchMatch;
+        const stayInNftMenu = key === 'nf' || key === 'hd' || key === 'sp';
+        const outcome = await mutateStore((store) => {
+          const item = store.cardSuggestions?.[id];
+          if (!item || item.status !== 'pending') return { ok: false as const, error: 'Предложение уже рассмотрено.' };
+          const catalog = [...STARTER_CARDS, ...store.customCards];
+          let nextCard: CardDefinition | undefined;
+          let error: string | undefined;
+          if (key === 'cls') {
+            if (!Object.hasOwn(CARD_CLASSES, val)) return { ok: false as const, error: 'Неизвестный класс.' };
+            nextCard = { ...item.card, ...CARD_CLASSES[val as keyof typeof CARD_CLASSES] };
+          } else if (key === 'cx') {
+            const label = listCatalogClasses(catalog)[Number(val)];
+            if (!label) return { ok: false as const, error: 'Класс не найден.' };
+            ({ card: nextCard, error } = updateSuggestionCardField(item.card, 'cardClass', label));
+          } else if (key === 'col') {
+            const label = listCatalogCollections(catalog)[Number(val)];
+            if (!label) return { ok: false as const, error: 'Коллекция не найдена.' };
+            ({ card: nextCard, error } = updateSuggestionCardField(item.card, 'collection', label));
+          } else if (key === 'st') {
+            ({ card: nextCard, error } = updateSuggestionCardField(item.card, 'stars', val));
+          } else if (key === 'dg') {
+            ({ card: nextCard, error } = updateSuggestionCardField(item.card, 'damage', val));
+          } else if (key === 'df') {
+            ({ card: nextCard, error } = updateSuggestionCardField(item.card, 'defense', val));
+          } else if (key === 'fn') {
+            ({ card: nextCard, error } = updateSuggestionCardField(item.card, 'frameFinish', val));
+          } else if (key === 'ab') {
+            ({ card: nextCard, error } = updateSuggestionCardField(item.card, 'ability', val === 'clear' ? '' : val));
+          } else if (key === 'nf') {
+            ({ card: nextCard, error } = updateSuggestionCardField(item.card, 'isNft', val === '1' ? 'да' : 'нет'));
+          } else if (key === 'hd') {
+            ({ card: nextCard, error } = updateSuggestionCardField(item.card, 'isHiddenInGacha', val === '1' ? 'да' : 'нет'));
+          } else if (key === 'sp') {
+            ({ card: nextCard, error } = updateSuggestionCardField(item.card, 'maxSupply', val));
+          }
+          if (error || !nextCard) return { ok: false as const, error: error ?? 'Изменение не сохранено.' };
+          item.card = nextCard;
+          item.revision = (item.revision ?? 0) + 1;
+          return { ok: true as const, entry: item, catalog };
+        });
+        if (!outcome.ok) {
+          await ack(outcome.error, true);
+          return;
+        }
+        await ack('Карточка обновлена');
+        if (stayInNftMenu) {
+          await render(buildSuggestionFieldMenuRich({
+            entry: outcome.entry,
+            menu: 'nft',
+            catalogClasses: listCatalogClasses(outcome.catalog),
+            catalogCollections: listCatalogCollections(outcome.catalog),
+          }), { preferEdit: true });
+        } else {
+          await openSuggestionReview(token, chatId!, id, identity.telegramId, messageId);
+        }
+        return;
+      }
+
+      const suggestion = /^adm:(sv|sc|sf|se|sa|sr|sx):([a-f0-9]{12})(?::([a-z0-9]+))?$/.exec(data);
+      if (suggestion) {
+        const [, action, id, value] = suggestion;
+        const entry = snapshot.cardSuggestions?.[id];
+        if (!entry || entry.status !== 'pending') {
+          await ack('Предложение уже рассмотрено.', true);
+          return;
+        }
+        if (action === 'sv') {
+          adminPromptSessions.delete(identity.telegramId);
+          await ack();
+          await openSuggestionReview(token, chatId!, id, identity.telegramId, messageId);
+        } else if (action === 'se') {
+          await ack();
+          await render(buildSuggestionFieldMenuRich({
+            entry,
+            menu: 'class',
+            catalogClasses: listCatalogClasses([...STARTER_CARDS, ...snapshot.customCards]),
+            catalogCollections: listCatalogCollections([...STARTER_CARDS, ...snapshot.customCards]),
+          }), { preferEdit: true });
+        } else if (action === 'sc' || action === 'sf') {
+          const updated = await mutateStore((store) => {
+            const item = store.cardSuggestions?.[id];
+            if (!item || item.status !== 'pending') return false;
+            if (action === 'sc' && value && Object.hasOwn(CARD_CLASSES, value)) {
+              Object.assign(item.card, CARD_CLASSES[value as keyof typeof CARD_CLASSES]);
+            } else if (action === 'sf' && value && Object.hasOwn(CARD_FINISHES, value)) {
+              item.card.frameFinish = value as keyof typeof CARD_FINISHES;
+            } else return false;
+            item.revision = (item.revision ?? 0) + 1;
+            return true;
+          });
+          await ack(updated ? 'Карточка обновлена' : 'Изменение не сохранено', !updated);
+          if (updated) await openSuggestionReview(token, chatId!, id, identity.telegramId, messageId);
+        } else if (action === 'sr') {
+          await ack();
+          await render(buildSuggestionRejectConfirmRich({ entry, rev: value ?? String(entry.revision ?? 0) }), {
+            preferEdit: true,
+          });
+        } else {
+          const result = await mutateStore((store) => {
+            const latest = store.cardSuggestions?.[id];
+            if (!latest || String(latest.revision ?? 0) !== value) {
+              return { error: 'Черновик обновился. Открой актуальный предпросмотр.' };
+            }
+            return decideSuggestion(store, id, identity.telegramId, action === 'sa', [...STARTER_CARDS, ...store.customCards], Date.now());
+          });
+          if (result.error || !result.entry) {
+            await ack(result.error ?? 'Не удалось сохранить решение.', true);
+            return;
+          }
+          const item = result.entry;
+          const isSelfReview = item.proposerId === identity.telegramId && item.origin !== 'admin';
+          await ack(action === 'sa' ? 'Карта добавлена в каталог' : 'Заявка отклонена');
+          await render(buildSuggestionDecisionRich({ entry: item, approved: action === 'sa', isSelfReview }), {
+            preferEdit: true,
+          });
+          if (item.origin === 'admin' || isSelfReview) return;
+          const authorPhoto = item.status === 'approved' ? await prepareCardPhotoForRich(item.card, true) : {};
+          await sendRichOrFallback(
+            token,
+            Number(item.proposerId),
+            buildSuggestionAuthorNoticeRich({
+              entry: item,
+              approved: item.status === 'approved',
+              photoMedia: authorPhoto.media,
+            }),
+            { attachFile: authorPhoto.attachFile }
+          ).catch(() => undefined);
+        }
+        return;
+      }
+
       if (data.startsWith('adm:users:')) {
         await ack();
         const page = Number(data.slice('adm:users:'.length)) || 0;
@@ -4106,6 +4776,15 @@ async function createServer() {
     next();
   });
 
+  app.get('/api/card-art/:id.jpg', async (req, res) => {
+    const id = req.params.id;
+    if (!/^[a-f0-9]{12}$/.test(id) || !(await readStore()).customCards.some((card) => card.imageUrl === `/api/card-art/${id}.jpg`)) {
+      res.sendStatus(404);
+      return;
+    }
+    res.sendFile(path.join(SUGGESTION_ART_DIR, `${id}.jpg`));
+  });
+
   app.get('/api/card-photo/:cardId.jpg', async (req, res) => {
     const cardId = String(req.params.cardId || '').trim();
     const store = await readStore();
@@ -4115,7 +4794,7 @@ async function createServer() {
       res.status(404).end();
       return;
     }
-    const img = await resolveCardImageBuffer(card.imageUrl);
+    const img = await resolveRenderedCard(card);
     if (!img) {
       res.status(404).end();
       return;

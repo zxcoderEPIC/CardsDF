@@ -358,7 +358,10 @@ export function buildHomeMenuRich(params: {
     bottomRow.push(btn('🌐 Открыть Mini App', { url: publicAppUrl }));
   }
   if (!isGroup && !isInline) {
-    blocks.push(btnRow(btn('🔥 Квесты и обмен', { cb: 'nav:quests' })));
+    blocks.push(btnRow(
+      btn('🔥 Квесты и обмен', { cb: 'nav:quests' }),
+      btn('🎨 Предложить карту', { cb: 'nav:suggest' }),
+    ));
   }
   if (!isInline) {
     bottomRow.push(btn('📤 Поделиться в чат', { switchInline: 'профиль' }));
@@ -1261,10 +1264,13 @@ export function buildHelpRich(params: {
     [cell(rtCode('/market')), cell('Рынок игроков (4★+)')],
     [cell(rtCode('/sell')), cell('Выставить карту: /sell Имя Цена')],
     [cell(rtCode('/promo')), cell('Активировать промокод')],
+    [cell(rtCode('/suggestcard')), cell('Предложить свою карту')],
     [cell(rtCode('/top')), cell('Таблица лидеров')],
   ];
   if (isAdmin && !isGroup) {
     cmdRows.push([cell(rtCode('/admin')), cell('Админ-панель (только в ЛС)')]);
+    cmdRows.push([cell(rtCode('/cardsuggest')), cell('Очередь предложенных карт')]);
+    cmdRows.push([cell(rtCode('/newcard')), cell('Создать карту от админа')]);
   }
 
   const blocks: RichBlock[] = [
@@ -1437,7 +1443,8 @@ export function buildAdminHomeRich(params: {
     btnRow(
       btn('👥 Игроки', { cb: 'adm:users:0', style: 'primary' }),
       btn('🎟 Промокоды', { cb: 'adm:promos:0', style: 'primary' }),
-      btn('💰 Выдать', { cb: 'adm:grant', style: 'success' })
+      btn('💰 Выдать', { cb: 'adm:grant', style: 'success' }),
+      btn('🎨 Предложения', { cb: 'adm:sq:0' })
     ),
     btnRow(
       btn('⚙️ Синхр. Bot API', { cb: 'adm:sync_bot' }),

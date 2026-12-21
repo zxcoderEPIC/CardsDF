@@ -1,3 +1,4 @@
+import type { CardSuggestion } from './cardSuggestions.ts';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -49,6 +50,7 @@ export interface PersistedBotStore {
   cardDropOverrides: Record<string, CardDropOverride>;
   economyOutbox?: EconomyFrame[];
   progressionPromoSeeded?: boolean;
+  cardSuggestions?: Record<string, CardSuggestion>;
 }
 
 const STORE_ROW_ID = 'primary';
@@ -288,6 +290,7 @@ function normalizeStore(raw: unknown): PersistedBotStore {
     cardDropOverrides: normalizedDropOverrides,
     economyOutbox: Array.isArray(parsed.economyOutbox) ? parsed.economyOutbox : [],
     progressionPromoSeeded: parsed.progressionPromoSeeded === true,
+    cardSuggestions: parsed.cardSuggestions && typeof parsed.cardSuggestions === 'object' ? parsed.cardSuggestions : {},
   };
 }
 
