@@ -39,7 +39,19 @@ export interface PullBatchResult {
   pityPullsAfterReset?: number;
 }
 
-export type AppTab = 'gacha' | 'album' | 'shop' | 'market' | 'twentyone' | 'packbattle' | 'leaderboard' | 'promo' | 'quests' | 'upload' | 'admin';
+export type AppTab =
+  | 'gacha'
+  | 'album'
+  | 'shop'
+  | 'market'
+  | 'trades'
+  | 'twentyone'
+  | 'packbattle'
+  | 'leaderboard'
+  | 'promo'
+  | 'quests'
+  | 'upload'
+  | 'admin';
 
 export interface PlayerProgress {
   credits: number;
@@ -66,6 +78,36 @@ export interface MarketListing {
   buyerId?: string;
   buyerName?: string;
   soldAt?: number;
+}
+
+export interface TradeCardItem {
+  cardId: string;
+  cardName: string;
+  stars: StarRarity;
+  serialNumber?: number;
+}
+
+export interface TradeSide {
+  credits: number;
+  card?: TradeCardItem;
+}
+
+export type TradeOfferStatus = 'pending' | 'accepted' | 'declined' | 'cancelled';
+
+export interface TradeOffer {
+  id: string;
+  shortCode: number;
+  fromPlayerId: string;
+  fromDisplayName: string;
+  toPlayerId: string;
+  toDisplayName: string;
+  offer: TradeSide;
+  request: TradeSide;
+  note?: string;
+  status: TradeOfferStatus;
+  createdAt: number;
+  resolvedAt?: number;
+  resolvedReason?: string;
 }
 
 export type PromoRewardType = 'credits' | 'card' | 'stars';

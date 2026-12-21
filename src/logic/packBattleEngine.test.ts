@@ -22,10 +22,12 @@ const PLAYERS_3: PackBattlePlayer[] = [
 
 test('packBattleEngine normalizes options and entry costs cleanly', () => {
   assert.equal(normalizePackBattleOpenCount(5), 5);
+  assert.equal(normalizePackBattleOpenCount(25), 25);
   assert.equal(normalizePackBattleOpenCount(999), 3);
   assert.equal(normalizePackBattleMaxPlayers(4), 4);
   assert.equal(normalizePackBattleMaxPlayers(1), 2);
   assert.equal(getPackBattleEntryCost(3), 300);
+  assert.equal(getPackBattleEntryCost(25), 2500);
 });
 
 test('resolvePackBattleMatch awards all drops to player with higher total stars', () => {

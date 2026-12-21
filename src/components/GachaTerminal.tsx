@@ -5,9 +5,11 @@ import {
   PITY_THRESHOLD,
   PULL_COST_FIVE,
   PULL_COST_SINGLE,
+  PULL_COST_TWENTYFIVE,
   filterPoolByCollection,
   getCardEffectiveWeight,
   getCardIncomePerSecond,
+  getPullCost,
   getUniqueCollections,
   isCardSoldOut,
 } from '../logic/gachaEngine';
@@ -25,7 +27,7 @@ interface GachaTerminalProps {
   lastPull: PullBatchResult | null;
   isOpening: boolean;
   bonusClaimed: boolean;
-  onPull: (count: 1 | 5, collectionFilter: string) => void;
+  onPull: (count: 1 | 5 | 25, collectionFilter: string) => void;
   onClaimSupply: () => void;
   onGoToUpload: () => void;
   onInspectCard: (card: CardDefinition) => void;
@@ -121,14 +123,14 @@ export function GachaTerminal({
         </div>
 
         {/* Pull Buttons */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
           <button
             type="button"
             disabled={isOpening || credits < PULL_COST_SINGLE}
             onClick={() => onPull(1, selectedCollection)}
-            className="df-btn df-btn-green py-3.5 px-4 flex flex-col items-center justify-center gap-0.5 cursor-pointer"
+            className="df-btn df-btn-green py-3.5 px-3 flex flex-col items-center justify-center gap-0.5 cursor-pointer"
           >
-            <span className="text-sm font-extrabold whitespace-nowrap">Открыть 1 карту</span>
+            <span className="text-sm font-extrabold whitespace-nowrap">Открыть ×1</span>
             <span className="text-xs font-tactical-mono font-bold text-[#e6ffd9]">
               {PULL_COST_SINGLE} кр.
             </span>
@@ -138,11 +140,23 @@ export function GachaTerminal({
             type="button"
             disabled={isOpening || credits < PULL_COST_FIVE}
             onClick={() => onPull(5, selectedCollection)}
-            className="df-btn df-btn-amber py-3.5 px-4 flex flex-col items-center justify-center gap-0.5 cursor-pointer"
+            className="df-btn df-btn-amber py-3.5 px-3 flex flex-col items-center justify-center gap-0.5 cursor-pointer"
           >
-            <span className="text-sm font-extrabold whitespace-nowrap">Открыть 5 карт</span>
+            <span className="text-sm font-extrabold whitespace-nowrap">Открыть ×5</span>
             <span className="text-xs font-tactical-mono font-bold text-[#fff3d1]">
               {PULL_COST_FIVE} кр.
+            </span>
+          </button>
+
+          <button
+            type="button"
+            disabled={isOpening || credits < PULL_COST_TWENTYFIVE}
+            onClick={() => onPull(25, selectedCollection)}
+            className="df-btn df-btn-amber py-3.5 px-3 flex flex-col items-center justify-center gap-0.5 cursor-pointer"
+          >
+            <span className="text-sm font-extrabold whitespace-nowrap">Открыть ×25</span>
+            <span className="text-xs font-tactical-mono font-bold text-[#fff3d1]">
+              {PULL_COST_TWENTYFIVE.toLocaleString('ru-RU')} кр.
             </span>
           </button>
         </div>
@@ -294,9 +308,17 @@ export function GachaTerminal({
               </span>
               <button
                 type="button"
-                disabled={credits < (lastPull.items.length === 5 ? PULL_COST_FIVE : PULL_COST_SINGLE)}
+                disabled={
+                  credits <
+                  getPullCost(
+                    lastPull.items.length === 25 ? 25 : lastPull.items.length === 5 ? 5 : 1
+                  )
+                }
                 onClick={() =>
-                  onPull(lastPull.items.length === 5 ? 5 : 1, selectedCollection)
+                  onPull(
+                    lastPull.items.length === 25 ? 25 : lastPull.items.length === 5 ? 5 : 1,
+                    selectedCollection
+                  )
                 }
                 className="df-btn df-btn-green px-4 py-2 text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
               >
@@ -325,7 +347,7 @@ export function GachaTerminal({
               Всё готово к открытию
             </p>
             <p className="text-xs text-[#d2ccb0] max-w-md">
-              Нажмите «Открыть 1 карту» или «Открыть 5 карт» слева. Каждая карта в коллекции приносит кредиты каждую секунду.
+              Нажмите «Открыть ×1», «Открыть ×5» или «Открыть ×25» слева. Каждая карта в коллекции приносит кредиты каждую секунду.
             </p>
           </div>
         )}

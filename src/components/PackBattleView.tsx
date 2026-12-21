@@ -191,7 +191,9 @@ export function PackBattleView({
 
   useEffect(() => clearTimers, [clearTimers]);
 
-  const arenaCredits = credits;
+  const arenaCredits = !isTelegramUser
+    ? (onlineLobby.webWallet?.credits ?? 600)
+    : credits;
 
   const entryCost = getPackBattleEntryCost(openCount);
 
@@ -272,7 +274,7 @@ export function PackBattleView({
     setWheelSettled(false);
     setRevealCompleted(false);
 
-    const stepMs = 460;
+    const stepMs = activeRoom.openCount >= 20 ? 140 : 460;
     for (let r = 1; r <= activeRoom.openCount; r += 1) {
       const tid = window.setTimeout(() => {
         setRevealedRounds(r);
@@ -316,7 +318,6 @@ export function PackBattleView({
           playerName: playerName.trim() || 'Игрок',
           openCount,
           maxPlayers,
-          ...(isTelegramUser ? {} : { clientCredits: credits }),
         }),
       });
       const data = (await res.json()) as {
@@ -356,7 +357,6 @@ export function PackBattleView({
         body: JSON.stringify({
           playerId,
           playerName: playerName.trim() || 'Игрок',
-          ...(isTelegramUser ? {} : { clientCredits: credits }),
         }),
       });
       const data = (await res.json()) as {
@@ -718,7 +718,7 @@ export function PackBattleView({
 
             <div className="space-y-2">
               <div className="text-xs font-bold text-[#e6e0c5]">Количество открытий карт</div>
-              <div className="grid grid-cols-5 gap-1.5">
+              <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
                 {PACK_BATTLE_OPEN_OPTIONS.map((cnt) => {
                   const selected = openCount === cnt;
                   return (

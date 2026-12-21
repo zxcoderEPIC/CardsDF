@@ -8,6 +8,7 @@ import type {
 
 export const PULL_COST_SINGLE = 150;
 export const PULL_COST_FIVE = 600;
+export const PULL_COST_TWENTYFIVE = 3000;
 export const PITY_THRESHOLD = 60;
 export const SUPPLY_DROP_AMOUNT = 500;
 
@@ -79,7 +80,8 @@ export const RARITY_COLORS: Record<
   },
 };
 
-export function getPullCost(count: 1 | 5): number {
+export function getPullCost(count: 1 | 5 | 25): number {
+  if (count === 25) return PULL_COST_TWENTYFIVE;
   return count === 5 ? PULL_COST_FIVE : PULL_COST_SINGLE;
 }
 
@@ -162,7 +164,7 @@ export function pickWeightedCard(
 
 export function performGachaPull(params: {
   pool: CardDefinition[];
-  count: 1 | 5;
+  count: 1 | 5 | 25;
   currentCredits: number;
   ownedCounts: Record<string, number>;
   pityCounter: number;

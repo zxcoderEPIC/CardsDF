@@ -19,6 +19,7 @@ interface CardHoldersResponse {
   query: string;
   cardId: string | null;
   totalPlayers: number;
+  totalCatalogCards?: number;
   groups: PublicCardHolderSearchGroup[];
 }
 
@@ -114,7 +115,9 @@ export function LeaderboardView({ currentPlayerId, initialMetric = 'credits' }: 
     setHoldersLoading(true);
     setHoldersError(null);
     try {
-      const res = await fetch(`/api/cards/holders?q=${encodeURIComponent(q.trim())}`, { headers: buildAuthHeaders() });
+      const res = await fetch(`/api/cards/holders?q=${encodeURIComponent(q.trim())}`, {
+        headers: buildAuthHeaders(),
+      });
       if (!res.ok) {
         throw new Error('Не удалось выполнить поиск владельцев');
       }
@@ -168,7 +171,9 @@ export function LeaderboardView({ currentPlayerId, initialMetric = 'credits' }: 
               </h1>
               <p className="text-xs text-[#d2ccb0] mt-0.5">
                 Игроков в базе: {activeTab === 'search' ? holdersData?.totalPlayers ?? data?.totalPlayers ?? 0 : data?.totalPlayers ?? 0} · Карт в каталоге:{' '}
-                {data?.totalCatalogCards ?? 0}
+                {activeTab === 'search'
+                  ? holdersData?.totalCatalogCards ?? data?.totalCatalogCards ?? 0
+                  : data?.totalCatalogCards ?? 0}
               </p>
             </div>
           </div>
@@ -229,7 +234,7 @@ export function LeaderboardView({ currentPlayerId, initialMetric = 'credits' }: 
                   type="text"
                   value={searchInput}
                   onChange={(e) => setSearchInput(e.target.value)}
-                  placeholder="Название карты, коллекция, класс или «nft»..."
+                  placeholder="Название (нфт эпик, Epic NFT), коллекция, класс или «nft»..."
                   aria-label="Поиск карты у игроков"
                   className="w-full bg-[#151811] border-2 border-[#595434] focus:border-[#ffd84d] outline-none px-3 py-2 text-xs sm:text-sm text-[#f4f1e1] placeholder-[#8f896c]"
                 />

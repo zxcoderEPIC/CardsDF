@@ -52,6 +52,7 @@ interface AdminPanelProps {
   localCredits: number;
   localStars: number;
   onGrantLocalCurrency: (currency: 'credits' | 'stars', amount: number) => void;
+  onCardGranted?: () => void;
   onFullResetComplete?: (resetEpoch: number) => void;
 }
 
@@ -99,6 +100,7 @@ export function AdminPanel({
   localCredits,
   localStars,
   onGrantLocalCurrency,
+  onCardGranted,
   onFullResetComplete,
 }: AdminPanelProps) {
   const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
@@ -254,6 +256,7 @@ export function AdminPanel({
         type: 'ok',
         text: `Выдана карта «${data.card.name}»${serialText} игроку ${playerLabel}.`,
       });
+      onCardGranted?.();
       await loadOverview();
     } catch {
       setGrantCardFeedback({ type: 'err', text: 'Сервер недоступен.' });
@@ -687,12 +690,20 @@ export function AdminPanel({
                     onChange={(e) => setPromoCardId(e.target.value)}
                     className="w-full bg-[#181c12] border border-[#635d38] px-3 py-2 text-xs text-[#f4f1e1] focus:outline-none focus:border-[#f2cb46]"
                   >
-                    {sortedCards.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.stars}★ {c.name}
-                        {typeof c.maxSupply === 'number' ? ` (лимит ${c.maxSupply})` : ''}
-                      </option>
-                    ))}
+                    {sortedCards.map((c) => {
+                      const tags = [
+                        c.isNft ? 'NFT' : '',
+                        typeof c.maxSupply === 'number' ? `лимит ${c.maxSupply}` : '',
+                      ]
+                        .filter(Boolean)
+                        .join(', ');
+                      return (
+                        <option key={c.id} value={c.id}>
+                          {c.stars}★ {c.name}
+                          {tags ? ` [${tags}]` : ''}
+                        </option>
+                      );
+                    })}
                   </select>
                 </>
               )}

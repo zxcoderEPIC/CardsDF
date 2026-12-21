@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { eq } from 'drizzle-orm';
-import type { CardDefinition, MarketListing, PromoCodeRecord } from '../src/types/gacha.ts';
+import type { CardDefinition, MarketListing, PromoCodeRecord, TradeOffer } from '../src/types/gacha.ts';
 import type { BotUserRecord } from '../src/logic/telegramBotEngine.ts';
 import type { TwentyOneMatchRecord, TwentyOneProfile } from '../src/logic/twentyOneEngine.ts';
 import { INITIAL_RATING } from '../src/logic/twentyOneEngine.ts';
@@ -10,7 +10,10 @@ import type { PackBattleRoom } from '../src/logic/packBattleEngine.ts';
 import { db, isSqlConfigured } from '../src/db/index.ts';
 import { botStoreState } from '../src/db/schema.ts';
 import {
-  archiveEconomyFrames, economyContext, makeEconomyFrame, type EconomyFrame,
+  archiveEconomyFrames,
+  economyContext,
+  makeEconomyFrame,
+  type EconomyFrame,
 } from './economyJournal.ts';
 
 export interface WebWalletRecord {
@@ -36,6 +39,7 @@ export interface PersistedBotStore {
   twentyOneMatches: Record<string, TwentyOneMatchRecord>;
   packBattleRooms: Record<string, PackBattleRoom>;
   webWallets: Record<string, WebWalletRecord>;
+  tradeOffers: TradeOffer[];
   economyOutbox?: EconomyFrame[];
   progressionPromoSeeded?: boolean;
 }
@@ -65,6 +69,7 @@ const DEFAULT_STORE: PersistedBotStore = {
   twentyOneMatches: {},
   packBattleRooms: {},
   webWallets: {},
+  tradeOffers: [],
 };
 
 let writeQueue: Promise<void> = Promise.resolve();
@@ -99,6 +104,7 @@ function createEmptyStore(): PersistedBotStore {
     twentyOneMatches: {},
     packBattleRooms: {},
     webWallets: {},
+    tradeOffers: [],
   };
 }
 
@@ -234,6 +240,7 @@ function normalizeStore(raw: unknown): PersistedBotStore {
       parsed.webWallets && typeof parsed.webWallets === 'object'
         ? parsed.webWallets
         : {},
+    tradeOffers: Array.isArray(parsed.tradeOffers) ? parsed.tradeOffers : [],
     economyOutbox: Array.isArray(parsed.economyOutbox) ? parsed.economyOutbox : [],
     progressionPromoSeeded: parsed.progressionPromoSeeded === true,
   };

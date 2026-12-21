@@ -1,4 +1,4 @@
-import { Coins, Flame, ShieldCheck, ShoppingBag, Spade, Star, Store, Swords, Ticket, Trophy, Volume2, VolumeX } from 'lucide-react';
+import { ArrowLeftRight, Coins, Flame, ShieldCheck, ShoppingBag, Spade, Star, Store, Swords, Ticket, Trophy, Volume2, VolumeX } from 'lucide-react';
 import type { AppTab } from '../types/gacha';
 
 interface TopCommandBarProps {
@@ -9,6 +9,7 @@ interface TopCommandBarProps {
   isAdmin: boolean;
   displayName?: string | null;
   isTelegramUser?: boolean;
+  incomingTradesCount?: number;
   muted: boolean;
   onToggleMute: () => void;
   onGoHome: () => void;
@@ -22,6 +23,7 @@ export function TopCommandBar({
   isAdmin,
   displayName,
   isTelegramUser = false,
+  incomingTradesCount = 0,
   muted,
   onToggleMute,
   onGoHome,
@@ -29,6 +31,11 @@ export function TopCommandBar({
   const navItems: Array<{ id: AppTab; label: string; icon: React.ReactNode }> = [
     { id: 'market', label: 'Рынок', icon: <Store className="w-3.5 h-3.5 shrink-0" /> },
     { id: 'quests', label: 'Квесты', icon: <Flame className="w-3.5 h-3.5 shrink-0" /> },
+    {
+      id: 'trades',
+      label: incomingTradesCount > 0 ? `Трейды (${incomingTradesCount})` : 'Трейды',
+      icon: <ArrowLeftRight className="w-3.5 h-3.5 shrink-0" />,
+    },
     { id: 'packbattle', label: 'Батл', icon: <Swords className="w-3.5 h-3.5 shrink-0" /> },
     { id: 'shop', label: 'Магазин', icon: <ShoppingBag className="w-3.5 h-3.5 shrink-0" /> },
     { id: 'twentyone', label: '21', icon: <Spade className="w-3.5 h-3.5 shrink-0" /> },

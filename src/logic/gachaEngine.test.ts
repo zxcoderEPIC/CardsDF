@@ -4,6 +4,7 @@ import { STARTER_CARDS } from '../catalog/starterCards';
 import {
   PULL_COST_FIVE,
   PULL_COST_SINGLE,
+  PULL_COST_TWENTYFIVE,
   PITY_THRESHOLD,
   calculateDismantleCredits,
   calculateTotalIncomePerSecond,
@@ -737,4 +738,18 @@ test('isNft flag assigns sequential serials without forcing rarity, supply cap, 
     rng: () => 0.1,
   });
   assert.equal(resSecond.items[0].serialNumber, 2);
+});
+
+test('performGachaPull supports 25x bulk opening at 3000 credits', () => {
+  assert.equal(PULL_COST_TWENTYFIVE, 3000);
+  const res25 = performGachaPull({
+    pool: STARTER_CARDS,
+    count: 25,
+    currentCredits: 3000,
+    ownedCounts: {},
+    pityCounter: 0,
+    rng: () => 0.2,
+  });
+  assert.equal(res25.spentCredits, 3000);
+  assert.equal(res25.items.length, 25);
 });

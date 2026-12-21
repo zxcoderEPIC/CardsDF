@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { STARTER_CARDS } from './catalog/starterCards';
 import { addSerial, removeOneSerial } from './logic/marketEngine';
 import type {
@@ -35,6 +35,7 @@ import { PixelMapBackdrop } from './components/PixelMapBackdrop';
 import { PromoView, type RedeemedPromoReward, type SyncedTelegramWallet } from './components/PromoView';
 import { ShopView } from './components/ShopView';
 import { TopCommandBar } from './components/TopCommandBar';
+import { TradeView } from './components/TradeView';
 import { TwentyOneView } from './components/TwentyOneView';
 import { PackBattleView } from './components/PackBattleView';
 import { ProgressionView, requestProgression } from './components/ProgressionView';
@@ -163,6 +164,21 @@ export default function App() {
       setActiveTab('market');
     }
   }, [activeTab, isAdmin]);
+
+  // Refresh Telegram wallet automatically when another player accepts a live trade
+  const seenAcceptedTradesRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    let sawNewAccepted = false;
+    for (const t of onlineLobby.trades.history) {
+      if (t.status === 'accepted' && !seenAcceptedTradesRef.current.has(t.id)) {
+        seenAcceptedTradesRef.current.add(t.id);
+        sawNewAccepted = true;
+      }
+    }
+    if (sawNewAccepted && isTelegramUser) {
+      void refreshAuth();
+    }
+  }, [onlineLobby.trades.history, isTelegramUser, refreshAuth]);
 
   // Sync custom cards from server (includes cards created in bot/web)
   useEffect(() => {
@@ -602,6 +618,7 @@ export default function App() {
           isAdmin={isAdmin}
           displayName={tgDisplayName}
           isTelegramUser={isTelegramUser}
+          incomingTradesCount={onlineLobby.trades.incoming.length}
           muted={muted}
           onToggleMute={handleToggleMute}
           onGoHome={() => handleSelectTab('market')}
@@ -632,6 +649,42 @@ export default function App() {
               onInspectCard={(card) => {
                 tacticalAudio.playClick();
                 setInspectedCard(card);
+              }}
+            />
+          )}
+
+          {activeTab === 'trades' && (
+            <TradeView
+              allCards={allCards}
+              playerId={effectivePlayerId}
+              playerName={effectivePlayerName}
+              isTelegramUser={isTelegramUser}
+              credits={
+                isTelegramUser
+                  ? effectiveCredits
+                  : (onlineLobby.webWallet?.credits ?? 0)
+              }
+              ownedCounts={
+                isTelegramUser
+                  ? effectiveOwnedCounts
+                  : (onlineLobby.webWallet?.ownedCounts ?? {})
+              }
+              ownedSerials={
+                isTelegramUser
+                  ? effectiveOwnedSerials
+                  : (onlineLobby.webWallet?.ownedSerials ?? {})
+              }
+              trades={onlineLobby.trades}
+              connected={onlineLobby.connected}
+              onInspectCard={(card) => {
+                tacticalAudio.playClick();
+                setInspectedCard(card);
+              }}
+              onSyncAfterTrade={async () => {
+                await onlineLobby.refreshLobby();
+                if (isTelegramUser) {
+                  await refreshAuth();
+                }
               }}
             />
           )}
@@ -705,17 +758,14 @@ export default function App() {
                 tacticalAudio.playClick();
                 setInspectedCard(card);
               }}
-              onCreditsChange={(delta, creditsAfter) => {
+              onCreditsChange={(_delta, creditsAfter) => {
                 if (isTelegramUser) {
                   if (typeof creditsAfter === 'number') {
                     setTgWallet((prev) => (prev ? { ...prev, credits: creditsAfter } : prev));
                   }
                   void refreshAuth();
-                } else {
-                  setProgress((prev) => ({
-                    ...prev,
-                    credits: Math.max(0, prev.credits + delta),
-                  }));
+                } else if (typeof creditsAfter === 'number') {
+                  onlineLobby.setWebWalletCredits(creditsAfter);
                 }
               }}
               onSyncAfterBattle={(wonRoom: PackBattleRoom | null) => {
@@ -770,6 +820,10 @@ export default function App() {
               localCredits={effectiveCredits}
               localStars={effectiveStars}
               onGrantLocalCurrency={handleGrantLocalCurrency}
+              onCardGranted={() => {
+                void refreshAuth();
+                void refreshMarket();
+              }}
               onFullResetComplete={(newResetEpoch) => {
                 saveResetEpoch(newResetEpoch);
                 setProgress({ ...DEFAULT_PROGRESS });

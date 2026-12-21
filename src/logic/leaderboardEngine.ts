@@ -298,6 +298,133 @@ export type PublicCardHolderSearchGroup = Omit<CardHolderSearchGroup, 'holders'>
   holders: Array<Omit<CardHolderSearchGroup['holders'][number], 'telegramId'> & { isViewer: boolean }>;
 };
 
+const CYRILLIC_TO_LATIN_SEARCH_MAP: Record<string, string> = {
+  а: 'a',
+  б: 'b',
+  в: 'v',
+  г: 'g',
+  д: 'd',
+  е: 'e',
+  ё: 'e',
+  ж: 'zh',
+  з: 'z',
+  и: 'i',
+  й: 'i',
+  к: 'k',
+  л: 'l',
+  м: 'm',
+  н: 'n',
+  о: 'o',
+  п: 'p',
+  р: 'r',
+  с: 's',
+  т: 't',
+  у: 'u',
+  ф: 'f',
+  х: 'h',
+  ц: 'ts',
+  ч: 'ch',
+  ш: 'sh',
+  щ: 'shch',
+  ъ: '',
+  ы: 'i',
+  ь: '',
+  э: 'e',
+  ю: 'u',
+  я: 'ya',
+};
+
+export function toPhoneticSearchKey(raw: string): string {
+  const lower = raw.trim().toLowerCase().replace(/ё/g, 'е');
+  let latin = '';
+  for (const ch of lower) {
+    latin += CYRILLIC_TO_LATIN_SEARCH_MAP[ch] ?? ch;
+  }
+  return latin
+    .replace(/ch/g, '\u0001')
+    .replace(/sh/g, '\u0002')
+    .replace(/ph/g, 'f')
+    .replace(/qu/g, 'kv')
+    .replace(/w/g, 'v')
+    .replace(/y/g, 'i')
+    .replace(/c/g, 'k')
+    .replace(/x/g, 'ks')
+    .replace(/j/g, 'i')
+    .replace(/\u0001/g, 'ch')
+    .replace(/\u0002/g, 'sh')
+    .replace(/([a-z])\1+/g, '$1');
+}
+
+function isNftLikeCard(card: Pick<CardDefinition, 'name' | 'isNft'>): boolean {
+  return Boolean(card.isNft) || /\bnft\b/i.test(card.name);
+}
+
+export function matchesCardSearchQuery(card: CardDefinition, rawQuery: string): boolean {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return true;
+  if (q === 'nft' || q === 'нфт') {
+    return isNftLikeCard(card);
+  }
+  if (q === 'лимит' || q === 'лимитка' || q === 'limited') {
+    return typeof card.maxSupply === 'number';
+  }
+
+  const nameLower = card.name.toLowerCase();
+  const collectionLower = card.collection.toLowerCase();
+  const classLower = card.cardClass.toLowerCase();
+  const idLower = card.id.toLowerCase();
+
+  const nameKey = toPhoneticSearchKey(card.name);
+  const collectionKey = toPhoneticSearchKey(card.collection);
+  const classKey = toPhoneticSearchKey(card.cardClass);
+  const nftCard = isNftLikeCard(card);
+  const limitedCard = typeof card.maxSupply === 'number';
+
+  const singleMatches = (term: string): boolean => {
+    const t = term.trim().toLowerCase();
+    if (!t) return false;
+    if (t === 'nft' || t === 'нфт') return nftCard;
+    if (t === 'лимит' || t === 'лимитка' || t === 'limited') return limitedCard;
+
+    if (
+      nameLower.includes(t) ||
+      collectionLower.includes(t) ||
+      classLower.includes(t) ||
+      idLower === t
+    ) {
+      return true;
+    }
+
+    const tKey = toPhoneticSearchKey(t);
+    if (!tKey) return false;
+    return (
+      nameKey.includes(tKey) ||
+      collectionKey.includes(tKey) ||
+      classKey.includes(tKey)
+    );
+  };
+
+  if (singleMatches(q)) return true;
+  const tokens = q.split(/\s+/).filter(Boolean);
+  return tokens.length > 1 && tokens.every((t) => singleMatches(t));
+}
+
+export function findBestCardByQuery(
+  allCards: CardDefinition[],
+  rawQuery: string
+): CardDefinition | undefined {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return undefined;
+  const qKey = toPhoneticSearchKey(q);
+  return (
+    allCards.find((c) => c.id.toLowerCase() === q) ??
+    allCards.find((c) => c.name.trim().toLowerCase() === q) ??
+    allCards.find((c) => toPhoneticSearchKey(c.name) === qKey) ??
+    allCards.find((c) => c.name.toLowerCase().includes(q)) ??
+    allCards.find((c) => matchesCardSearchQuery(c, q))
+  );
+}
+
 export function searchCardHolders(params: {
   users: BotUserRecord[];
   allCards: CardDefinition[];
@@ -322,26 +449,17 @@ export function searchCardHolders(params: {
   if (trimmedCardId) {
     matchedCards = allCards.filter((c) => c.id === trimmedCardId);
   } else if (q) {
-    const tokens = q.split(/\s+/).filter(Boolean);
-    matchedCards = allCards.filter((c) => {
-      if (q === 'nft' || q === 'нфт') {
-        return Boolean(c.isNft);
-      }
-      if (q === 'лимит' || q === 'лимитка' || q === 'limited') {
-        return typeof c.maxSupply === 'number';
-      }
-      const singleMatches = (term: string) =>
-        c.name.toLowerCase().includes(term) ||
-        c.collection.toLowerCase().includes(term) ||
-        c.cardClass.toLowerCase().includes(term) ||
-        (Boolean(c.isNft) && (term === 'nft' || term === 'нфт')) ||
-        (typeof c.maxSupply === 'number' &&
-          (term === 'лимит' || term === 'лимитка' || term === 'limited')) ||
-        c.id.toLowerCase() === term;
-
-      if (singleMatches(q)) return true;
-      return tokens.length > 1 && tokens.every((t) => singleMatches(t));
-    });
+    const qKey = toPhoneticSearchKey(q);
+    matchedCards = allCards
+      .filter((c) => matchesCardSearchQuery(c, q))
+      .sort((a, b) => {
+        const aExact = a.name.trim().toLowerCase() === q || toPhoneticSearchKey(a.name) === qKey ? 1 : 0;
+        const bExact = b.name.trim().toLowerCase() === q || toPhoneticSearchKey(b.name) === qKey ? 1 : 0;
+        if (bExact !== aExact) return bExact - aExact;
+        if (Boolean(b.isNft) !== Boolean(a.isNft)) return Number(Boolean(b.isNft)) - Number(Boolean(a.isNft));
+        if (b.stars !== a.stars) return b.stars - a.stars;
+        return (a.maxSupply ?? 9999) - (b.maxSupply ?? 9999);
+      });
   } else {
     matchedCards = [...allCards].sort((a, b) => {
       if (Boolean(b.isNft) !== Boolean(a.isNft)) return Number(Boolean(b.isNft)) - Number(Boolean(a.isNft));
@@ -350,7 +468,7 @@ export function searchCardHolders(params: {
     });
   }
 
-  const maxCards = Math.max(1, Math.min(25, Math.floor(limitCards)));
+  const maxCards = Math.max(1, Math.min(50, Math.floor(limitCards)));
   const maxHolders = Math.max(1, Math.min(100, Math.floor(limitHoldersPerCard)));
 
   const groups: CardHolderSearchGroup[] = [];

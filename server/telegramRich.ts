@@ -4,11 +4,13 @@ import type {
   PromoCodeRecord,
   PullBatchResult,
   StarRarity,
+  TradeOffer,
 } from '../src/types/gacha.ts';
 import {
   PITY_THRESHOLD,
   PULL_COST_FIVE,
   PULL_COST_SINGLE,
+  PULL_COST_TWENTYFIVE,
   calculateTotalIncomePerSecond,
   getCardIncomePerSecond,
 } from '../src/logic/gachaEngine.ts';
@@ -34,6 +36,7 @@ import {
   type BotUserRecord,
 } from '../src/logic/telegramBotEngine.ts';
 import { INITIAL_RATING, getRatingRankInfo } from '../src/logic/twentyOneEngine.ts';
+import { formatTradeSideSummary } from '../src/logic/tradeEngine.ts';
 
 // ---------------------------------------------------------------------------
 // Bot API 10.5 RichMessage Primitives (modeled after @blgbottgbot)
@@ -325,14 +328,16 @@ export function buildHomeMenuRich(params: {
     para(subtitle),
     table(rows, { bordered: true, compact: true }),
     btnRow(
-      btn(`🎴 Открыть ×1 (${PULL_COST_SINGLE})`, { cb: 'act:pull1', style: 'success' }),
-      btn(`📦 Открыть ×5 (${PULL_COST_FIVE})`, { cb: 'act:pull5', style: 'primary' })
+      btn(`🎴 ×1 (${PULL_COST_SINGLE})`, { cb: 'act:pull1', style: 'success' }),
+      btn(`📦 ×5 (${PULL_COST_FIVE})`, { cb: 'act:pull5', style: 'primary' }),
+      btn(`⚡ ×25 (${PULL_COST_TWENTYFIVE})`, { cb: 'act:pull25', style: 'primary' })
     ),
     btnRow(
       btn(farm.pendingCredits > 0 ? `💰 Фарм (+${farm.pendingCredits})` : '💰 Фарм', {
         cb: 'act:farm',
       }),
-      btn('🃏 Мои карты', { cb: 'nav:cards:0' }),
+      btn('🃏 Карты', { cb: 'nav:cards:0' }),
+      btn('🤝 Трейды', { cb: 'nav:trades' }),
       btn('🏆 Топ', { cb: 'top:credits' })
     ),
     btnRow(
@@ -487,13 +492,16 @@ export function buildSinglePullRich(params: {
 
   const p1Cb = nextNonce ? `act:pull1:${nextNonce}` : 'act:pull1';
   const p5Cb = nextNonce ? `act:pull5:${nextNonce}` : 'act:pull5';
+  const p25Cb = nextNonce ? `act:pull25:${nextNonce}` : 'act:pull25';
   blocks.push(
     btnRow(
-      btn(`🔄 Ещё ×1 (${PULL_COST_SINGLE})`, { cb: p1Cb, style: 'success' }),
-      btn(`📦 ×5 (${PULL_COST_FIVE})`, { cb: p5Cb, style: 'primary' })
+      btn(`🔄 ×1 (${PULL_COST_SINGLE})`, { cb: p1Cb, style: 'success' }),
+      btn(`📦 ×5 (${PULL_COST_FIVE})`, { cb: p5Cb, style: 'primary' }),
+      btn(`⚡ ×25 (${PULL_COST_TWENTYFIVE})`, { cb: p25Cb, style: 'primary' })
     ),
     btnRow(
       btn('🃏 Мои карты', { cb: 'nav:cards:0' }),
+      btn('🤝 Трейды', { cb: 'nav:trades' }),
       btn('🏠 Меню', { cb: 'nav:home' })
     )
   );
@@ -557,6 +565,84 @@ export function buildMultiPullRich(params: {
 
   const p1Cb = nextNonce ? `act:pull1:${nextNonce}` : 'act:pull1';
   const p5Cb = nextNonce ? `act:pull5:${nextNonce}` : 'act:pull5';
+  const p25Cb = nextNonce ? `act:pull25:${nextNonce}` : 'act:pull25';
+  const isLargeBatch = result.items.length > 10;
+
+  let displayDropRows: RichTableCell[][];
+  let inspectCandidates: CardDefinition[];
+
+  if (!isLargeBatch) {
+    displayDropRows = dropRows;
+    inspectCandidates = result.items.slice(0, 5).map((it) => it.card);
+  } else {
+    const grouped = new Map<
+      string,
+      {
+        card: CardDefinition;
+        count: number;
+        newCount: number;
+        refund: number;
+        serials: number[];
+      }
+    >();
+    for (const item of result.items) {
+      const entry = grouped.get(item.card.id) ?? {
+        card: item.card,
+        count: 0,
+        newCount: 0,
+        refund: 0,
+        serials: [],
+      };
+      entry.count += 1;
+      if (item.isNew) entry.newCount += 1;
+      entry.refund += item.duplicateRefund;
+      if (typeof item.serialNumber === 'number') entry.serials.push(item.serialNumber);
+      grouped.set(item.card.id, entry);
+    }
+    const sortedGroups = Array.from(grouped.values()).sort(
+      (a, b) => b.card.stars - a.card.stars || b.newCount - a.newCount || b.count - a.count
+    );
+
+    displayDropRows = [
+      [
+        cell('×', { header: true, align: 'center' }),
+        cell('Карта', { header: true }),
+        cell('★', { header: true, align: 'center' }),
+        cell('Итог', { header: true, align: 'right' }),
+      ],
+    ];
+    for (const g of sortedGroups.slice(0, 18)) {
+      const serial =
+        g.serials.length > 0
+          ? ` ${g.serials.map((s) => formatSerialBadge(s, g.card.maxSupply)).join(',')}`
+          : '';
+      const outcome =
+        g.newCount > 0
+          ? `НОВАЯ +${getCardIncomePerSecond(g.card)}/с`
+          : `+${g.refund} кр.`;
+      displayDropRows.push([
+        cell(`×${g.count}`, { align: 'center' }),
+        cell(rtBold(`${g.card.name}${serial}`)),
+        cell(starsStr(g.card.stars), { align: 'center' }),
+        cell(outcome, { align: 'right' }),
+      ]);
+    }
+    if (sortedGroups.length > 18) {
+      const hiddenCount = sortedGroups.length - 18;
+      displayDropRows.push([
+        cell('+', { align: 'center' }),
+        cell(`и ещё ${hiddenCount} уник. карт`),
+        cell('…', { align: 'center' }),
+        cell('', { align: 'right' }),
+      ]);
+    }
+    inspectCandidates = sortedGroups.slice(0, 5).map((g) => g.card);
+  }
+
+  const repeatLabel = isLargeBatch ? `🔄 Ещё ×25 (${PULL_COST_TWENTYFIVE})` : `🔄 Ещё ×5 (${PULL_COST_FIVE})`;
+  const repeatCb = isLargeBatch ? p25Cb : p5Cb;
+  const altLabel = isLargeBatch ? `📦 ×5 (${PULL_COST_FIVE})` : `⚡ ×25 (${PULL_COST_TWENTYFIVE})`;
+  const altCb = isLargeBatch ? p5Cb : p25Cb;
 
   const blocks: RichBlock[] = [
     heading(`📦 Открытие ×${result.items.length} (-${result.spentCredits} кр.)`, 2),
@@ -565,15 +651,16 @@ export function buildMultiPullRich(params: {
     blocks.push(photoBlock(photoMedia, photoCaption || 'Выпала NFT-карта!'));
   }
   blocks.push(
-    table(dropRows, { bordered: true, compact: true }),
+    table(displayDropRows, { bordered: true, compact: true }),
     table(summaryRows, { bordered: true, compact: true }),
     btnRow(
-      ...result.items.slice(0, 5).map((item, idx) =>
-        btn(`${idx + 1}. ${item.card.name.slice(0, 12)}`, { cb: `inspect:${item.card.id}` })
+      ...inspectCandidates.map((c, idx) =>
+        btn(`${idx + 1}. ${c.name.slice(0, 12)}`, { cb: `inspect:${c.id}` })
       )
     ),
     btnRow(
-      btn(`🔄 Ещё ×5 (${PULL_COST_FIVE})`, { cb: p5Cb, style: 'primary' }),
+      btn(repeatLabel, { cb: repeatCb, style: 'primary' }),
+      btn(altLabel, { cb: altCb }),
       btn(`🎴 ×1 (${PULL_COST_SINGLE})`, { cb: p1Cb, style: 'success' }),
       btn('🏠 Меню', { cb: 'nav:home' })
     )
@@ -851,8 +938,9 @@ export function buildFarmRich(params: {
       { bordered: true, compact: true }
     ),
     btnRow(
-      btn(`🎴 Открыть ×1 (${PULL_COST_SINGLE})`, { cb: 'act:pull1', style: 'success' }),
+      btn(`🎴 ×1 (${PULL_COST_SINGLE})`, { cb: 'act:pull1', style: 'success' }),
       btn(`📦 ×5 (${PULL_COST_FIVE})`, { cb: 'act:pull5', style: 'primary' }),
+      btn(`⚡ ×25 (${PULL_COST_TWENTYFIVE})`, { cb: 'act:pull25', style: 'primary' }),
       btn('🏠 Меню', { cb: 'nav:home' })
     ),
   ]);
@@ -1161,11 +1249,14 @@ export function buildHelpRich(params: {
     [cell('Команда', { header: true }), cell('Что делает', { header: true })],
     [cell(rtCode('/start')), cell('Главное меню с кнопками')],
     [cell(rtCode('/cardsdf')), cell(`Открыть 1 карту (${PULL_COST_SINGLE} кр.)`)],
+    [cell(rtCode('/pull5')), cell(`Открыть 5 карт (${PULL_COST_FIVE} кр.)`)],
+    [cell(rtCode('/pull25')), cell(`Открыть 25 карт (${PULL_COST_TWENTYFIVE} кр.)`)],
     [cell(rtCode('/balance')), cell('Профиль, доход и рейтинг 21')],
     [cell(rtCode('/farm')), cell('Собрать накопленный фарм')],
     [cell(rtCode('/daily')), cell('Ежедневная награда +300–500 кр.')],
     [cell(rtCode('/cards')), cell('Альбом твоих карт')],
     [cell(rtCode('/holders')), cell('Поиск карты у игроков')],
+    [cell(rtCode('/trade')), cell('Трейды картами и кредитами')],
     [cell(rtCode('/shop')), cell('Магазин эксклюзивов (5★)')],
     [cell(rtCode('/market')), cell('Рынок игроков (4★+)')],
     [cell(rtCode('/sell')), cell('Выставить карту: /sell Имя Цена')],
@@ -1245,8 +1336,9 @@ export function buildDailyRich(params: {
       { bordered: true, compact: true }
     ),
     btnRow(
-      btn(`🎴 Открыть ×1 (${PULL_COST_SINGLE})`, { cb: 'act:pull1', style: 'success' }),
+      btn(`🎴 ×1 (${PULL_COST_SINGLE})`, { cb: 'act:pull1', style: 'success' }),
       btn(`📦 ×5 (${PULL_COST_FIVE})`, { cb: 'act:pull5', style: 'primary' }),
+      btn(`⚡ ×25 (${PULL_COST_TWENTYFIVE})`, { cb: 'act:pull25', style: 'primary' }),
       btn('🏠 Меню', { cb: 'nav:home' })
     ),
   ]);
@@ -1493,3 +1585,120 @@ export function buildAdminResetConfirmRich(): InputRichMessage {
     ),
   ]);
 }
+
+export function buildTradesRich(params: {
+  user: BotUserRecord;
+  allCards: CardDefinition[];
+  incoming: TradeOffer[];
+  outgoing: TradeOffer[];
+  publicAppUrl?: string;
+}): InputRichMessage {
+  const { user, allCards, incoming, outgoing, publicAppUrl = '' } = params;
+
+  const blocks: RichBlock[] = [
+    heading(`🤝 Трейды (${incoming.length} вх. · ${outgoing.length} исх.)`, 2),
+    para(
+      `💳 Баланс: ${fmtCredits(user.credits)}. Создать новое предложение можно визуально в Mini App или просматривать и подтверждать здесь.`
+    ),
+  ];
+
+  if (incoming.length === 0 && outgoing.length === 0) {
+    blocks.push(para('Активных предложений обмена пока нет.'));
+  }
+
+  if (incoming.length > 0) {
+    const rows: RichTableCell[][] = [
+      [
+        cell('#', { header: true, align: 'center' }),
+        cell('От кого', { header: true }),
+        cell('Тебе дают', { header: true }),
+        cell('Просят', { header: true }),
+      ],
+    ];
+    for (const t of incoming.slice(0, 6)) {
+      rows.push([
+        cell(String(t.shortCode), { align: 'center' }),
+        cell(rtBold(t.fromDisplayName)),
+        cell(formatTradeSideSummary(t.offer, allCards)),
+        cell(formatTradeSideSummary(t.request, allCards)),
+      ]);
+    }
+    blocks.push(heading('📥 Входящие предложения', 3));
+    blocks.push(table(rows, { bordered: true, compact: true }));
+    for (const t of incoming.slice(0, 4)) {
+      blocks.push(
+        btnRow(
+          btn(`✅ Принять #${t.shortCode}`, { cb: `trd:acc:${t.id}`, style: 'success' }),
+          btn(`❌ Отклонить #${t.shortCode}`, { cb: `trd:dec:${t.id}`, style: 'danger' })
+        )
+      );
+    }
+  }
+
+  if (outgoing.length > 0) {
+    const rows: RichTableCell[][] = [
+      [
+        cell('#', { header: true, align: 'center' }),
+        cell('Кому', { header: true }),
+        cell('Предлагаешь', { header: true }),
+        cell('Хочешь', { header: true }),
+      ],
+    ];
+    for (const t of outgoing.slice(0, 6)) {
+      rows.push([
+        cell(String(t.shortCode), { align: 'center' }),
+        cell(rtBold(t.toDisplayName)),
+        cell(formatTradeSideSummary(t.offer, allCards)),
+        cell(formatTradeSideSummary(t.request, allCards)),
+      ]);
+    }
+    blocks.push(heading('📤 Исходящие (ожидают ответа)', 3));
+    blocks.push(table(rows, { bordered: true, compact: true }));
+    for (const t of outgoing.slice(0, 3)) {
+      blocks.push(
+        btnRow(btn(`🚫 Отменить #${t.shortCode} (${t.toDisplayName})`, { cb: `trd:can:${t.id}`, style: 'danger' }))
+      );
+    }
+  }
+
+  const navBtns: RichButton[] = [btn('🔄 Обновить', { cb: 'nav:trades' })];
+  if (publicAppUrl) {
+    navBtns.push(btn('🤝 Предложить трейд (Mini App)', { webAppUrl: publicAppUrl }));
+  }
+  navBtns.push(btn('🏠 Меню', { cb: 'nav:home' }));
+  blocks.push(btnRow(...navBtns));
+
+  return richDoc(blocks);
+}
+
+export function buildTradeOfferDmRich(params: {
+  trade: TradeOffer;
+  allCards: CardDefinition[];
+  publicAppUrl?: string;
+}): InputRichMessage {
+  const { trade, allCards, publicAppUrl = '' } = params;
+  const rows: RichTableCell[][] = [
+    [cell('От игрока'), cell(rtBold(trade.fromDisplayName), { align: 'right' })],
+    [cell('Тебе предлагают'), cell(rtBold(formatTradeSideSummary(trade.offer, allCards)), { align: 'right' })],
+    [cell('Взамен просят'), cell(rtBold(formatTradeSideSummary(trade.request, allCards)), { align: 'right' })],
+  ];
+  if (trade.note) {
+    rows.push([cell('Комментарий'), cell(trade.note, { align: 'right' })]);
+  }
+
+  const blocks: RichBlock[] = [
+    heading(`🤝 Новое предложение трейда #${trade.shortCode}`, 2),
+    table(rows, { bordered: true, compact: true }),
+    btnRow(
+      btn(`✅ Принять #${trade.shortCode}`, { cb: `trd:acc:${trade.id}`, style: 'success' }),
+      btn(`❌ Отклонить #${trade.shortCode}`, { cb: `trd:dec:${trade.id}`, style: 'danger' })
+    ),
+    btnRow(
+      btn('🤝 Все трейды', { cb: 'nav:trades' }),
+      ...(publicAppUrl ? [btn('🌐 Mini App', { url: publicAppUrl })] : [])
+    ),
+  ];
+
+  return richDoc(blocks);
+}
+

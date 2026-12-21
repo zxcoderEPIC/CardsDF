@@ -3,6 +3,7 @@ import test from 'node:test';
 import { STARTER_CARDS } from '../catalog/starterCards.ts';
 import {
   buildLeaderboard,
+  findBestCardByQuery,
   formatBotCardHoldersText,
   formatBotLeaderboardText,
   mergeUsersWithTwentyOneProfiles,
@@ -227,4 +228,24 @@ test('searchCardHolders locates NFT, limited, and named cards with serial number
   assert.match(text, /Epic NFT/);
   assert.match(text, /#1\/2/);
   assert.match(text, /@collector/);
+
+  // Cyrillic queries find Latin-named NFT and starter cards ("нфт эпик" -> Epic NFT, "бог абсолют" -> Бог Absolut)
+  for (const q of ['нфт эпик', 'эпик нфт', 'нфт епик', 'епик нфт']) {
+    const groups = searchCardHolders({ users, allCards: STARTER_CARDS, query: q });
+    assert.equal(groups.length, 1, `Query "${q}" should match Epic NFT`);
+    assert.equal(groups[0].card.id, 'starter-epic-nft');
+    assert.equal(groups[0].totalHolders, 2);
+  }
+
+  const epikAll = searchCardHolders({ users, allCards: STARTER_CARDS, query: 'эпик' });
+  assert.ok(epikAll.some((g) => g.card.id === 'starter-epic-nft'));
+  assert.ok(epikAll.some((g) => g.card.id === 'starter-epik-ss'));
+  assert.ok(epikAll.some((g) => g.card.id === 'starter-epic'));
+
+  const absolutGroups = searchCardHolders({ users, allCards: STARTER_CARDS, query: 'бог абсолют' });
+  assert.equal(absolutGroups.length, 1);
+  assert.equal(absolutGroups[0].card.id, 'starter-bog-absolut');
+  assert.equal(absolutGroups[0].holders[0].displayName, '@nft_king');
+
+  assert.equal(findBestCardByQuery(STARTER_CARDS, 'нфт эпик')?.id, 'starter-epic-nft');
 });

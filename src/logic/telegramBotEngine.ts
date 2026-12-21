@@ -1,10 +1,12 @@
-import type { CardDefinition, MarketListing, PromoCodeRecord } from '../types/gacha.ts';
+import type { CardDefinition, MarketListing, PromoCodeRecord, TradeOffer } from '../types/gacha.ts';
 import {
   PITY_THRESHOLD,
   PULL_COST_FIVE,
   PULL_COST_SINGLE,
+  PULL_COST_TWENTYFIVE,
   calculateTotalIncomePerSecond,
   getCardIncomePerSecond,
+  getPullCost,
   isCardSoldOut,
   performGachaPull,
 } from './gachaEngine.ts';
@@ -19,6 +21,7 @@ import {
 } from './marketEngine.ts';
 import { checkPromoEligibility, normalizePromoCode } from './promoEngine.ts';
 import { formatBotCardHoldersText, searchCardHolders } from './leaderboardEngine.ts';
+import { filterTradesForPlayer, formatTradeSideSummary } from './tradeEngine.ts';
 
 import type { DailyProgression } from './progressionEngine.ts';
 
@@ -73,13 +76,13 @@ export interface InlineKeyboardButton {
 
 export const SHOP_EPIK_CARD_ID = 'starter-epik-ss';
 export const SHOP_EPIK_COST_STARS = 10;
-export const SHOP_EPIK_COST_CREDITS = 25000;
+export const SHOP_EPIK_COST_CREDITS = 69000;
 export const SHOP_TELECRYSTAL_CARD_ID = 'starter-telecrystal';
-export const SHOP_TELECRYSTAL_COST_STARS = 35;
-export const SHOP_TELECRYSTAL_COST_CREDITS = 100000;
+export const SHOP_TELECRYSTAL_COST_STARS = Math.round(35 * 1.4); // 49
+export const SHOP_TELECRYSTAL_COST_CREDITS = Math.round(100000 * 1.4); // 140000
 export const SHOP_ETA_TI_CARD_ID = 'starter-eta-ti-no-pizdec';
-export const SHOP_ETA_TI_COST_STARS = 50;
-export const SHOP_ETA_TI_COST_CREDITS = 150000;
+export const SHOP_ETA_TI_COST_STARS = Math.round(50 * 1.4); // 70
+export const SHOP_ETA_TI_COST_CREDITS = Math.round(150000 * 1.4); // 210000
 
 export interface ShopOfferDefinition {
   cardId: string;
@@ -112,6 +115,7 @@ export const DAILY_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 export const DAILY_STREAK_WINDOW_MS = 48 * 60 * 60 * 1000;
 export const CARDSDF_COOLDOWN_MS = 1500;
 export const PULL5_COOLDOWN_MS = 2000;
+export const PULL25_COOLDOWN_MS = 2500;
 export const FARM_COOLDOWN_MS = 1500;
 
 export function getDailyRewardStatus(
@@ -166,12 +170,15 @@ export function getGroupWelcomeText(): string {
     `🤖 Привет! Бот DroneflamesBruh добавлен в чат.\n\n` +
     `Доступные команды (общий профиль с ЛС бота):\n` +
     `• /cardsdf — открыть 1 карту (${PULL_COST_SINGLE} кр., перезарядка 1.5 сек.)\n` +
+    `• /pull5 — открыть 5 карт (${PULL_COST_FIVE} кр.)\n` +
+    `• /pull25 — открыть 25 карт (${PULL_COST_TWENTYFIVE} кр.)\n` +
     `• /balance — твой баланс, звёзды, доход и гарант\n` +
     `• /cards — список твоих открытых карт\n` +
     `• /farm — собрать накопленный фарм с карт\n` +
     `• /shop — магазин эксклюзивных карт (5★)\n` +
     `• /market — рынок игроков (карты от 4★)\n` +
     `• /sell — выставить карту 4★+ на рынок\n` +
+    `• /trade — обмены картами и кредитами с игроками\n` +
     `• /promo <код> — активировать промокод\n` +
     `• /holders <карта> — найти, у каких игроков есть карта\n` +
     `• /top — таблица лидеров\n` +
@@ -196,8 +203,12 @@ export interface BotReply {
 
 export function getBotKeyboard(bonusClaimed: boolean): string[][] {
   return [
-    [`🎴 Открыть 1 (${PULL_COST_SINGLE} кр.)`, `📦 Открыть 5 (${PULL_COST_FIVE} кр.)`],
-    ['🃏 Мои карты', '💰 Собрать фарм'],
+    [
+      `🎴 Открыть 1 (${PULL_COST_SINGLE} кр.)`,
+      `📦 Открыть 5 (${PULL_COST_FIVE} кр.)`,
+      `⚡ Открыть 25 (${PULL_COST_TWENTYFIVE} кр.)`,
+    ],
+    ['🃏 Мои карты', '💰 Собрать фарм', '🤝 Трейды'],
     bonusClaimed
       ? ['🛍 Магазин', '🏪 Рынок', '❓ Помощь']
       : ['🛍 Магазин', '🏪 Рынок', '🎁 Бонус +500'],
@@ -397,52 +408,62 @@ function normalizeCommand(rawText: string): string {
   const trimmed = rawText.trim().toLowerCase();
   if (!trimmed) return 'help';
   const firstToken = trimmed.split(/\s+/)[0] ?? '';
-  const baseSlashCmd = firstToken.startsWith('/') ? firstToken.split('@')[0] : '';
+  const isSlashCmd = firstToken.startsWith('/');
+  const baseSlashCmd = isSlashCmd ? firstToken.split('@')[0] : '';
 
-  if (baseSlashCmd === '/start' || trimmed === 'старт' || trimmed === 'начать') return 'start';
+  if (baseSlashCmd === '/start' || (!isSlashCmd && (trimmed === 'старт' || trimmed === 'начать'))) {
+    return 'start';
+  }
   if (baseSlashCmd === '/cardsdf') return 'cardsdf';
-  if (baseSlashCmd === '/balance' || trimmed === 'баланс') return 'balance';
+  if (baseSlashCmd === '/balance' || (!isSlashCmd && trimmed === 'баланс')) return 'balance';
+  if (
+    baseSlashCmd === '/pull25' ||
+    baseSlashCmd === '/open25' ||
+    (!isSlashCmd &&
+      (trimmed.includes('открыть 25') ||
+        trimmed.includes('открыть ×25') ||
+        trimmed.includes('открыть x25') ||
+        trimmed.includes('крутить 25') ||
+        trimmed === '25'))
+  ) {
+    return 'pull25';
+  }
   if (
     baseSlashCmd === '/pull5' ||
-    trimmed.includes('открыть 5') ||
-    trimmed.includes('крутить 5') ||
-    trimmed === '5'
+    (!isSlashCmd && (trimmed.includes('открыть 5') || trimmed.includes('крутить 5') || trimmed === '5'))
   ) {
     return 'pull5';
   }
   if (
     baseSlashCmd === '/pull' ||
-    trimmed.includes('открыть 1') ||
-    trimmed.includes('крутить 1') ||
-    trimmed === 'открыть' ||
-    trimmed === '1'
+    (!isSlashCmd &&
+      (trimmed.includes('открыть 1') ||
+        trimmed.includes('крутить 1') ||
+        trimmed === 'открыть' ||
+        trimmed === '1'))
   ) {
     return 'pull1';
   }
   if (
     baseSlashCmd === '/cards' ||
     baseSlashCmd === '/album' ||
-    trimmed.includes('мои карты') ||
-    trimmed === 'карты' ||
-    trimmed === 'альбом'
+    (!isSlashCmd && (trimmed.includes('мои карты') || trimmed === 'карты' || trimmed === 'альбом'))
   ) {
     return 'cards';
   }
   if (
     baseSlashCmd === '/farm' ||
-    trimmed.includes('собрать фарм') ||
-    trimmed === 'фарм'
+    (!isSlashCmd && (trimmed.includes('собрать фарм') || trimmed === 'фарм'))
   ) {
     return 'farm';
   }
   if (
     baseSlashCmd === '/shop' ||
-    trimmed.includes('магазин') ||
-    trimmed.includes('лавка')
+    (!isSlashCmd && (trimmed.includes('магазин') || trimmed.includes('лавка')))
   ) {
     return 'shop';
   }
-  if (baseSlashCmd === '/market' || trimmed.includes('рынок')) {
+  if (baseSlashCmd === '/market' || (!isSlashCmd && trimmed.includes('рынок'))) {
     return 'market';
   }
   if (baseSlashCmd === '/sell') {
@@ -454,10 +475,17 @@ function normalizeCommand(rawText: string): string {
   if (baseSlashCmd === '/cancel') {
     return 'cancel';
   }
-  if (baseSlashCmd === '/promo' || trimmed.startsWith('промокод')) {
+  if (
+    baseSlashCmd === '/trade' ||
+    baseSlashCmd === '/trades' ||
+    (!isSlashCmd && (trimmed === 'трейд' || trimmed === 'трейды'))
+  ) {
+    return 'trade';
+  }
+  if (baseSlashCmd === '/promo' || (!isSlashCmd && trimmed.startsWith('промокод'))) {
     return 'promo';
   }
-  if (baseSlashCmd === '/bonus' || trimmed.includes('бонус')) {
+  if (baseSlashCmd === '/bonus' || (!isSlashCmd && trimmed.includes('бонус'))) {
     return 'bonus';
   }
   if (
@@ -465,9 +493,10 @@ function normalizeCommand(rawText: string): string {
     baseSlashCmd === '/find' ||
     baseSlashCmd === '/findcard' ||
     baseSlashCmd === '/кто' ||
-    trimmed.startsWith('кто владеет') ||
-    trimmed.startsWith('найти карту') ||
-    trimmed.startsWith('поиск карты')
+    (!isSlashCmd &&
+      (trimmed.startsWith('кто владеет') ||
+        trimmed.startsWith('найти карту') ||
+        trimmed.startsWith('поиск карты')))
   ) {
     return 'holders';
   }
@@ -475,14 +504,15 @@ function normalizeCommand(rawText: string): string {
     baseSlashCmd === '/top' ||
     baseSlashCmd === '/leaders' ||
     baseSlashCmd === '/leaderboard' ||
-    trimmed === 'топ' ||
-    trimmed === 'лидеры' ||
-    trimmed === 'рейтинг' ||
-    trimmed.includes('таблица лидеров')
+    (!isSlashCmd &&
+      (trimmed === 'топ' ||
+        trimmed === 'лидеры' ||
+        trimmed === 'рейтинг' ||
+        trimmed.includes('таблица лидеров')))
   ) {
     return 'top';
   }
-  if (baseSlashCmd === '/help' || trimmed.includes('помощь')) {
+  if (baseSlashCmd === '/help' || (!isSlashCmd && trimmed.includes('помощь'))) {
     return 'help';
   }
   return 'unknown';
@@ -496,6 +526,7 @@ export function processBotTextMessage(params: {
   allUsers?: BotUserRecord[];
   limitedMinted?: Record<string, number>;
   marketListings?: MarketListing[];
+  tradeOffers?: TradeOffer[];
   promoCodes?: PromoCodeRecord[];
   resetEpoch?: number;
   checkSecretUnlock?: (rawCode: string) => boolean;
@@ -510,6 +541,7 @@ export function processBotTextMessage(params: {
     allUsers,
     limitedMinted,
     marketListings,
+    tradeOffers,
     promoCodes,
     resetEpoch,
     checkSecretUnlock,
@@ -564,10 +596,12 @@ export function processBotTextMessage(params: {
         `• /balance — баланс, звёзды и доход\n` +
         `• /pull — открыть 1 карту (${PULL_COST_SINGLE} кр.)\n` +
         `• /pull5 — открыть 5 карт (${PULL_COST_FIVE} кр.)\n` +
+        `• /pull25 — открыть 25 карт (${PULL_COST_TWENTYFIVE} кр.)\n` +
         `• /cards — мои карты и их доход\n` +
         `• /farm — собрать накопленный фарм\n` +
         `• /shop — магазин эксклюзивов (5★)\n` +
         `• /market — рынок игроков (карты от 4★)\n` +
+        `• /trade — трейды картами и кредитами\n` +
         `• /top — таблица лидеров` +
         `${bonusCommandHint}`,
     };
@@ -701,10 +735,11 @@ export function processBotTextMessage(params: {
     };
   }
 
-  if (cmd === 'pull1' || cmd === 'pull5') {
-    const count: 1 | 5 = cmd === 'pull5' ? 5 : 1;
-    const cost = count === 5 ? PULL_COST_FIVE : PULL_COST_SINGLE;
-    const cooldownMs = count === 5 ? PULL5_COOLDOWN_MS : CARDSDF_COOLDOWN_MS;
+  if (cmd === 'pull1' || cmd === 'pull5' || cmd === 'pull25') {
+    const count: 1 | 5 | 25 = cmd === 'pull25' ? 25 : cmd === 'pull5' ? 5 : 1;
+    const cost = getPullCost(count);
+    const cooldownMs =
+      count === 25 ? PULL25_COOLDOWN_MS : count === 5 ? PULL5_COOLDOWN_MS : CARDSDF_COOLDOWN_MS;
     const blockedUntil = Math.max(
       user.nextPullAllowedAt ?? 0,
       (user.lastGroupPullAt ?? 0) + CARDSDF_COOLDOWN_MS,
@@ -775,22 +810,68 @@ export function processBotTextMessage(params: {
     };
 
     const nextIncome = calculateTotalIncomePerSecond(allCards, user.ownedCounts);
-    const lines = result.items.map((item, idx) => {
-      const stars = '★'.repeat(item.card.stars);
-      const cardIncome = getCardIncomePerSecond(item.card);
-      const serialTag =
-        typeof item.serialNumber === 'number'
-          ? ` [${item.card.isNft && typeof item.card.maxSupply !== 'number' ? 'NFT' : 'ЛИМИТ'} ${formatSerialBadge(item.serialNumber, item.card.maxSupply)}]`
-          : '';
-      const tag = item.isNew
-        ? `НОВАЯ · +${cardIncome}/с`
-        : `дубль (+${item.duplicateRefund} кр.)`;
-      const abilityPart = item.card.ability ? `\n   ✨ ${item.card.ability}` : '';
-      return (
-        `${idx + 1}. [${stars}] ${item.card.name}${serialTag} — ${tag}\n` +
-        `   ⚔️ ${item.card.damage} | 🛡️ ${item.card.defense} | 📦 ${item.card.collection}${abilityPart}`
+    let dropSummaryBlock: string;
+    if (count <= 5) {
+      const lines = result.items.map((item, idx) => {
+        const stars = '★'.repeat(item.card.stars);
+        const cardIncome = getCardIncomePerSecond(item.card);
+        const serialTag =
+          typeof item.serialNumber === 'number'
+            ? ` [${item.card.isNft && typeof item.card.maxSupply !== 'number' ? 'NFT' : 'ЛИМИТ'} ${formatSerialBadge(item.serialNumber, item.card.maxSupply)}]`
+            : '';
+        const tag = item.isNew
+          ? `НОВАЯ · +${cardIncome}/с`
+          : `дубль (+${item.duplicateRefund} кр.)`;
+        const abilityPart = item.card.ability ? `\n   ✨ ${item.card.ability}` : '';
+        return (
+          `${idx + 1}. [${stars}] ${item.card.name}${serialTag} — ${tag}\n` +
+          `   ⚔️ ${item.card.damage} | 🛡️ ${item.card.defense} | 📦 ${item.card.collection}${abilityPart}`
+        );
+      });
+      dropSummaryBlock = lines.join('\n\n');
+    } else {
+      const grouped = new Map<
+        string,
+        {
+          card: CardDefinition;
+          count: number;
+          newCount: number;
+          refund: number;
+          serials: number[];
+        }
+      >();
+      for (const item of result.items) {
+        const entry = grouped.get(item.card.id) ?? {
+          card: item.card,
+          count: 0,
+          newCount: 0,
+          refund: 0,
+          serials: [],
+        };
+        entry.count += 1;
+        if (item.isNew) entry.newCount += 1;
+        entry.refund += item.duplicateRefund;
+        if (typeof item.serialNumber === 'number') entry.serials.push(item.serialNumber);
+        grouped.set(item.card.id, entry);
+      }
+      const sortedGroups = Array.from(grouped.values()).sort(
+        (a, b) => b.card.stars - a.card.stars || b.newCount - a.newCount || b.count - a.count
       );
-    });
+      dropSummaryBlock = sortedGroups
+        .map((g) => {
+          const stars = '★'.repeat(g.card.stars);
+          const serialTag =
+            g.serials.length > 0
+              ? ` [${g.serials.map((s) => formatSerialBadge(s, g.card.maxSupply)).join(', ')}]`
+              : '';
+          const status =
+            g.newCount > 0
+              ? `НОВАЯ (+${getCardIncomePerSecond(g.card)}/с)${g.refund > 0 ? ` + дубли (+${g.refund} кр.)` : ''}`
+              : `дубли (+${g.refund} кр.)`;
+          return `• [${stars}] ${g.card.name} ×${g.count}${serialTag} — ${status}`;
+        })
+        .join('\n');
+    }
 
     const pityResetNote =
       result.pityResetByStars !== undefined
@@ -813,7 +894,7 @@ export function processBotTextMessage(params: {
       ...(featuredPhotoCard ? { photoCard: featuredPhotoCard } : {}),
       text:
         `🎁 Открытие ×${count} (-${result.spentCredits} кр.):\n\n` +
-        `${lines.join('\n\n')}\n\n` +
+        `${dropSummaryBlock}\n\n` +
         `💳 Кредиты: ${user.credits} кр. (было ${creditsBefore} − ${result.spentCredits}${refundNote}) | ⭐ Звёзды: ${user.starsCurrency ?? 0}\n` +
         `⚡ Доход: +${nextIncome} кр./с\n` +
         `🎯 Гарант редкой карты: ${user.pityCounter}/${PITY_THRESHOLD}${pityResetNote}`,
@@ -961,7 +1042,7 @@ export function processBotTextMessage(params: {
       const abilityLine = card.ability ? `\n✨ Способность: ${card.ability}` : '';
       const isEpik = card.id === SHOP_EPIK_CARD_ID;
       cardSections.push(
-        `🃏 ${card.name} — ${'★'.repeat(card.stars)} (${card.stars}/5)\n` +
+        `🃏 ${card.name} — ${'★'.repeat(card.stars)} (${card.stars}★)\n` +
           `⚔️ Урон: ${card.damage} | 🛡️ Защита: ${card.defense} | 🎒 Есть: ${ownedQty} шт.` +
           abilityLine +
           `\n💰 Цена: ⭐ ${offer.costStars} звёзд или ${offer.costCredits.toLocaleString('ru-RU')} кр.`
@@ -1065,7 +1146,7 @@ export function processBotTextMessage(params: {
           keyboard,
           text:
             `🏪 На рынке можно продавать только карты от ${MIN_MARKET_STARS}★.\n` +
-            `У тебя пока нет карт 4★ или 5★ в наличии.`,
+            `У тебя пока нет карт от 4★ в наличии.`,
         };
       }
       const listText = eligibleOwned.map((c) => {
@@ -1456,6 +1537,40 @@ export function processBotTextMessage(params: {
     };
   }
 
+  if (cmd === 'trade') {
+    const playerId = `tg:${user.telegramId}`;
+    const buckets = filterTradesForPlayer(tradeOffers ?? [], playerId);
+    const lines: string[] = [
+      `🤝 Трейды с игроками`,
+      `Входящих: ${buckets.incoming.length} | Исходящих: ${buckets.outgoing.length}`,
+    ];
+    if (buckets.incoming.length > 0) {
+      lines.push('\n📥 Входящие:');
+      for (const tr of buckets.incoming.slice(0, 5)) {
+        lines.push(
+          `• #${tr.shortCode} от ${tr.fromDisplayName}: отдаёт [${formatTradeSideSummary(tr.offer, allCards)}] за [${formatTradeSideSummary(tr.request, allCards)}]`
+        );
+      }
+    }
+    if (buckets.outgoing.length > 0) {
+      lines.push('\n📤 Исходящие:');
+      for (const tr of buckets.outgoing.slice(0, 5)) {
+        lines.push(
+          `• #${tr.shortCode} для ${tr.toDisplayName}: предлагаешь [${formatTradeSideSummary(tr.offer, allCards)}] за [${formatTradeSideSummary(tr.request, allCards)}]`
+        );
+      }
+    }
+    if (buckets.incoming.length === 0 && buckets.outgoing.length === 0) {
+      lines.push('\nАктивных предложений пока нет. Создайте трейд во вкладке «Трейды» приложения.');
+    }
+    return {
+      isNewStart,
+      user,
+      keyboard,
+      text: lines.join('\n'),
+    };
+  }
+
   return {
     isNewStart,
     user,
@@ -1468,12 +1583,14 @@ export function processBotTextMessage(params: {
       `• /balance — баланс, звёзды, доход и гарант\n` +
       `• /pull — открыть 1 карту (${PULL_COST_SINGLE} кр.)\n` +
       `• /pull5 — открыть 5 карт (${PULL_COST_FIVE} кр.)\n` +
+      `• /pull25 — открыть 25 карт (${PULL_COST_TWENTYFIVE} кр.)\n` +
       `• /cards — список ваших карт\n` +
       `• /holders <карта> — поиск карты у игроков\n` +
       `• /farm — собрать накопленный фарм\n` +
       `• /shop — магазин эксклюзивных карт (5★)\n` +
       `• /market — рынок игроков (карты от 4★)\n` +
       `• /sell <название> <цена> — продать карту 4★+\n` +
+      `• /trade — трейды картами и кредитами\n` +
       `• /promo <код> — активировать промокод\n` +
       `• /top — таблица лидеров (деньги, доход, карты)\n` +
       `⭐ Звёзды — особая валюта, выдаваемая через админ-панель.` +

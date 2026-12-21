@@ -14,6 +14,7 @@ import {
   PITY_THRESHOLD,
   PULL_COST_FIVE,
   PULL_COST_SINGLE,
+  PULL_COST_TWENTYFIVE,
   calculateTotalIncomePerSecond,
   isCardSoldOut,
   performGachaPull,
@@ -22,6 +23,7 @@ import {
 import {
   CARDSDF_COOLDOWN_MS,
   PULL5_COOLDOWN_MS,
+  PULL25_COOLDOWN_MS,
   FARM_COOLDOWN_MS,
   SHOP_EPIK_CARD_ID,
   SHOP_OFFERS,
@@ -59,6 +61,8 @@ import {
   buildProfileRich,
   buildShopRich,
   buildSinglePullRich,
+  buildTradeOfferDmRich,
+  buildTradesRich,
   btn,
   extractLegacyInlineKeyboard,
   fmtCredits,
@@ -83,6 +87,7 @@ import {
 } from './src/logic/promoEngine.ts';
 import {
   buildLeaderboard,
+  findBestCardByQuery,
   formatBotLeaderboardText,
   getLeaderboardInlineKeyboard,
   mergeUsersWithTwentyOneProfiles,
@@ -97,7 +102,21 @@ import type {
   PromoCodeRecord,
   PromoRewardType,
   StarRarity,
+  TradeOffer,
 } from './src/types/gacha.ts';
+import {
+  MAX_PENDING_TRADES_OUTGOING,
+  MAX_TRADE_NOTE_LENGTH,
+  buildTradePlayerDirectory,
+  executeTradeInventorySwap,
+  filterTradesForPlayer,
+  formatTelegramDisplayName,
+  formatTradeSideSummary,
+  hasTradeSideAsset,
+  nextTradeShortCode,
+  validateAndResolveTradeSide,
+  type TradeInventorySnapshot,
+} from './src/logic/tradeEngine.ts';
 import {
   mutateStore,
   readStore,
@@ -1155,6 +1174,191 @@ async function sendShopScreen(
   );
 }
 
+let notifyOnlineLobbyUpdated: (() => Promise<void>) | null = null;
+
+function readPlayerTradeInventory(
+  store: Awaited<ReturnType<typeof readStore>>,
+  playerId: string,
+  allCards: CardDefinition[],
+  now: number
+): TradeInventorySnapshot | null {
+  if (playerId.startsWith('tg:')) {
+    const tgId = playerId.slice(3);
+    const rawUser = store.users[tgId];
+    if (!rawUser) return null;
+    const cp = checkpointBotUserIncome(rawUser, allCards, now, store.resetEpoch);
+    store.users[tgId] = cp;
+    return {
+      playerId,
+      displayName: formatTelegramDisplayName(cp),
+      isTelegram: true,
+      credits: Math.max(0, Math.floor(cp.credits ?? 0)),
+      ownedCounts: { ...(cp.ownedCounts ?? {}) },
+      ownedSerials: { ...(cp.ownedSerials ?? {}) },
+    };
+  }
+  if (playerId.startsWith('web:')) {
+    const wallet = store.webWallets?.[playerId];
+    if (!wallet) return null;
+    const profileName = store.twentyOneProfiles?.[playerId]?.displayName?.trim();
+    return {
+      playerId,
+      displayName: profileName || `Игрок (${playerId.slice(4, 10)})`,
+      isTelegram: false,
+      credits: Math.max(0, Math.floor(wallet.credits ?? 0)),
+      ownedCounts: { ...(wallet.ownedCounts ?? {}) },
+      ownedSerials: { ...(wallet.ownedSerials ?? {}) },
+    };
+  }
+  return null;
+}
+
+function writePlayerTradeInventory(
+  store: Awaited<ReturnType<typeof readStore>>,
+  snapshot: TradeInventorySnapshot,
+  allCards: CardDefinition[],
+  now: number
+): void {
+  if (snapshot.playerId.startsWith('tg:')) {
+    const tgId = snapshot.playerId.slice(3);
+    const existing = store.users[tgId];
+    if (!existing) return;
+    const prevIncome = calculateTotalIncomePerSecond(allCards, existing.ownedCounts);
+    const nextIncome = calculateTotalIncomePerSecond(allCards, snapshot.ownedCounts);
+    store.users[tgId] = {
+      ...existing,
+      credits: snapshot.credits,
+      ownedCounts: snapshot.ownedCounts,
+      ownedSerials: snapshot.ownedSerials,
+      lastActiveAt: now,
+      lastFarmClaimAt: prevIncome === 0 && nextIncome > 0 ? now : existing.lastFarmClaimAt,
+    };
+    return;
+  }
+  if (snapshot.playerId.startsWith('web:')) {
+    if (!store.webWallets) store.webWallets = {};
+    store.webWallets[snapshot.playerId] = {
+      playerId: snapshot.playerId,
+      credits: snapshot.credits,
+      ownedCounts: snapshot.ownedCounts,
+      ownedSerials: snapshot.ownedSerials,
+      updatedAt: now,
+    };
+  }
+}
+
+function pruneStaleTrades(store: { tradeOffers?: TradeOffer[] }, maxResolved = 250): void {
+  if (!Array.isArray(store.tradeOffers)) {
+    store.tradeOffers = [];
+    return;
+  }
+  const pending: TradeOffer[] = [];
+  const resolved: TradeOffer[] = [];
+  for (const t of store.tradeOffers) {
+    if (t.status === 'pending') pending.push(t);
+    else resolved.push(t);
+  }
+  if (resolved.length <= maxResolved) return;
+  resolved.sort((a, b) => (b.resolvedAt ?? b.createdAt) - (a.resolvedAt ?? a.createdAt));
+  store.tradeOffers = [...pending, ...resolved.slice(0, maxResolved)].sort(
+    (a, b) => b.createdAt - a.createdAt
+  );
+}
+
+function acceptTradeOfferInStore(
+  store: Awaited<ReturnType<typeof readStore>>,
+  tradeId: string,
+  actorPlayerId: string,
+  now: number = Date.now()
+): { ok: true; trade: TradeOffer; allCards: CardDefinition[] } | { ok: false; status: number; error: string } {
+  const idx = (store.tradeOffers ?? []).findIndex((t) => t.id === tradeId);
+  if (idx === -1) {
+    return { ok: false, status: 404, error: 'Трейд не найден.' };
+  }
+  const trade = store.tradeOffers[idx];
+  if (trade.toPlayerId !== actorPlayerId) {
+    return { ok: false, status: 403, error: 'Принять трейд может только получатель предложения.' };
+  }
+  if (trade.status !== 'pending') {
+    return { ok: false, status: 409, error: 'Этот трейд уже завершён или отменён.' };
+  }
+
+  const allCards = [...STARTER_CARDS, ...store.customCards];
+  const fromInventory = readPlayerTradeInventory(store, trade.fromPlayerId, allCards, now);
+  const toInventory = readPlayerTradeInventory(store, trade.toPlayerId, allCards, now);
+  if (!fromInventory || !toInventory) {
+    return { ok: false, status: 404, error: 'Один из участников трейда не найден на сервере.' };
+  }
+
+  const swapped = executeTradeInventorySwap({
+    trade,
+    fromInventory,
+    toInventory,
+    allCards,
+  });
+  if (!swapped.ok) {
+    return { ok: false, status: 400, error: swapped.error };
+  }
+
+  writePlayerTradeInventory(store, swapped.nextFrom, allCards, now);
+  writePlayerTradeInventory(store, swapped.nextTo, allCards, now);
+
+  const updatedTrade: TradeOffer = {
+    ...trade,
+    status: 'accepted',
+    resolvedAt: now,
+  };
+  store.tradeOffers[idx] = updatedTrade;
+  pruneStaleTrades(store);
+  return { ok: true, trade: updatedTrade, allCards };
+}
+
+function declineTradeOfferInStore(
+  store: Awaited<ReturnType<typeof readStore>>,
+  tradeId: string,
+  actorPlayerId: string,
+  now: number = Date.now()
+): { ok: true; trade: TradeOffer } | { ok: false; status: number; error: string } {
+  const idx = (store.tradeOffers ?? []).findIndex((t) => t.id === tradeId);
+  if (idx === -1) {
+    return { ok: false, status: 404, error: 'Трейд не найден.' };
+  }
+  const trade = store.tradeOffers[idx];
+  if (trade.toPlayerId !== actorPlayerId) {
+    return { ok: false, status: 403, error: 'Отклонить трейд может только получатель.' };
+  }
+  if (trade.status !== 'pending') {
+    return { ok: false, status: 409, error: 'Этот трейд уже завершён или отменён.' };
+  }
+  const updatedTrade: TradeOffer = { ...trade, status: 'declined', resolvedAt: now };
+  store.tradeOffers[idx] = updatedTrade;
+  pruneStaleTrades(store);
+  return { ok: true, trade: updatedTrade };
+}
+
+function cancelTradeOfferInStore(
+  store: Awaited<ReturnType<typeof readStore>>,
+  tradeId: string,
+  actorPlayerId: string,
+  now: number = Date.now()
+): { ok: true; trade: TradeOffer } | { ok: false; status: number; error: string } {
+  const idx = (store.tradeOffers ?? []).findIndex((t) => t.id === tradeId);
+  if (idx === -1) {
+    return { ok: false, status: 404, error: 'Трейд не найден.' };
+  }
+  const trade = store.tradeOffers[idx];
+  if (trade.fromPlayerId !== actorPlayerId) {
+    return { ok: false, status: 403, error: 'Отменить трейд может только его отправитель.' };
+  }
+  if (trade.status !== 'pending') {
+    return { ok: false, status: 409, error: 'Этот трейд уже завершён или отменён.' };
+  }
+  const updatedTrade: TradeOffer = { ...trade, status: 'cancelled', resolvedAt: now };
+  store.tradeOffers[idx] = updatedTrade;
+  pruneStaleTrades(store);
+  return { ok: true, trade: updatedTrade };
+}
+
 async function sendPullOutcomeRich(params: {
   token: string;
   chatId?: number;
@@ -1162,7 +1366,7 @@ async function sendPullOutcomeRich(params: {
   replyToMessageId?: number;
   editMessageId?: number;
   preferEdit?: boolean;
-  count: 1 | 5;
+  count: 1 | 5 | 25;
   label?: string;
   nextNonce: string;
   pullOutcome: {
@@ -1253,9 +1457,9 @@ async function sendPullOutcomeRich(params: {
     featuredPhoto.attachFile
   );
 
-  // If 2+ NFTs dropped in the same 5x pull, attach individual photos for the remaining NFT drops too
+  // If 2+ NFTs dropped in the same multi-pull, attach individual photos for up to 5 extra NFT drops
   if (chatId && nftItems.length > 1) {
-    const extraNfts = nftItems.filter((it) => it !== featuredNft);
+    const extraNfts = nftItems.filter((it) => it !== featuredNft).slice(0, 5);
     for (const extra of extraNfts) {
       const badge =
         typeof extra.serialNumber === 'number'
@@ -1289,9 +1493,11 @@ function markGameVisit(store: PersistedBotStore, user: BotUserRecord, now = Date
 }
 
 function getListedCardIds(store: PersistedBotStore, telegramId: string): Set<string> {
-  return new Set(store.marketListings
-    .filter((listing) => listing.status === 'active' && listing.sellerId === `tg:${telegramId}`)
-    .map((listing) => listing.cardId));
+  return new Set(
+    store.marketListings
+      .filter((listing) => listing.status === 'active' && listing.sellerId === `tg:${telegramId}`)
+      .map((listing) => listing.cardId)
+  );
 }
 
 function progressionView(store: PersistedBotStore, user: BotUserRecord, now: number) {
@@ -1398,7 +1604,7 @@ function recordPull(
 async function executeUserPull(
   store: Awaited<ReturnType<typeof readStore>>,
   identity: TelegramIdentity,
-  count: 1 | 5,
+  count: 1 | 5 | 25,
   now: number = Date.now()
 ): Promise<
   | {
@@ -1417,8 +1623,10 @@ async function executeUserPull(
 > {
   const allCards = [...STARTER_CARDS, ...store.customCards];
   const baseUser = hydrateUserWithTwentyOne(store, identity.telegramId, identity);
-  const cost = count === 5 ? PULL_COST_FIVE : PULL_COST_SINGLE;
-  const cooldownMs = count === 5 ? PULL5_COOLDOWN_MS : CARDSDF_COOLDOWN_MS;
+  const cost =
+    count === 25 ? PULL_COST_TWENTYFIVE : count === 5 ? PULL_COST_FIVE : PULL_COST_SINGLE;
+  const cooldownMs =
+    count === 25 ? PULL25_COOLDOWN_MS : count === 5 ? PULL5_COOLDOWN_MS : CARDSDF_COOLDOWN_MS;
   const blockedUntil = Math.max(
     baseUser.nextPullAllowedAt ?? 0,
     (baseUser.lastGroupPullAt ?? 0) + CARDSDF_COOLDOWN_MS,
@@ -1486,7 +1694,7 @@ async function executeUserPull(
     lastGroupPullAt: now,
     lastPullAt: now,
     nextPullAllowedAt: now + cooldownMs,
-    lastCommand: count === 5 ? '/pull5' : '/cardsdf',
+    lastCommand: count === 25 ? '/pull25' : count === 5 ? '/pull5' : '/cardsdf',
     lastFarmClaimAt: prevIncome === 0 ? now : checkpointed.lastFarmClaimAt,
     commandCount: checkpointed.commandCount + 1,
   };
@@ -1549,10 +1757,13 @@ async function registerBotSettingsAndCommands(token: string): Promise<{ inlineOk
     { command: 'quests', description: 'Квесты, огонёк и обмен дублей' },
     { command: 'daily', description: 'Ежедневный бонус +300–500 кр.' },
     { command: 'cardsdf', description: `Открыть 1 карту (${PULL_COST_SINGLE} кр.)` },
+    { command: 'pull5', description: `Открыть 5 карт (${PULL_COST_FIVE} кр.)` },
+    { command: 'pull25', description: `Открыть 25 карт (${PULL_COST_TWENTYFIVE} кр.)` },
     { command: 'balance', description: 'Профиль, доход и рейтинг 21' },
     { command: 'farm', description: 'Собрать накопленный фарм' },
     { command: 'cards', description: 'Мои открытые карты' },
     { command: 'holders', description: 'Поиск карты у игроков' },
+    { command: 'trade', description: 'Трейды картами и кредитами' },
     { command: 'shop', description: 'Магазин (Епик и TeleCrystal)' },
     { command: 'market', description: 'Рынок игроков (4★+)' },
     { command: 'top', description: 'Таблица лидеров' },
@@ -1560,9 +1771,12 @@ async function registerBotSettingsAndCommands(token: string): Promise<{ inlineOk
   ];
   const groupCommands = [
     { command: 'cardsdf', description: `Открыть 1 карту (${PULL_COST_SINGLE} кр.)` },
+    { command: 'pull5', description: `Открыть 5 карт (${PULL_COST_FIVE} кр.)` },
+    { command: 'pull25', description: `Открыть 25 карт (${PULL_COST_TWENTYFIVE} кр.)` },
     { command: 'balance', description: 'Профиль и рейтинг 21' },
     { command: 'farm', description: 'Собрать фарм' },
     { command: 'holders', description: 'Поиск карты у игроков' },
+    { command: 'trade', description: 'Трейды картами и кредитами' },
     { command: 'top', description: 'Таблица лидеров' },
     { command: 'market', description: 'Рынок (4★+)' },
     { command: 'help', description: 'Помощь' },
@@ -1644,10 +1858,7 @@ async function handleAdminTextPrompt(
           return { ok: false as const, error: `Не нашёл игрока «${cardMatch[1]}» в базе бота.` };
         }
         const allCards = [...STARTER_CARDS, ...store.customCards];
-        const matchedCard =
-          allCards.find((c) => c.id.toLowerCase() === cardQuery) ??
-          allCards.find((c) => c.name.trim().toLowerCase() === cardQuery) ??
-          allCards.find((c) => c.name.toLowerCase().includes(cardQuery));
+        const matchedCard = findBestCardByQuery(allCards, cardQuery);
         if (!matchedCard) {
           return { ok: false as const, error: `Карта «${cardMatch[2].trim()}» не найдена.` };
         }
@@ -1774,10 +1985,8 @@ async function handleAdminTextPrompt(
           maxUses = Number(last);
           nameParts = nameParts.slice(0, -1);
         }
-        const q = nameParts.join(' ').trim().toLowerCase();
-        const card =
-          allCards.find((c) => c.name.trim().toLowerCase() === q) ??
-          allCards.find((c) => c.name.toLowerCase().includes(q));
+        const q = nameParts.join(' ').trim();
+        const card = findBestCardByQuery(allCards, q);
         cardId = card?.id;
       } else {
         const amount = Number(parts[2]);
@@ -1843,8 +2052,10 @@ async function handleAdminTextPrompt(
 }
 
 const GAME_COMMANDS = new Set([
-  '/start', '/menu', '/quests', '/cardsdf', '/pull', '/pull1', '/pull5', '/daily', '/farm', '/balance',
-  '/cards', '/shop', '/market', '/top', '/sell', '/buy', '/cancel', '/promo', '/bonus', '/help',
+  '/start', '/menu', '/quests', '/cardsdf', '/pull', '/pull1', '/pull5', '/pull25', '/open25',
+  '/daily', '/farm', '/balance', '/profile', '/cards', '/album', '/holders', '/find', '/findcard', '/кто',
+  '/trade', '/trades', '/shop', '/market', '/top', '/leaders', '/leaderboard',
+  '/sell', '/buy', '/cancel', '/promo', '/bonus', '/help',
 ]);
 
 async function checkInExistingTelegramPlayer(identity: TelegramIdentity) {
@@ -1860,8 +2071,11 @@ async function checkInExistingTelegramPlayer(identity: TelegramIdentity) {
 
 async function handleIncomingTelegramMessage(msg: TelegramApiMessage, token: string): Promise<void> {
   const command = msg.text?.trim().toLowerCase().split(/[\s@]/, 1)[0] ?? '';
-  return withEconomyReason(() => `telegram:message:${GAME_COMMANDS.has(command) ? command.slice(1) : 'other'}`,
-    () => processIncomingTelegramMessage(msg, token), msg.from ? `tg:${msg.from.id}` : undefined);
+  return withEconomyReason(
+    () => `telegram:message:${GAME_COMMANDS.has(command) ? command.slice(1) : 'other'}`,
+    () => processIncomingTelegramMessage(msg, token),
+    msg.from ? `tg:${msg.from.id}` : undefined
+  );
 }
 
 async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: string): Promise<void> {
@@ -2011,15 +2225,18 @@ async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: st
       return;
     }
 
+    const isSlashCmd = firstWord.startsWith('/');
+
     // /top / /leaders / /leaderboard
     if (
       firstWord === '/top' ||
       firstWord === '/leaders' ||
       firstWord === '/leaderboard' ||
-      lowerText === 'топ' ||
-      lowerText === 'лидеры' ||
-      lowerText === 'рейтинг' ||
-      lowerText.includes('таблица лидеров')
+      (!isSlashCmd &&
+        (lowerText === 'топ' ||
+          lowerText === 'лидеры' ||
+          lowerText === 'рейтинг' ||
+          lowerText.includes('таблица лидеров')))
     ) {
       const argPart = lowerText.split(/\s+/).slice(1).join(' ');
       const metric = normalizeLeaderboardMetric(argPart);
@@ -2039,19 +2256,34 @@ async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: st
       return;
     }
 
-    // /cardsdf / /pull / /pull5 -> RichMessage with embedded card photo & exact balance math
+    // /cardsdf / /pull / /pull5 / /pull25 -> RichMessage with embedded card photo & exact balance math
+    const isPull25 =
+      firstWord === '/pull25' ||
+      firstWord === '/open25' ||
+      (!isSlashCmd &&
+        (lowerText.includes('открыть 25') ||
+          lowerText.includes('открыть ×25') ||
+          lowerText.includes('открыть x25') ||
+          lowerText.includes('крутить 25') ||
+          lowerText === '25'));
     const isPull5 =
-      firstWord === '/pull5' || lowerText.includes('открыть 5') || lowerText.includes('крутить 5') || lowerText === '5';
+      !isPull25 &&
+      (firstWord === '/pull5' ||
+        (!isSlashCmd &&
+          (lowerText.includes('открыть 5') || lowerText.includes('крутить 5') || lowerText === '5')));
     const isPull1 =
-      firstWord === '/cardsdf' ||
-      firstWord === '/pull' ||
-      lowerText.includes('открыть 1') ||
-      lowerText.includes('крутить 1') ||
-      lowerText === 'открыть' ||
-      lowerText === '1';
+      !isPull25 &&
+      !isPull5 &&
+      (firstWord === '/cardsdf' ||
+        firstWord === '/pull' ||
+        (!isSlashCmd &&
+          (lowerText.includes('открыть 1') ||
+            lowerText.includes('крутить 1') ||
+            lowerText === 'открыть' ||
+            lowerText === '1')));
 
-    if (isPull1 || isPull5) {
-      const count: 1 | 5 = isPull5 ? 5 : 1;
+    if (isPull1 || isPull5 || isPull25) {
+      const count: 1 | 5 | 25 = isPull25 ? 25 : isPull5 ? 5 : 1;
       const pullOutcome = await mutateStore((store) => executeUserPull(store, identity, count));
       if (!pullOutcome.ok) {
         await sendRichOrFallback(
@@ -2083,7 +2315,11 @@ async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: st
     }
 
     // /daily
-    if (firstWord === '/daily' || lowerText === 'дейли' || lowerText === 'ежедневка' || lowerText === 'ежедневный бонус') {
+    if (
+      firstWord === '/daily' ||
+      (!isSlashCmd &&
+        (lowerText === 'дейли' || lowerText === 'ежедневка' || lowerText === 'ежедневный бонус'))
+    ) {
       const outcome = await mutateStore((store) => {
         const user = hydrateUserWithTwentyOne(store, identity.telegramId, identity);
         const res = processDailyClaim(user, Date.now());
@@ -2103,7 +2339,10 @@ async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: st
     }
 
     // /farm
-    if (firstWord === '/farm' || lowerText.includes('собрать фарм') || lowerText === 'фарм') {
+    if (
+      firstWord === '/farm' ||
+      (!isSlashCmd && (lowerText.includes('собрать фарм') || lowerText === 'фарм'))
+    ) {
       const outcome = await mutateStore((store) => {
         const user = hydrateUserWithTwentyOne(store, identity.telegramId, identity);
         const now = Date.now();
@@ -2159,7 +2398,12 @@ async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: st
     }
 
     // /cards
-    if (firstWord === '/cards' || firstWord === '/album' || lowerText.includes('мои карты') || lowerText === 'карты' || lowerText === 'альбом') {
+    if (
+      firstWord === '/cards' ||
+      firstWord === '/album' ||
+      (!isSlashCmd &&
+        (lowerText.includes('мои карты') || lowerText === 'карты' || lowerText === 'альбом'))
+    ) {
       const snapshot = await readStore();
       const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
       const allCards = [...STARTER_CARDS, ...snapshot.customCards];
@@ -2173,7 +2417,10 @@ async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: st
     }
 
     // /shop
-    if (firstWord === '/shop' || lowerText.includes('магазин') || lowerText.includes('лавка')) {
+    if (
+      firstWord === '/shop' ||
+      (!isSlashCmd && (lowerText.includes('магазин') || lowerText.includes('лавка')))
+    ) {
       const snapshot = await readStore();
       const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
       const allCards = [...STARTER_CARDS, ...snapshot.customCards];
@@ -2184,7 +2431,7 @@ async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: st
     }
 
     // /market
-    if (firstWord === '/market' || lowerText.includes('рынок')) {
+    if (firstWord === '/market' || (!isSlashCmd && lowerText.includes('рынок'))) {
       const snapshot = await readStore();
       const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
       const allCards = [...STARTER_CARDS, ...snapshot.customCards];
@@ -2203,8 +2450,33 @@ async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: st
       return;
     }
 
+    // /trade / /trades / трейд / трейды
+    if (
+      firstWord === '/trade' ||
+      firstWord === '/trades' ||
+      (!isSlashCmd && (lowerText === 'трейд' || lowerText === 'трейды'))
+    ) {
+      const snapshot = await readStore();
+      const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
+      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      const buckets = filterTradesForPlayer(snapshot.tradeOffers, `tg:${identity.telegramId}`);
+      await sendRichOrFallback(
+        token,
+        chatId,
+        buildTradesRich({
+          user,
+          allCards,
+          incoming: buckets.incoming,
+          outgoing: buckets.outgoing,
+          publicAppUrl: getPublicAppUrl(),
+        }),
+        { replyToMessageId: isGroup ? msg.message_id : undefined }
+      );
+      return;
+    }
+
     // /help
-    if (firstWord === '/help' || lowerText.includes('помощь')) {
+    if (firstWord === '/help' || (!isSlashCmd && lowerText.includes('помощь'))) {
       const snapshot = await readStore();
       const user = snapshot.users[identity.telegramId];
       await sendRichOrFallback(
@@ -2227,9 +2499,10 @@ async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: st
       firstWord === '/find' ||
       firstWord === '/findcard' ||
       firstWord === '/кто' ||
-      lowerText.startsWith('поиск карты') ||
-      lowerText.startsWith('найти карту') ||
-      lowerText.startsWith('кто владеет');
+      (!isSlashCmd &&
+        (lowerText.startsWith('поиск карты') ||
+          lowerText.startsWith('найти карту') ||
+          lowerText.startsWith('кто владеет')));
     if (isHoldersCmd) {
       const holdersQuery = text
         .replace(/^\/(?:holders|findcard|find|кто)(?:@[a-z0-9_]+)?\s*/i, '')
@@ -2309,6 +2582,18 @@ async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: st
           attachFile: photo.attachFile,
         }
       );
+      if (reply.text && reply.text.includes('Промокод')) {
+        await sendRichOrFallback(
+          token,
+          chatId,
+          buildNoticeRich({
+            title: '🎟 Промокод активирован!',
+            body: reply.text,
+            buttons: [btn('🏠 Меню', { cb: 'nav:home' })],
+          }),
+          { replyToMessageId: isGroup ? msg.message_id : undefined }
+        );
+      }
       return;
     }
 
@@ -2329,8 +2614,12 @@ async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: st
 }
 
 async function handleGuestMessage(msg: TelegramApiMessage, token: string): Promise<void> {
-  return withEconomyReason(() => 'telegram:guest', () => processGuestMessage(msg, token),
-    msg.from ? `tg:${msg.from.id}` : undefined);
+  const actor = msg.guest_bot_caller_user ?? msg.from;
+  return withEconomyReason(
+    () => 'telegram:guest',
+    () => processGuestMessage(msg, token),
+    actor ? `tg:${actor.id}` : undefined
+  );
 }
 
 async function processGuestMessage(msg: TelegramApiMessage, token: string): Promise<void> {
@@ -2555,6 +2844,7 @@ async function handleInlineQuery(iq: TelegramApiInlineQuery, token: string): Pro
         buttons: [
           btn(`🎴 Открыть ×1 (${PULL_COST_SINGLE})`, { cb: 'act:pull1', style: 'success' }),
           btn(`📦 ×5 (${PULL_COST_FIVE})`, { cb: 'act:pull5', style: 'primary' }),
+          btn(`⚡ ×25 (${PULL_COST_TWENTYFIVE})`, { cb: 'act:pull25', style: 'primary' }),
         ],
       }),
     },
@@ -2619,7 +2909,7 @@ async function handleInlineQuery(iq: TelegramApiInlineQuery, token: string): Pro
   }
 
   // Card results (filtered by name / class / collection / stars)
-  const starMatch = /^([1-5])\s*★?$/.exec(q);
+  const starMatch = /^([1-7])\s*★?$/.exec(q);
   const matchingCards = allCards.filter((c) => {
     if (!q || isTopQuery || isMarketQuery || isProfileQuery) return true;
     if (starMatch) return c.stars === Number(starMatch[1]);
@@ -2821,9 +3111,13 @@ async function handleMyChatMemberUpdate(
 
 async function handleIncomingCallbackQuery(cb: TelegramApiCallbackQuery, token: string): Promise<void> {
   const category = cb.data?.split(':', 1)[0];
-  const reason = category && ['nav', 'act', 'market', 'shop', 'quest', 'adm', 'top', 'inspect'].includes(category)
+  const reason = category && ['nav', 'act', 'market', 'shop', 'quest', 'adm', 'top', 'inspect', 'trd'].includes(category)
     ? category : 'other';
-  return withEconomyReason(() => `telegram:callback:${reason}`, () => processIncomingCallbackQuery(cb, token), `tg:${cb.from.id}`);
+  return withEconomyReason(
+    () => `telegram:callback:${reason}`,
+    () => processIncomingCallbackQuery(cb, token),
+    `tg:${cb.from.id}`
+  );
 }
 
 async function processIncomingCallbackQuery(
@@ -2879,7 +3173,6 @@ async function processIncomingCallbackQuery(
   };
 
   await enqueueUserAction(identity.telegramId, async () => {
-    if (/^(nav|act|top|market|shop|quest):/.test(data)) await checkInExistingTelegramPlayer(identity);
     if (isPrivate && (data === 'nav:quests' || data.startsWith('quest:claim:'))) {
       const [, , id, day] = data.split(':');
       const result = await mutateStore((store) => {
@@ -2893,6 +3186,9 @@ async function processIncomingCallbackQuery(
       await ack(result.reward === null ? 'Награда пока недоступна' : result.reward ? `+${result.reward} кр.` : undefined);
       await render(buildQuestNotice(result.board), { preferEdit: true });
       return;
+    }
+    if (/^(nav|act|top|market|shop|quest|trd):/.test(data)) {
+      await checkInExistingTelegramPlayer(identity);
     }
     // 1. Navigation screens (home, profile, cards, market, shop, help, sell_help)
     if (data === 'nav:home') {
@@ -3015,7 +3311,7 @@ async function processIncomingCallbackQuery(
       const eligible = allCards.filter((c) => c.stars >= 4 && (user.ownedCounts[c.id] ?? 0) > 0);
       const body =
         eligible.length === 0
-          ? 'На рынке можно продавать только карты 4★ и 5★. У тебя пока нет таких карт.'
+          ? 'На рынке можно продавать только карты от 4★. У тебя пока нет таких карт.'
           : `Твои карты 4★+:\n${eligible.map((c) => `• ${c.name} (${starsStr(c.stars)}) ×${user.ownedCounts[c.id] ?? 0}`).join('\n')}\n\nЧтобы выставить, напиши:\n/sell <название> <цена>\nНапример: /sell ${eligible[0].name} 5000`;
       await render(
         buildNoticeRich({
@@ -3044,10 +3340,14 @@ async function processIncomingCallbackQuery(
       return;
     }
 
-    // 2. Gameplay actions (pull1, pull5 with nonce protection, farm, bonus)
-    if (data.startsWith('act:pull1') || data.startsWith('act:pull5')) {
+    // 2. Gameplay actions (pull1, pull5, pull25 with nonce protection, farm, bonus)
+    if (
+      data.startsWith('act:pull1') ||
+      data.startsWith('act:pull5') ||
+      data.startsWith('act:pull25')
+    ) {
       const parts = data.split(':');
-      const count: 1 | 5 = parts[1] === 'pull5' ? 5 : 1;
+      const count: 1 | 5 | 25 = parts[1] === 'pull25' ? 25 : parts[1] === 'pull5' ? 5 : 1;
       const nonce = parts[2];
       if (nonce && !claimPullNonce(`${identity.telegramId}:${nonce}`)) {
         await ack('Это открытие уже выполнено!', true);
@@ -3066,7 +3366,13 @@ async function processIncomingCallbackQuery(
         );
         return;
       }
-      await ack(count === 5 ? 'Открыто 5 карт!' : `Выпала карта: ${pullOutcome.result.items[0].card.name}`);
+      await ack(
+        count === 25
+          ? 'Открыто 25 карт!'
+          : count === 5
+          ? 'Открыто 5 карт!'
+          : `Выпала карта: ${pullOutcome.result.items[0].card.name}`
+      );
       const nextNonce = makePullNonce();
       await sendPullOutcomeRich({
         token,
@@ -3371,6 +3677,127 @@ async function processIncomingCallbackQuery(
       return;
     }
 
+    // 6b. Player-to-player Trades navigation & actions (nav:trades, trd:acc:, trd:dec:, trd:can:)
+    if (data === 'nav:trades') {
+      await ack();
+      const snapshot = await readStore();
+      const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
+      const allCards = [...STARTER_CARDS, ...snapshot.customCards];
+      const buckets = filterTradesForPlayer(snapshot.tradeOffers, `tg:${identity.telegramId}`);
+      await render(
+        buildTradesRich({
+          user,
+          allCards,
+          incoming: buckets.incoming,
+          outgoing: buckets.outgoing,
+          publicAppUrl: getPublicAppUrl(),
+        }),
+        { preferEdit: true }
+      );
+      return;
+    }
+
+    if (data.startsWith('trd:acc:') || data.startsWith('trd:dec:') || data.startsWith('trd:can:')) {
+      const parts = data.split(':');
+      const action = parts[1];
+      const tradeId = parts.slice(2).join(':').trim();
+      const actorPlayerId = `tg:${identity.telegramId}`;
+
+      const tx = await mutateStore((store) => {
+        hydrateUserWithTwentyOne(store, identity.telegramId, identity);
+        if (action === 'acc') {
+          return { action, res: acceptTradeOfferInStore(store, tradeId, actorPlayerId) };
+        }
+        if (action === 'dec') {
+          return { action, res: declineTradeOfferInStore(store, tradeId, actorPlayerId) };
+        }
+        return { action, res: cancelTradeOfferInStore(store, tradeId, actorPlayerId) };
+      });
+
+      if (!tx.res.ok) {
+        await ack(tx.res.error, true);
+        await render(
+          buildNoticeRich({
+            title: '⚠️ Трейд недоступен',
+            body: tx.res.error,
+            buttons: [btn('🤝 К трейдам', { cb: 'nav:trades' }), btn('🏠 Меню', { cb: 'nav:home' })],
+          }),
+          { preferEdit: true }
+        );
+        return;
+      }
+
+      if (notifyOnlineLobbyUpdated) {
+        void notifyOnlineLobbyUpdated();
+      }
+
+      const trade = tx.res.trade;
+      const storeNow = await readStore();
+      const allCards = [...STARTER_CARDS, ...storeNow.customCards];
+      if (tx.action === 'acc') {
+        await ack('Трейд выполнен!');
+        await render(
+          buildNoticeRich({
+            title: `✅ Трейд #${trade.shortCode} выполнен!`,
+            body:
+              `С игроком ${trade.fromDisplayName}\n` +
+              `Получено: ${formatTradeSideSummary(trade.offer, allCards)}\n` +
+              `Отдано: ${formatTradeSideSummary(trade.request, allCards)}`,
+            buttons: [btn('🤝 К трейдам', { cb: 'nav:trades' }), btn('🏠 Меню', { cb: 'nav:home' })],
+          }),
+          { preferEdit: true }
+        );
+        if (trade.fromPlayerId.startsWith('tg:')) {
+          const senderTgId = trade.fromPlayerId.slice(3);
+          await sendRichOrFallback(
+            token,
+            Number(senderTgId),
+            buildNoticeRich({
+              title: `🤝 Трейд #${trade.shortCode} принят!`,
+              body:
+                `${trade.toDisplayName} принял твоё предложение.\n` +
+                `Получено: ${formatTradeSideSummary(trade.request, allCards)}\n` +
+                `Отдано: ${formatTradeSideSummary(trade.offer, allCards)}`,
+              buttons: [btn('🤝 Мои трейды', { cb: 'nav:trades' }), btn('🏠 Меню', { cb: 'nav:home' })],
+            })
+          ).catch(() => undefined);
+        }
+      } else if (tx.action === 'dec') {
+        await ack('Трейд отклонён');
+        await render(
+          buildNoticeRich({
+            title: `❌ Трейд #${trade.shortCode} отклонён`,
+            body: `Предложение от ${trade.fromDisplayName} отклонено.`,
+            buttons: [btn('🤝 К трейдам', { cb: 'nav:trades' }), btn('🏠 Меню', { cb: 'nav:home' })],
+          }),
+          { preferEdit: true }
+        );
+        if (trade.fromPlayerId.startsWith('tg:')) {
+          const senderTgId = trade.fromPlayerId.slice(3);
+          await sendRichOrFallback(
+            token,
+            Number(senderTgId),
+            buildNoticeRich({
+              title: `❌ Трейд #${trade.shortCode} отклонён`,
+              body: `${trade.toDisplayName} отклонил твоё предложение трейда.`,
+              buttons: [btn('🤝 Мои трейды', { cb: 'nav:trades' })],
+            })
+          ).catch(() => undefined);
+        }
+      } else {
+        await ack('Трейд отменён');
+        await render(
+          buildNoticeRich({
+            title: `🚫 Трейд #${trade.shortCode} отменён`,
+            body: `Предложение для ${trade.toDisplayName} отменено.`,
+            buttons: [btn('🤝 К трейдам', { cb: 'nav:trades' }), btn('🏠 Меню', { cb: 'nav:home' })],
+          }),
+          { preferEdit: true }
+        );
+      }
+      return;
+    }
+
     // 7. Admin panel callbacks (STRICTLY private DM + verified admin only!)
     if (data.startsWith('adm:')) {
       const snapshot = await readStore();
@@ -3669,7 +4096,7 @@ async function createServer() {
 
   const buildOnlineLobbyPayload = (
     store: Awaited<ReturnType<typeof readStore>>,
-    _viewerPlayerId: string
+    viewerPlayerId: string
   ) => {
     const now = Date.now();
     const packBattleRooms = Object.values(store.packBattleRooms ?? {})
@@ -3677,7 +4104,8 @@ async function createServer() {
       .sort((a, b) => b.createdAt - a.createdAt)
       .slice(0, 30);
 
-    return { packBattleRooms };
+    const trades = filterTradesForPlayer(store.tradeOffers, viewerPlayerId);
+    return { packBattleRooms, trades };
   };
 
   const broadcastOnlineSync = async () => {
@@ -3693,6 +4121,7 @@ async function createServer() {
       }
     }
   };
+  notifyOnlineLobbyUpdated = broadcastOnlineSync;
 
   httpServer.on('upgrade', (request, socket, head) => {
     try {
@@ -3713,12 +4142,26 @@ async function createServer() {
 
     ws.on('message', async (raw) => {
       try {
-        const parsed = JSON.parse(String(raw)) as { type?: string; playerId?: string };
+        const parsed = JSON.parse(String(raw)) as {
+          type?: string;
+          playerId?: string;
+          initData?: string;
+        };
         if (parsed.type === 'subscribe') {
-          const pid = typeof parsed.playerId === 'string' ? parsed.playerId.trim().slice(0, 64) : '';
-          wsClients.set(ws, { playerId: pid || null });
+          const rawPid = typeof parsed.playerId === 'string' ? parsed.playerId.trim().slice(0, 64) : '';
+          const rawInit = typeof parsed.initData === 'string' ? parsed.initData.trim() : '';
+          let verifiedPid: string | null = null;
+          if (rawPid.startsWith('tg:')) {
+            const tgUser = rawInit ? verifyTelegramInitData(rawInit, getBotToken()) : null;
+            if (tgUser && tgUser.id === rawPid.slice(3)) {
+              verifiedPid = rawPid;
+            }
+          } else if (/^web:[a-zA-Z0-9_-]{6,40}$/.test(rawPid)) {
+            verifiedPid = rawPid;
+          }
+          wsClients.set(ws, { playerId: verifiedPid });
           const store = await readStore();
-          const snapshot = buildOnlineLobbyPayload(store, pid);
+          const snapshot = buildOnlineLobbyPayload(store, verifiedPid ?? '');
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: 'online:sync', ...snapshot }));
           }
@@ -3742,16 +4185,29 @@ async function createServer() {
 
   // Auth & Telegram Mini App identity check
   app.get('/api/auth/me', async (req, res) => {
-    const store = await readStore();
+    let store = await readStore();
     const auth = resolveRequestAuth(req, store.users);
     if (auth.tgUser) {
-      const allCards = [...STARTER_CARDS, ...store.customCards];
-      const existing = hydrateUserWithTwentyOne(store, auth.tgUser.id, {
+      const tgIdentity = {
         telegramId: auth.tgUser.id,
         username: auth.tgUser.username,
         firstName: auth.tgUser.firstName,
         lastName: auth.tgUser.lastName,
-      });
+      };
+      if (!store.users[auth.tgUser.id]) {
+        await mutateStore((mut) => {
+          if (!mut.users[tgIdentity.telegramId]) {
+            mut.users[tgIdentity.telegramId] = hydrateUserWithTwentyOne(
+              mut,
+              tgIdentity.telegramId,
+              tgIdentity
+            );
+          }
+        });
+        store = await readStore();
+      }
+      const allCards = [...STARTER_CARDS, ...store.customCards];
+      const existing = hydrateUserWithTwentyOne(store, auth.tgUser.id, tgIdentity);
       const incomePerSecond = calculateTotalIncomePerSecond(allCards, existing.ownedCounts);
       const displayName = existing.username ? `@${existing.username}` : existing.firstName;
       res.json({
@@ -3977,6 +4433,27 @@ async function createServer() {
           ownedSerials: user.ownedSerials ?? {},
           incomePerSecond: calculateTotalIncomePerSecond(allCards, user.ownedCounts),
         };
+      } else if (grantedCard && /^web:[a-zA-Z0-9_-]{6,40}$/.test(redeemerId)) {
+        if (!store.webWallets) store.webWallets = {};
+        const now = Date.now();
+        const existingWallet = store.webWallets[redeemerId] ?? {
+          playerId: redeemerId,
+          credits: 600,
+          ownedCounts: {},
+          ownedSerials: {},
+          updatedAt: now,
+        };
+        existingWallet.ownedCounts[grantedCard.id] =
+          (existingWallet.ownedCounts[grantedCard.id] ?? 0) + 1;
+        if (typeof grantedSerial === 'number') {
+          existingWallet.ownedSerials = addSerial(
+            existingWallet.ownedSerials,
+            grantedCard.id,
+            grantedSerial
+          );
+        }
+        existingWallet.updatedAt = now;
+        store.webWallets[redeemerId] = existingWallet;
       }
 
       const rewardPayload = {
@@ -4060,14 +4537,35 @@ async function createServer() {
     const cardId = typeof req.query.cardId === 'string' ? req.query.cardId.trim() : '';
     const store = await readStore();
     const allCards = [...STARTER_CARDS, ...store.customCards];
-    const users = Object.values(store.users);
+    const webUsers: BotUserRecord[] = Object.values(store.webWallets ?? {})
+      .filter((w) => Object.values(w.ownedCounts ?? {}).some((qty) => qty > 0))
+      .map((w) => ({
+        telegramId: w.playerId,
+        username: '',
+        firstName: store.twentyOneProfiles?.[w.playerId]?.displayName || 'Веб-игрок',
+        lastName: '',
+        startedAt: w.updatedAt,
+        lastActiveAt: w.updatedAt,
+        lastFarmClaimAt: w.updatedAt,
+        credits: Math.max(0, Math.floor(w.credits ?? 0)),
+        starsCurrency: 0,
+        totalPulls: 0,
+        pityCounter: 0,
+        ownedCounts: w.ownedCounts ?? {},
+        ownedSerials: w.ownedSerials ?? {},
+        battlesWon: 0,
+        battlesPlayed: 0,
+        commandCount: 0,
+        lastCommand: '',
+      }));
+    const users = [...Object.values(store.users), ...webUsers];
 
     const groups = searchCardHolders({
       users,
       allCards,
       query,
       cardId: cardId || undefined,
-      limitCards: cardId ? 1 : 12,
+      limitCards: cardId ? 1 : 25,
       limitHoldersPerCard: 50,
     });
 
@@ -4076,10 +4574,12 @@ async function createServer() {
       query,
       cardId: cardId || null,
       totalPlayers: users.length,
+      totalCatalogCards: allCards.length,
       groups: groups.map((group) => ({
         ...group,
         holders: group.holders.map(({ telegramId, ...holder }) => ({
-          ...holder, isViewer: telegramId === tgUser?.id,
+          ...holder,
+          isViewer: Boolean(tgUser && (telegramId === tgUser.id || telegramId === `tg:${tgUser.id}`)),
         })),
       })),
     });
@@ -4325,7 +4825,6 @@ async function createServer() {
       if (pScore.isBust) {
         const now = Date.now();
         const delta = calculateRatingDelta({
-          difficulty: match.difficulty,
           outcome: 'loss',
           playerTotal: pScore.total,
           currentStreak: profile.streak,
@@ -4370,8 +4869,6 @@ async function createServer() {
       const pScore = scoreTwentyOneHand(pCards);
 
       const { drawsCount } = runBotTurn({
-        difficulty: match.difficulty,
-        playerTotal: scoreTwentyOneHand(pCards).total,
         botHandIds: match.botHand,
         deckCardIds: match.deckCardIds,
         cardMap,
@@ -4386,13 +4883,11 @@ async function createServer() {
       let profile = getOrInitTwentyOneProfile(store, player);
       const now = Date.now();
       const delta = calculateRatingDelta({
-        difficulty: match.difficulty,
         outcome,
         playerTotal: pScore.total,
         currentStreak: profile.streak,
       });
       const creditsReward = calculateCreditReward({
-        difficulty: match.difficulty,
         outcome,
         playerTotal: pScore.total,
         currentStreak: profile.streak,
@@ -4453,30 +4948,20 @@ async function createServer() {
   const getPlayerPackCredits = (
     store: Awaited<ReturnType<typeof readStore>>,
     player: { playerId: string; tgId: string | null },
-    clientCredits?: number
+    _clientCredits?: number
   ): number => {
     if (player.tgId) {
       return store.users[player.tgId]?.credits ?? 600;
     }
     if (!store.webWallets) store.webWallets = {};
     if (!store.webWallets[player.playerId]) {
-      const seedCredits =
-        typeof clientCredits === 'number' && Number.isFinite(clientCredits) && clientCredits >= 0
-          ? Math.floor(clientCredits)
-          : 600;
       store.webWallets[player.playerId] = {
         playerId: player.playerId,
-        credits: seedCredits,
+        credits: 600,
         ownedCounts: {},
         ownedSerials: {},
         updatedAt: Date.now(),
       };
-    } else if (
-      typeof clientCredits === 'number' &&
-      Number.isFinite(clientCredits) &&
-      clientCredits >= 0
-    ) {
-      store.webWallets[player.playerId].credits = Math.floor(clientCredits);
     }
     return store.webWallets[player.playerId].credits;
   };
@@ -4921,6 +5406,13 @@ async function createServer() {
       ? requestedId
       : `c-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
 
+    const rawMaxSupply = Number(body.maxSupply);
+    const maxSupply =
+      Number.isInteger(rawMaxSupply) && rawMaxSupply >= 1 && rawMaxSupply <= 10000
+        ? rawMaxSupply
+        : undefined;
+    const isNft = Boolean(body.isNft);
+
     const newCard: CardDefinition = {
       id: safeId,
       name,
@@ -4930,6 +5422,8 @@ async function createServer() {
       cardClass,
       collection,
       ...(ability ? { ability } : {}),
+      ...(isNft ? { isNft: true } : {}),
+      ...(typeof maxSupply === 'number' ? { maxSupply } : {}),
       imageUrl,
       frameMode,
       isCustom: true,
@@ -5075,11 +5569,17 @@ async function createServer() {
           ? [rawSerial]
           : [];
 
-      const tgSellerRecord = tgUser ? store.users[tgUser.id] : undefined;
-      if (tgUser) {
-        if (!tgSellerRecord) {
-          return { ok: false as const, error: 'Профиль в боте не найден. Напишите /start боту.' };
-        }
+      let tgSellerRecord = tgUser ? store.users[tgUser.id] : undefined;
+      if (tgUser && !tgSellerRecord) {
+        tgSellerRecord = hydrateUserWithTwentyOne(store, tgUser.id, {
+          telegramId: tgUser.id,
+          username: tgUser.username,
+          firstName: tgUser.firstName,
+          lastName: tgUser.lastName,
+        });
+        store.users[tgUser.id] = tgSellerRecord;
+      }
+      if (tgUser && tgSellerRecord) {
         ownedCountForCheck = tgSellerRecord.ownedCounts[cardId] ?? 0;
         ownedSerialsForCheck = tgSellerRecord.ownedSerials?.[cardId] ?? [];
       }
@@ -5337,6 +5837,273 @@ async function createServer() {
     res.json({ claimedCredits: claimed });
   });
 
+  // --- Player-to-Player Asynchronous Trades (Cards & Credits) ---
+  app.get('/api/trades/players', async (req, res) => {
+    const rawQuery = typeof req.query.q === 'string' ? req.query.q : '';
+    const rawPlayerId = typeof req.query.playerId === 'string' ? req.query.playerId : '';
+    const store = await readStore();
+    const caller = resolveTwentyOnePlayer(req, rawPlayerId, '', store.users);
+    const allCards = [...STARTER_CARDS, ...store.customCards];
+    const players = buildTradePlayerDirectory({
+      users: store.users,
+      webWallets: store.webWallets,
+      profiles: store.twentyOneProfiles,
+      allCards,
+      excludePlayerId: caller?.playerId,
+      query: rawQuery,
+      limit: 40,
+    });
+    res.json({ players });
+  });
+
+  app.get('/api/trades', async (req, res) => {
+    const rawPlayerId = typeof req.query.playerId === 'string' ? req.query.playerId : '';
+    const store = await readStore();
+    const caller = resolveTwentyOnePlayer(req, rawPlayerId, '', store.users);
+    if (!caller) {
+      res.json({ incoming: [], outgoing: [], history: [] });
+      return;
+    }
+    res.json(filterTradesForPlayer(store.tradeOffers, caller.playerId));
+  });
+
+  app.post('/api/trades', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawFromPlayerId = typeof body.fromPlayerId === 'string' ? body.fromPlayerId : '';
+    const rawFromName = typeof body.fromPlayerName === 'string' ? body.fromPlayerName : '';
+    const toPlayerId = typeof body.toPlayerId === 'string' ? body.toPlayerId.trim() : '';
+    const rawNote = typeof body.note === 'string' ? body.note.trim().slice(0, MAX_TRADE_NOTE_LENGTH) : '';
+
+    if (!/^((tg:\d{1,20})|(web:[a-zA-Z0-9_-]{6,40}))$/.test(toPlayerId)) {
+      res.status(400).json({ error: 'Выберите корректного получателя трейда.' });
+      return;
+    }
+
+    const result = await mutateStore((store) => {
+      const now = Date.now();
+      const caller = resolveTwentyOnePlayer(req, rawFromPlayerId, rawFromName, store.users);
+      if (!caller) {
+        return { ok: false as const, status: 401, error: 'Не удалось определить профиль отправителя.' };
+      }
+      if (caller.playerId === toPlayerId) {
+        return { ok: false as const, status: 400, error: 'Нельзя отправить трейд самому себе.' };
+      }
+
+      if (!Array.isArray(store.tradeOffers)) store.tradeOffers = [];
+      const pendingOutgoingCount = store.tradeOffers.filter(
+        (t) => t.status === 'pending' && t.fromPlayerId === caller.playerId
+      ).length;
+      if (pendingOutgoingCount >= MAX_PENDING_TRADES_OUTGOING) {
+        return {
+          ok: false as const,
+          status: 400,
+          error: `У вас уже максимум активных исходящих трейдов (${MAX_PENDING_TRADES_OUTGOING}).`,
+        };
+      }
+
+      const allCards = [...STARTER_CARDS, ...store.customCards];
+      if (caller.tgId && !store.users[caller.tgId]) {
+        const rawInit = String(req.headers['x-telegram-init-data'] || '').trim();
+        const verifiedTg = rawInit ? verifyTelegramInitData(rawInit, getBotToken()) : null;
+        if (verifiedTg && verifiedTg.id === caller.tgId) {
+          store.users[caller.tgId] = hydrateUserWithTwentyOne(store, caller.tgId, {
+            telegramId: verifiedTg.id,
+            username: verifiedTg.username,
+            firstName: verifiedTg.firstName,
+            lastName: verifiedTg.lastName,
+          });
+        }
+      }
+      const fromInventory = readPlayerTradeInventory(store, caller.playerId, allCards, now);
+      if (!fromInventory) {
+        return {
+          ok: false as const,
+          status: 400,
+          error: caller.tgId
+            ? 'Профиль в боте не найден. Сначала откройте бота и нажмите /start.'
+            : 'У веб-гостя пока нет серверного инвентаря. Заработайте карты или кредиты в Батле паков или промокодах.',
+        };
+      }
+      const toInventory = readPlayerTradeInventory(store, toPlayerId, allCards, now);
+      if (!toInventory) {
+        return { ok: false as const, status: 404, error: 'Получатель не найден.' };
+      }
+
+      const offerSide = validateAndResolveTradeSide({
+        rawCredits: body.offerCredits,
+        rawCardId: typeof body.offerCardId === 'string' ? body.offerCardId : undefined,
+        rawSerialNumber:
+          typeof body.offerSerialNumber === 'number' ? body.offerSerialNumber : undefined,
+        allCards,
+        inventory: fromInventory,
+        ownerLabel: 'yours',
+      });
+      if (!offerSide.ok) {
+        return { ok: false as const, status: 400, error: offerSide.error };
+      }
+
+      const requestSide = validateAndResolveTradeSide({
+        rawCredits: body.requestCredits,
+        rawCardId: typeof body.requestCardId === 'string' ? body.requestCardId : undefined,
+        rawSerialNumber:
+          typeof body.requestSerialNumber === 'number' ? body.requestSerialNumber : undefined,
+        allCards,
+        inventory: toInventory,
+        ownerLabel: 'target',
+      });
+      if (!requestSide.ok) {
+        return { ok: false as const, status: 400, error: requestSide.error };
+      }
+
+      if (!hasTradeSideAsset(offerSide.side) || !hasTradeSideAsset(requestSide.side)) {
+        return {
+          ok: false as const,
+          status: 400,
+          error: 'С обеих сторон трейда должна быть выбрана хотя бы карта или сумма кредитов > 0.',
+        };
+      }
+
+      const trade: TradeOffer = {
+        id: `tr-${now.toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
+        shortCode: nextTradeShortCode(store.tradeOffers),
+        fromPlayerId: caller.playerId,
+        fromDisplayName: fromInventory.displayName || caller.displayName,
+        toPlayerId: toInventory.playerId,
+        toDisplayName: toInventory.displayName,
+        offer: offerSide.side,
+        request: requestSide.side,
+        ...(rawNote ? { note: rawNote } : {}),
+        status: 'pending',
+        createdAt: now,
+      };
+      store.tradeOffers.unshift(trade);
+      pruneStaleTrades(store);
+      return { ok: true as const, trade, allCards };
+    });
+
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+
+    void broadcastOnlineSync();
+    const token = getBotToken();
+    if (token && result.trade.toPlayerId.startsWith('tg:')) {
+      const targetTgId = result.trade.toPlayerId.slice(3);
+      await sendRichOrFallback(
+        token,
+        Number(targetTgId),
+        buildTradeOfferDmRich({
+          trade: result.trade,
+          allCards: result.allCards,
+          publicAppUrl: getPublicAppUrl(),
+        })
+      ).catch(() => undefined);
+    }
+
+    res.status(201).json({ trade: result.trade });
+  });
+
+  app.post('/api/trades/:tradeId/accept', async (req, res) => {
+    const tradeId = String(req.params.tradeId || '').trim();
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawPlayerId = typeof body.playerId === 'string' ? body.playerId : '';
+    const rawName = typeof body.playerName === 'string' ? body.playerName : '';
+
+    const outcome = await mutateStore((store) => {
+      const caller = resolveTwentyOnePlayer(req, rawPlayerId, rawName, store.users);
+      if (!caller) {
+        return { ok: false as const, status: 401, error: 'Не удалось определить игрока.' };
+      }
+      return acceptTradeOfferInStore(store, tradeId, caller.playerId);
+    });
+
+    if (!outcome.ok) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+
+    void broadcastOnlineSync();
+    const token = getBotToken();
+    if (token && outcome.trade.fromPlayerId.startsWith('tg:')) {
+      const senderTgId = outcome.trade.fromPlayerId.slice(3);
+      await sendRichOrFallback(
+        token,
+        Number(senderTgId),
+        buildNoticeRich({
+          title: `🤝 Трейд #${outcome.trade.shortCode} принят!`,
+          body:
+            `${outcome.trade.toDisplayName} принял твоё предложение.\n` +
+            `Получено: ${formatTradeSideSummary(outcome.trade.request, outcome.allCards)}\n` +
+            `Отдано: ${formatTradeSideSummary(outcome.trade.offer, outcome.allCards)}`,
+          buttons: [btn('🤝 Мои трейды', { cb: 'nav:trades' })],
+        })
+      ).catch(() => undefined);
+    }
+
+    res.json({ trade: outcome.trade });
+  });
+
+  app.post('/api/trades/:tradeId/decline', async (req, res) => {
+    const tradeId = String(req.params.tradeId || '').trim();
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawPlayerId = typeof body.playerId === 'string' ? body.playerId : '';
+    const rawName = typeof body.playerName === 'string' ? body.playerName : '';
+
+    const outcome = await mutateStore((store) => {
+      const caller = resolveTwentyOnePlayer(req, rawPlayerId, rawName, store.users);
+      if (!caller) {
+        return { ok: false as const, status: 401, error: 'Не удалось определить игрока.' };
+      }
+      return declineTradeOfferInStore(store, tradeId, caller.playerId);
+    });
+
+    if (!outcome.ok) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+
+    void broadcastOnlineSync();
+    const token = getBotToken();
+    if (token && outcome.trade.fromPlayerId.startsWith('tg:')) {
+      const senderTgId = outcome.trade.fromPlayerId.slice(3);
+      await sendRichOrFallback(
+        token,
+        Number(senderTgId),
+        buildNoticeRich({
+          title: `❌ Трейд #${outcome.trade.shortCode} отклонён`,
+          body: `${outcome.trade.toDisplayName} отклонил твоё предложение трейда.`,
+          buttons: [btn('🤝 Мои трейды', { cb: 'nav:trades' })],
+        })
+      ).catch(() => undefined);
+    }
+
+    res.json({ trade: outcome.trade });
+  });
+
+  app.post('/api/trades/:tradeId/cancel', async (req, res) => {
+    const tradeId = String(req.params.tradeId || '').trim();
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawPlayerId = typeof body.playerId === 'string' ? body.playerId : '';
+    const rawName = typeof body.playerName === 'string' ? body.playerName : '';
+
+    const outcome = await mutateStore((store) => {
+      const caller = resolveTwentyOnePlayer(req, rawPlayerId, rawName, store.users);
+      if (!caller) {
+        return { ok: false as const, status: 401, error: 'Не удалось определить игрока.' };
+      }
+      return cancelTradeOfferInStore(store, tradeId, caller.playerId);
+    });
+
+    if (!outcome.ok) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+
+    void broadcastOnlineSync();
+    res.json({ trade: outcome.trade });
+  });
+
   // Admin Overview: all /start users + stats (STRICTLY PROTECTED)
   app.get('/api/admin/overview', async (req, res) => {
     const { auth } = await isAdminRequest(req);
@@ -5473,6 +6240,7 @@ async function createServer() {
       store.customCards = [];
       store.limitedMinted = {};
       store.marketListings = [];
+      store.tradeOffers = [];
       store.pendingPayouts = {};
       store.promoCodes = [];
       store.twentyOneProfiles = {};

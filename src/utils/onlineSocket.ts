@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { TradeOffer } from '../types/gacha';
 import type { PackBattleRoom } from '../logic/packBattleEngine';
-import { buildAuthHeaders } from './telegramAuth';
+import { buildAuthHeaders, getTelegramInitData } from './telegramAuth';
 
 export interface WebWalletSnapshot {
   playerId: string;
@@ -10,8 +11,21 @@ export interface WebWalletSnapshot {
   updatedAt: number;
 }
 
+export interface TradesBucketState {
+  incoming: TradeOffer[];
+  outgoing: TradeOffer[];
+  history: TradeOffer[];
+}
+
+const EMPTY_TRADES: TradesBucketState = {
+  incoming: [],
+  outgoing: [],
+  history: [],
+};
+
 export interface OnlineLobbyState {
   packBattleRooms: PackBattleRoom[];
+  trades: TradesBucketState;
   webWallet: WebWalletSnapshot | null;
   connected: boolean;
   loading: boolean;
@@ -27,6 +41,7 @@ export function useOnlineLobbySync(params: {
   const { playerId, playerName, enabled = true } = params;
 
   const [packBattleRooms, setPackBattleRooms] = useState<PackBattleRoom[]>([]);
+  const [trades, setTrades] = useState<TradesBucketState>(EMPTY_TRADES);
   const [webWallet, setWebWallet] = useState<WebWalletSnapshot | null>(null);
   const [connected, setConnected] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -36,6 +51,7 @@ export function useOnlineLobbySync(params: {
   const pingTimerRef = useRef<number | null>(null);
   const attemptRef = useRef(0);
   const prevFinishedBattleIdsRef = useRef<Set<string>>(new Set());
+  const prevAcceptedTradeIdsRef = useRef<Set<string>>(new Set());
 
   const refreshLobby = useCallback(async () => {
     if (!playerId) return;
@@ -51,6 +67,7 @@ export function useOnlineLobbySync(params: {
       if (!res.ok) return;
       const data = (await res.json()) as {
         packBattleRooms?: PackBattleRoom[];
+        trades?: TradesBucketState;
         webWallet?: WebWalletSnapshot | null;
       };
       if (Array.isArray(data.packBattleRooms)) {
@@ -58,6 +75,19 @@ export function useOnlineLobbySync(params: {
         for (const r of data.packBattleRooms) {
           if (r.status === 'finished') {
             prevFinishedBattleIdsRef.current.add(r.roomId);
+          }
+        }
+      }
+      if (data.trades && typeof data.trades === 'object') {
+        const nextTrades: TradesBucketState = {
+          incoming: Array.isArray(data.trades.incoming) ? data.trades.incoming : [],
+          outgoing: Array.isArray(data.trades.outgoing) ? data.trades.outgoing : [],
+          history: Array.isArray(data.trades.history) ? data.trades.history : [],
+        };
+        setTrades(nextTrades);
+        for (const t of nextTrades.history) {
+          if (t.status === 'accepted') {
+            prevAcceptedTradeIdsRef.current.add(t.id);
           }
         }
       }
@@ -117,7 +147,13 @@ export function useOnlineLobbySync(params: {
           }
           attemptRef.current = 0;
           setConnected(true);
-          ws.send(JSON.stringify({ type: 'subscribe', playerId }));
+          ws.send(
+            JSON.stringify({
+              type: 'subscribe',
+              playerId,
+              initData: getTelegramInitData(),
+            })
+          );
 
           pingTimerRef.current = window.setInterval(() => {
             if (ws.readyState === WebSocket.OPEN) {
@@ -132,23 +168,54 @@ export function useOnlineLobbySync(params: {
             const msg = JSON.parse(String(event.data)) as {
               type?: string;
               packBattleRooms?: PackBattleRoom[];
+              trades?: TradesBucketState;
             };
-            if (msg.type === 'online:sync' && Array.isArray(msg.packBattleRooms)) {
-              const nextRooms = msg.packBattleRooms;
-              setPackBattleRooms(nextRooms);
+            if (msg.type === 'online:sync') {
+              let shouldRefresh = false;
 
-              const newlyFinishedForPlayer = nextRooms.some(
-                (r) =>
-                  r.status === 'finished' &&
-                  !prevFinishedBattleIdsRef.current.has(r.roomId) &&
-                  r.players.some((p) => p.playerId === playerId)
-              );
-              for (const r of nextRooms) {
-                if (r.status === 'finished') {
-                  prevFinishedBattleIdsRef.current.add(r.roomId);
+              if (Array.isArray(msg.packBattleRooms)) {
+                const nextRooms = msg.packBattleRooms;
+                setPackBattleRooms(nextRooms);
+
+                if (
+                  nextRooms.some(
+                    (r) =>
+                      r.status === 'finished' &&
+                      !prevFinishedBattleIdsRef.current.has(r.roomId) &&
+                      r.players.some((p) => p.playerId === playerId)
+                  )
+                ) {
+                  shouldRefresh = true;
+                }
+                for (const r of nextRooms) {
+                  if (r.status === 'finished') {
+                    prevFinishedBattleIdsRef.current.add(r.roomId);
+                  }
                 }
               }
-              if (newlyFinishedForPlayer) {
+
+              if (msg.trades && typeof msg.trades === 'object') {
+                const nextTrades: TradesBucketState = {
+                  incoming: Array.isArray(msg.trades.incoming) ? msg.trades.incoming : [],
+                  outgoing: Array.isArray(msg.trades.outgoing) ? msg.trades.outgoing : [],
+                  history: Array.isArray(msg.trades.history) ? msg.trades.history : [],
+                };
+                setTrades(nextTrades);
+                if (
+                  nextTrades.history.some(
+                    (t) => t.status === 'accepted' && !prevAcceptedTradeIdsRef.current.has(t.id)
+                  )
+                ) {
+                  shouldRefresh = true;
+                }
+                for (const t of nextTrades.history) {
+                  if (t.status === 'accepted') {
+                    prevAcceptedTradeIdsRef.current.add(t.id);
+                  }
+                }
+              }
+
+              if (shouldRefresh) {
                 void refreshLobby();
               }
             }
@@ -195,6 +262,7 @@ export function useOnlineLobbySync(params: {
 
   return {
     packBattleRooms,
+    trades,
     webWallet,
     connected,
     loading,

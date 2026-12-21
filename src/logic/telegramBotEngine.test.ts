@@ -178,7 +178,7 @@ test('Telegram bot /shop shows only Епик and supports buying for 10 stars or
   assert.equal(shopReply.photoCard?.id, 'starter-epik-ss');
   assert.match(shopReply.text, /Епик/);
   assert.match(shopReply.text, /10 звёзд/);
-  assert.match(shopReply.text, /25\s000 кр\./);
+  assert.match(shopReply.text, /69\s000 кр\./);
   assert.ok(shopReply.inlineKeyboard?.flat().some((b) => b.callback_data === 'shop_buy:stars'));
   assert.ok(shopReply.inlineKeyboard?.flat().some((b) => b.callback_data === 'shop_buy:credits'));
 
@@ -193,7 +193,7 @@ test('Telegram bot /shop shows only Епик and supports buying for 10 stars or
   assert.equal(failStars.user.ownedCounts['starter-epik-ss'] ?? 0, 0);
 
   const failCredits = processBotShopPurchase({
-    existingUser: { ...shopReply.user, credits: 24999 },
+    existingUser: { ...shopReply.user, credits: 68999 },
     identity: { telegramId: '6006' },
     currency: 'credits',
     allCards: STARTER_CARDS,
@@ -213,8 +213,8 @@ test('Telegram bot /shop shows only Епик and supports buying for 10 stars or
   assert.equal(buyStars.user.starsCurrency, 2);
   assert.equal(buyStars.user.ownedCounts['starter-epik-ss'], 1);
 
-  // Success with 25,000 credits
-  const richCredits = { ...buyStars.user, credits: 26000 };
+  // Success with 69,000 credits
+  const richCredits = { ...buyStars.user, credits: 70000 };
   const buyCredits = processBotShopPurchase({
     existingUser: richCredits,
     identity: { telegramId: '6006' },
@@ -225,10 +225,10 @@ test('Telegram bot /shop shows only Епик and supports buying for 10 stars or
   assert.equal(buyCredits.user.credits, 1000);
   assert.equal(buyCredits.user.ownedCounts['starter-epik-ss'], 2);
 
-  // Shop also offers TeleCrystal (35 stars or 100,000 credits)
+  // Shop also offers TeleCrystal (49 stars or 140,000 credits)
   assert.match(shopReply.text, /TeleCrystal/);
-  assert.match(shopReply.text, /35 звёзд/);
-  assert.match(shopReply.text, /100\s000 кр\./);
+  assert.match(shopReply.text, /49 звёзд/);
+  assert.match(shopReply.text, /140\s000 кр\./);
   assert.ok(
     shopReply.inlineKeyboard?.flat().some((b) => b.callback_data === 'shop_buy:starter-telecrystal:stars')
   );
@@ -237,7 +237,7 @@ test('Telegram bot /shop shows only Епик and supports buying for 10 stars or
   );
 
   const failTele = processBotShopPurchase({
-    existingUser: { ...shopReply.user, credits: 99999, starsCurrency: 34 },
+    existingUser: { ...shopReply.user, credits: 139999, starsCurrency: 48 },
     identity: { telegramId: '6006' },
     currency: 'credits',
     cardId: SHOP_TELECRYSTAL_CARD_ID,
@@ -246,7 +246,7 @@ test('Telegram bot /shop shows only Епик and supports buying for 10 stars or
   assert.equal(failTele.ok, false);
 
   const buyTeleStars = processBotShopPurchase({
-    existingUser: { ...shopReply.user, starsCurrency: 40 },
+    existingUser: { ...shopReply.user, starsCurrency: 54 },
     identity: { telegramId: '6006' },
     currency: 'stars',
     cardId: SHOP_TELECRYSTAL_CARD_ID,
@@ -257,7 +257,7 @@ test('Telegram bot /shop shows only Епик and supports buying for 10 stars or
   assert.equal(buyTeleStars.user.ownedCounts[SHOP_TELECRYSTAL_CARD_ID], 1);
 
   const buyTeleCredits = processBotShopPurchase({
-    existingUser: { ...buyTeleStars.user, credits: 105000 },
+    existingUser: { ...buyTeleStars.user, credits: 145000 },
     identity: { telegramId: '6006' },
     currency: 'credits',
     cardId: SHOP_TELECRYSTAL_CARD_ID,
@@ -267,10 +267,10 @@ test('Telegram bot /shop shows only Епик and supports buying for 10 stars or
   assert.equal(buyTeleCredits.user.credits, 5000);
   assert.equal(buyTeleCredits.user.ownedCounts[SHOP_TELECRYSTAL_CARD_ID], 2);
 
-  // Shop also offers Ета ти но пиздец (50 stars or 150,000 credits)
+  // Shop also offers Ета ти но пиздец (70 stars or 210,000 credits)
   assert.match(shopReply.text, /Ета ти но пиздец/);
-  assert.match(shopReply.text, /50 звёзд/);
-  assert.match(shopReply.text, /150\s000 кр\./);
+  assert.match(shopReply.text, /70 звёзд/);
+  assert.match(shopReply.text, /210\s000 кр\./);
   assert.ok(
     shopReply.inlineKeyboard?.flat().some(
       (b) => b.callback_data === 'shop_buy:starter-eta-ti-no-pizdec:stars'
@@ -283,7 +283,7 @@ test('Telegram bot /shop shows only Епик and supports buying for 10 stars or
   );
 
   const failEtaTi = processBotShopPurchase({
-    existingUser: { ...shopReply.user, credits: 149999, starsCurrency: 49 },
+    existingUser: { ...shopReply.user, credits: 209999, starsCurrency: 69 },
     identity: { telegramId: '6006' },
     currency: 'credits',
     cardId: SHOP_ETA_TI_CARD_ID,
@@ -292,7 +292,7 @@ test('Telegram bot /shop shows only Епик and supports buying for 10 stars or
   assert.equal(failEtaTi.ok, false);
 
   const buyEtaTiStars = processBotShopPurchase({
-    existingUser: { ...shopReply.user, starsCurrency: 55 },
+    existingUser: { ...shopReply.user, starsCurrency: 75 },
     identity: { telegramId: '6006' },
     currency: 'stars',
     cardId: SHOP_ETA_TI_CARD_ID,
@@ -303,7 +303,7 @@ test('Telegram bot /shop shows only Епик and supports buying for 10 stars or
   assert.equal(buyEtaTiStars.user.ownedCounts[SHOP_ETA_TI_CARD_ID], 1);
 
   const buyEtaTiCredits = processBotShopPurchase({
-    existingUser: { ...buyEtaTiStars.user, credits: 155000 },
+    existingUser: { ...buyEtaTiStars.user, credits: 215000 },
     identity: { telegramId: '6006' },
     currency: 'credits',
     cardId: SHOP_ETA_TI_CARD_ID,
@@ -839,3 +839,109 @@ test('NFT pull5 attaches NFT photoCard, NFT promo assigns sequential serials, an
   assert.ok(buyBtns.some((b) => b.callback_data === `shop_buy:${teleCard.id}:stars`));
   assert.ok(buyBtns.some((b) => b.callback_data === `shop_view:${epikCard.id}`));
 });
+
+test('processBotTextMessage supports /pull25 bulk opening and keyboard button', () => {
+  const start = processBotTextMessage({
+    identity: { telegramId: '7777', username: 'bulk25', firstName: 'Масс' },
+    rawText: '/start',
+    allCards: STARTER_CARDS,
+    now: 1_700_000_000_000,
+  });
+  assert.ok(start.keyboard.flat().some((k) => k.includes('25')));
+  assert.match(start.text, /\/pull25/);
+
+  const richUser = { ...start.user, credits: 3500 };
+  const pull25 = processBotTextMessage({
+    existingUser: richUser,
+    identity: { telegramId: '7777' },
+    rawText: '/pull25',
+    allCards: STARTER_CARDS,
+    now: 1_700_000_005_000,
+    rng: () => 0.15,
+  });
+
+  assert.equal(pull25.user.totalPulls, 25);
+  const totalCardsOwned = Object.values(pull25.user.ownedCounts).reduce((a, b) => a + b, 0);
+  assert.equal(totalCardsOwned, 25);
+  assert.ok(pull25.user.credits >= 500);
+  assert.match(pull25.text, /Открытие ×25 \(-3000 кр\.\)/);
+});
+
+test('slash commands are not hijacked by phrase substrings and /trade shows active offers', async () => {
+  const { buildMultiPullRich } = await import('../../server/telegramRich.ts');
+  const start = processBotTextMessage({
+    identity: { telegramId: '7788', username: 'slashguard', firstName: 'Гард' },
+    rawText: '/start',
+    allCards: STARTER_CARDS,
+  });
+
+  // /holders with a query mentioning "Рынок" must NOT open market
+  const holdersMarket = processBotTextMessage({
+    existingUser: start.user,
+    identity: { telegramId: '7788' },
+    rawText: '/holders Рынок',
+    allCards: STARTER_CARDS,
+    allUsers: [start.user],
+  });
+  assert.doesNotMatch(holdersMarket.text, /Рынок игроков/);
+
+  // /promo with code containing "открыть 5" must NOT spend credits on /pull5
+  const promoOpen = processBotTextMessage({
+    existingUser: { ...start.user, credits: 2000 },
+    identity: { telegramId: '7788' },
+    rawText: '/promo открыть 5',
+    allCards: STARTER_CARDS,
+    promoCodes: [],
+  });
+  assert.equal(promoOpen.user.totalPulls, 0);
+  assert.equal(promoOpen.user.credits, 2000);
+  assert.match(promoOpen.text, /Промокод/i);
+
+  // /trade displays incoming/outgoing offers
+  const tradeReply = processBotTextMessage({
+    existingUser: start.user,
+    identity: { telegramId: '7788' },
+    rawText: '/trade',
+    allCards: STARTER_CARDS,
+    tradeOffers: [
+      {
+        id: 'tr-test',
+        shortCode: 55,
+        fromPlayerId: 'tg:1234',
+        fromDisplayName: '@sender',
+        toPlayerId: 'tg:7788',
+        toDisplayName: '@slashguard',
+        offer: { credits: 750 },
+        request: { credits: 200 },
+        status: 'pending',
+        createdAt: 1_700_000_000_000,
+      },
+    ],
+  });
+  assert.match(tradeReply.text, /#55/);
+  assert.match(tradeReply.text, /@sender/);
+
+  // buildMultiPullRich adds overflow row when >18 unique cards drop on x25
+  const uniqueCards = STARTER_CARDS.filter((c) => !c.isHiddenInGacha).slice(0, 21);
+  const items = uniqueCards.map((card, i) => ({
+    card,
+    isNew: true,
+    duplicateRefund: 0,
+    pullIndex: i + 1,
+    wasPity: false,
+  }));
+  const multiDoc = buildMultiPullRich({
+    user: start.user,
+    allCards: STARTER_CARDS,
+    creditsBefore: 3000,
+    result: {
+      items,
+      spentCredits: 3000,
+      refundedCredits: 0,
+      newPityCounter: 5,
+    },
+    nextNonce: 'abc',
+  });
+  assert.match(JSON.stringify(multiDoc.blocks), /и ещё 3 уник\. карт/);
+});
+

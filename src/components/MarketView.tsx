@@ -15,6 +15,7 @@ import {
   formatSerialBadge,
   isEligibleForMarket,
 } from '../logic/marketEngine';
+import { matchesCardSearchQuery } from '../logic/leaderboardEngine';
 import { CardVisual } from './CardVisual';
 
 interface MarketViewProps {
@@ -61,7 +62,7 @@ export function MarketView({
   onInspectCard,
 }: MarketViewProps) {
   const [section, setSection] = useState<'browse' | 'sell' | 'history'>('browse');
-  const [starFilter, setStarFilter] = useState<0 | 4 | 5>(0);
+  const [starFilter, setStarFilter] = useState<0 | 4 | 5 | 6 | 7>(0);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCardId, setSelectedCardId] = useState('');
   const [selectedSerial, setSelectedSerial] = useState<string>('');
@@ -98,13 +99,15 @@ export function MarketView({
     return listings.filter((l) => {
       if (starFilter > 0 && l.stars !== starFilter) return false;
       if (!q) return true;
+      const card = cardById.get(l.cardId);
+      if (card && matchesCardSearchQuery(card, q)) return true;
       return (
         l.cardName.toLowerCase().includes(q) ||
         l.sellerName.toLowerCase().includes(q) ||
         `#${l.shortCode}`.includes(q)
       );
     });
-  }, [listings, starFilter, searchQuery]);
+  }, [listings, starFilter, searchQuery, cardById]);
 
   const showMessage = (type: 'ok' | 'err', text: string) => {
     setFeedback({ type, text });
@@ -298,8 +301,8 @@ export function MarketView({
       {section === 'browse' && (
         <div className="space-y-4">
           <div className="df-panel p-3.5 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              {([0, 4, 5] as const).map((s) => (
+            <div className="flex flex-wrap items-center gap-2">
+              {([0, 4, 5, 6, 7] as const).map((s) => (
                 <button
                   key={s}
                   type="button"
@@ -308,7 +311,7 @@ export function MarketView({
                     starFilter === s ? 'df-btn-active-sky' : ''
                   }`}
                 >
-                  {s === 0 ? 'Все (4★–5★)' : `${s}★`}
+                  {s === 0 ? 'Все (4★+)' : `${s}★`}
                 </button>
               ))}
             </div>
@@ -332,7 +335,7 @@ export function MarketView({
                 Активных лотов пока нет
               </p>
               <p className="text-xs text-[#d2ccb0]">
-                Выставьте свою первую карту 4★ или 5★ во вкладке «Продать карту 4★+» или в Telegram-боте командой /sell.
+                Выставьте свою первую карту от 4★ во вкладке «Продать карту 4★+» или в Telegram-боте командой /sell.
               </p>
             </div>
           ) : (
@@ -434,7 +437,7 @@ export function MarketView({
                 У вас пока нет карт от {MIN_MARKET_STARS}★ для продажи
               </p>
               <p className="text-xs text-[#d2ccb0]">
-                На рынке разрешено продавать только карты редкостью 4★ и 5★. Выбейте их в гаче или купите в магазине.
+                На рынке разрешено продавать карты редкостью от 4★ и выше. Выбейте их в гаче или купите в магазине.
               </p>
             </div>
           ) : (
@@ -466,7 +469,7 @@ export function MarketView({
                     htmlFor="market-card-select"
                     className="block text-xs font-bold text-[#e6e0c5] mb-1.5"
                   >
-                    Выберите карту (4★–5★)
+                    Выберите карту (4★+)
                   </label>
                   <select
                     id="market-card-select"

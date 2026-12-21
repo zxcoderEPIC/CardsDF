@@ -3,7 +3,7 @@ import { pickWeightedCard } from './gachaEngine.ts';
 
 export const PACK_BATTLE_COST_PER_CARD = 100;
 
-export type PackBattleOpenCount = 1 | 2 | 3 | 5 | 10;
+export type PackBattleOpenCount = 1 | 2 | 3 | 5 | 10 | 25;
 export type PackBattleMaxPlayers = 2 | 3 | 4;
 export type PackBattleRoomStatus = 'waiting' | 'finished';
 export type PackBattleWinReason = 'best_cards' | 'wheel';
@@ -60,12 +60,12 @@ export interface PackBattleRoom {
   finishedAt: number | null;
 }
 
-export const PACK_BATTLE_OPEN_OPTIONS: PackBattleOpenCount[] = [1, 2, 3, 5, 10];
+export const PACK_BATTLE_OPEN_OPTIONS: PackBattleOpenCount[] = [1, 2, 3, 5, 10, 25];
 export const PACK_BATTLE_PLAYER_OPTIONS: PackBattleMaxPlayers[] = [2, 3, 4];
 
 export function normalizePackBattleOpenCount(raw: unknown): PackBattleOpenCount {
   const n = Number(raw);
-  if (n === 1 || n === 2 || n === 3 || n === 5 || n === 10) return n;
+  if (n === 1 || n === 2 || n === 3 || n === 5 || n === 10 || n === 25) return n;
   return 3;
 }
 
