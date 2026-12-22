@@ -1,4 +1,4 @@
-import { ArrowLeftRight, Coins, Dices, Flame, ShieldCheck, ShoppingBag, Spade, Star, Store, Swords, Ticket, Trophy, Volume2, VolumeX } from 'lucide-react';
+import { ArrowLeftRight, Coins, Dices, Flame, ShieldCheck, ShoppingBag, Star, Store, Ticket, Trophy, Volume2, VolumeX } from 'lucide-react';
 import type { AppTab } from '../types/gacha';
 
 interface TopCommandBarProps {
@@ -36,10 +36,8 @@ export function TopCommandBar({
       label: incomingTradesCount > 0 ? `Трейды (${incomingTradesCount})` : 'Трейды',
       icon: <ArrowLeftRight className="w-3.5 h-3.5 shrink-0" />,
     },
-    { id: 'packbattle', label: 'Батл', icon: <Swords className="w-3.5 h-3.5 shrink-0" /> },
     { id: 'casino', label: 'Казино', icon: <Dices className="w-3.5 h-3.5 shrink-0" /> },
     { id: 'shop', label: 'Магазин', icon: <ShoppingBag className="w-3.5 h-3.5 shrink-0" /> },
-    { id: 'twentyone', label: '21', icon: <Spade className="w-3.5 h-3.5 shrink-0" /> },
     { id: 'leaderboard', label: 'Лидеры', icon: <Trophy className="w-3.5 h-3.5 shrink-0" /> },
     { id: 'promo', label: 'Промокоды', icon: <Ticket className="w-3.5 h-3.5 shrink-0" /> },
   ];

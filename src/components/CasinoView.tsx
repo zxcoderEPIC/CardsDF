@@ -5,13 +5,16 @@ import {
   Bomb,
   Check,
   Coins,
+  Crown,
   Dices,
   Flag,
   Footprints,
   Gem,
   RotateCcw,
   ShieldAlert,
+  Spade,
   Sparkles,
+  Swords,
   Trophy,
 } from 'lucide-react';
 import {
@@ -27,19 +30,31 @@ import {
   type PublicRoadState,
   type RoadDifficulty,
 } from '../logic/casinoEngine';
+import type { CardDefinition } from '../types/gacha';
+import type { PackBattleRoom } from '../logic/packBattleEngine';
+import type { OnlineLobbyState } from '../utils/onlineSocket';
 import { buildAuthHeaders } from '../utils/telegramAuth';
 import { tacticalAudio } from '../utils/audio';
+import { PackBattleView } from './PackBattleView';
+import { TwentyOneView } from './TwentyOneView';
 
 const ROAD_CHARACTER_IMAGE = '/assets/aistudio/IMG_20261221_235658_775_7bc1598b.jpg';
 const QUICK_BETS = [50, 100, 250, 500, 1000] as const;
 
-type CasinoActiveView = 'hub' | 'mines' | 'road';
+type CasinoActiveView = 'hub' | 'mines' | 'road' | 'packbattle' | 'twentyone';
 
 interface CasinoViewProps {
+  allCards: CardDefinition[];
   playerId: string;
   playerName: string;
+  isTelegramUser: boolean;
   credits: number;
+  onlineLobby: OnlineLobbyState;
+  onInspectCard: (card: CardDefinition) => void;
+  onOpenLeaderboard: () => void;
   onCreditsChange: (delta: number, creditsAfter?: number) => void;
+  onTwentyOneCreditsEarned: (creditsReward: number, creditsAfter?: number | null) => void;
+  onSyncAfterBattle: (wonRoom: PackBattleRoom | null) => void;
 }
 
 function RoadCarSvg({
@@ -112,10 +127,17 @@ function RoadCarSvg({
 }
 
 export function CasinoView({
+  allCards,
   playerId,
   playerName,
+  isTelegramUser,
   credits,
+  onlineLobby,
+  onInspectCard,
+  onOpenLeaderboard,
   onCreditsChange,
+  onTwentyOneCreditsEarned,
+  onSyncAfterBattle,
 }: CasinoViewProps) {
   const [activeView, setActiveView] = useState<CasinoActiveView>('hub');
   const [loading, setLoading] = useState(true);
@@ -528,96 +550,168 @@ export function CasinoView({
     }
   };
 
+  const waitingBattlesCount = useMemo(
+    () => onlineLobby.packBattleRooms.filter((r) => r.status === 'waiting').length,
+    [onlineLobby.packBattleRooms]
+  );
+
+  const headerTitle =
+    activeView === 'hub'
+      ? 'Казино · Игровые режимы'
+      : activeView === 'mines'
+      ? 'Казино · Сапёр 5×5'
+      : activeView === 'road'
+      ? 'Казино · Переход дороги'
+      : activeView === 'packbattle'
+      ? 'Казино · Пак-батл'
+      : 'Казино · 21 (Очко)';
+
+  const headerSubtitle =
+    activeView === 'hub'
+      ? 'Выберите режим — мины, переход дороги, батл паков или карточная игра 21'
+      : activeView === 'packbattle'
+      ? 'Открывайте паки с другими игроками и забирайте весь банк'
+      : activeView === 'twentyone'
+      ? 'Наберите ближе к 21, побеждайте бота и зарабатывайте кредиты и рейтинг'
+      : 'Ставьте кредиты и забирайте множитель до попадания в ловушку';
+
   return (
-    <div className="max-w-7xl mx-auto px-4 py-5 space-y-4">
-      {/* Header Bar */}
-      <section className="df-panel p-4 sm:p-5">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
-            {activeView !== 'hub' ? (
-              <button
-                type="button"
-                onClick={() => {
-                  tacticalAudio.playClick();
-                  setActiveView('hub');
-                }}
-                className="df-btn min-h-[44px] px-3.5 py-2 text-xs sm:text-sm font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
-              >
-                <ArrowLeft className="w-4 h-4 shrink-0" />
-                <span>Все игры</span>
-              </button>
-            ) : (
-              <div className="w-11 h-11 df-panel-dark border-2 border-[#f2cb46] flex items-center justify-center shrink-0">
-                <Dices className="w-5 h-5 text-[#ffd84d]" />
-              </div>
-            )}
-            <div className="min-w-0">
-              <h1 className="font-pixel text-sm sm:text-base text-[#ffd84d] df-text-shadow">
-                {activeView === 'hub'
-                  ? 'Казино · Игровые режимы'
-                  : activeView === 'mines'
-                  ? 'Казино · Сапёр 5×5'
-                  : 'Казино · Переход дороги'}
-              </h1>
-              <p className="text-xs text-[#d2ccb0] mt-0.5 leading-snug">
-                {activeView === 'hub'
-                  ? 'Выберите игру — честный серверный рандом и мгновенный вывод выигрыша'
-                  : 'Ставьте кредиты и забирайте множитель до попадания в ловушку'}
-              </p>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2.5">
-            {activeView !== 'hub' && (
-              <div className="flex items-center gap-1.5 bg-[#151811] p-1 border border-[#595434]">
+    <div className="w-full">
+      <div className="max-w-7xl mx-auto px-4 pt-5 space-y-4">
+        {/* Header Bar */}
+        <section className="df-panel p-4 sm:p-5">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-3 min-w-0">
+              {activeView !== 'hub' ? (
                 <button
                   type="button"
                   onClick={() => {
                     tacticalAudio.playClick();
-                    setActiveView('mines');
+                    setActiveView('hub');
                   }}
-                  className={`df-btn min-h-[40px] px-3.5 py-1.5 text-xs sm:text-sm font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
-                    activeView === 'mines' ? 'df-btn-amber' : ''
-                  }`}
+                  className="df-btn min-h-[44px] px-3.5 py-2 text-xs sm:text-sm font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  <Bomb className="w-4 h-4 shrink-0" />
-                  <span>Мины</span>
+                  <ArrowLeft className="w-4 h-4 shrink-0" />
+                  <span>Все игры</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    tacticalAudio.playClick();
-                    setActiveView('road');
-                  }}
-                  className={`df-btn min-h-[40px] px-3.5 py-1.5 text-xs sm:text-sm font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
-                    activeView === 'road' ? 'df-btn-green' : ''
-                  }`}
-                >
-                  <Footprints className="w-4 h-4 shrink-0" />
-                  <span>Переход дороги</span>
-                </button>
+              ) : (
+                <div className="w-11 h-11 df-panel-dark border-2 border-[#f2cb46] flex items-center justify-center shrink-0">
+                  <Dices className="w-5 h-5 text-[#ffd84d]" />
+                </div>
+              )}
+              <div className="min-w-0">
+                <h1 className="font-pixel text-sm sm:text-base text-[#ffd84d] df-text-shadow">
+                  {headerTitle}
+                </h1>
+                <p className="text-xs text-[#d2ccb0] mt-0.5 leading-snug">{headerSubtitle}</p>
               </div>
-            )}
+            </div>
 
-            <div className="df-panel-dark px-3.5 py-2 flex items-center gap-2 font-tactical-mono text-xs sm:text-sm text-[#ffd84d]">
-              <Coins className="w-4 h-4 shrink-0" />
-              <span className="font-bold">{credits.toLocaleString('ru-RU')} кр.</span>
+            <div className="flex flex-wrap items-center gap-2.5">
+              {activeView !== 'hub' && (
+                <div className="flex flex-wrap items-center gap-1 bg-[#151811] p-1 border border-[#595434]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      tacticalAudio.playClick();
+                      setActiveView('mines');
+                    }}
+                    className={`df-btn min-h-[40px] px-3 py-1.5 text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                      activeView === 'mines' ? 'df-btn-amber' : ''
+                    }`}
+                  >
+                    <Bomb className="w-3.5 h-3.5 shrink-0" />
+                    <span>Мины</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      tacticalAudio.playClick();
+                      setActiveView('road');
+                    }}
+                    className={`df-btn min-h-[40px] px-3 py-1.5 text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                      activeView === 'road' ? 'df-btn-green' : ''
+                    }`}
+                  >
+                    <Footprints className="w-3.5 h-3.5 shrink-0" />
+                    <span>Дорога</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      tacticalAudio.playClick();
+                      setActiveView('packbattle');
+                    }}
+                    className={`df-btn min-h-[40px] px-3 py-1.5 text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                      activeView === 'packbattle' ? 'df-btn-amber' : ''
+                    }`}
+                  >
+                    <Swords className="w-3.5 h-3.5 shrink-0" />
+                    <span>Батл</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      tacticalAudio.playClick();
+                      setActiveView('twentyone');
+                    }}
+                    className={`df-btn min-h-[40px] px-3 py-1.5 text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                      activeView === 'twentyone' ? 'df-btn-green' : ''
+                    }`}
+                  >
+                    <Spade className="w-3.5 h-3.5 shrink-0" />
+                    <span>21</span>
+                  </button>
+                </div>
+              )}
+
+              <div className="df-panel-dark px-3.5 py-2 flex items-center gap-2 font-tactical-mono text-xs sm:text-sm text-[#ffd84d]">
+                <Coins className="w-4 h-4 shrink-0" />
+                <span className="font-bold">{credits.toLocaleString('ru-RU')} кр.</span>
+              </div>
             </div>
           </div>
-        </div>
-      </section>
+        </section>
 
-      {error && (
-        <div className="df-panel-dark p-3 border-[#e05252] text-xs sm:text-sm text-[#ff9b9b] animate-feedback-pop">
-          {error}
-        </div>
-      )}
+        {error && activeView !== 'packbattle' && activeView !== 'twentyone' && (
+          <div className="df-panel-dark p-3 border-[#e05252] text-xs sm:text-sm text-[#ff9b9b] animate-feedback-pop">
+            {error}
+          </div>
+        )}
+      </div>
 
-      {loading ? (
-        <div className="df-panel p-8 text-center text-sm text-[#d2ccb0]">
-          Загрузка игрового зала...
+      {activeView === 'packbattle' ? (
+        <div key="packbattle" className="animate-view-enter">
+          <PackBattleView
+            allCards={allCards}
+            playerId={playerId}
+            playerName={playerName}
+            isTelegramUser={isTelegramUser}
+            credits={credits}
+            onlineLobby={onlineLobby}
+            onInspectCard={onInspectCard}
+            onCreditsChange={onCreditsChange}
+            onSyncAfterBattle={onSyncAfterBattle}
+          />
         </div>
-      ) : activeView === 'hub' ? (
+      ) : activeView === 'twentyone' ? (
+        <div key="twentyone" className="animate-view-enter">
+          <TwentyOneView
+            allCards={allCards}
+            playerId={playerId}
+            playerName={playerName}
+            onInspectCard={onInspectCard}
+            onOpenLeaderboard={onOpenLeaderboard}
+            onCreditsEarned={onTwentyOneCreditsEarned}
+          />
+        </div>
+      ) : (
+        <div className="max-w-7xl mx-auto px-4 pt-4 pb-5 space-y-4">
+          {loading ? (
+            <div className="df-panel p-8 text-center text-sm text-[#d2ccb0]">
+              Загрузка игрового зала...
+            </div>
+          ) : activeView === 'hub' ? (
         /* ==================== CASINO HUB / GAME SELECTOR ==================== */
         <section
           key="hub"
@@ -792,6 +886,133 @@ export function CasinoView({
                 </div>
                 <span className="df-btn df-btn-green px-4 py-2.5 text-xs sm:text-sm font-extrabold inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap">
                   <span>{roadPlaying ? 'Продолжить' : 'Открыть'}</span>
+                  <ArrowRight className="w-4 h-4" />
+                </span>
+              </div>
+            </div>
+          </button>
+
+          {/* Card 3: Pack Battle */}
+          <button
+            type="button"
+            onClick={() => {
+              tacticalAudio.playClick();
+              setActiveView('packbattle');
+            }}
+            className="group relative overflow-hidden df-panel text-left min-h-[290px] sm:min-h-[320px] flex flex-col justify-end p-5 sm:p-6 cursor-pointer transition-transform duration-200 hover:-translate-y-1 hover:border-[#f87171] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#f87171]"
+          >
+            {/* Atmospheric Battle Backdrop */}
+            <div
+              className="absolute inset-0 pointer-events-none"
+              style={{
+                background:
+                  'radial-gradient(circle at 74% 28%, rgba(239, 68, 68, 0.25) 0%, rgba(217, 138, 24, 0.24) 46%, rgba(16, 20, 14, 0.98) 100%)',
+              }}
+            />
+
+            {/* Illustrated Pack Battle Duel + Crown Preview */}
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute top-5 right-6 sm:right-8 flex items-center gap-3 transition-transform duration-300 group-hover:scale-105"
+            >
+              <div className="w-16 h-22 sm:w-20 sm:h-28 border-2 border-[#f2cb46] bg-[#2a311f]/95 shadow-[0_8px_18px_rgba(0,0,0,0.65)] flex flex-col items-center justify-center gap-1 -rotate-6 transition-transform duration-300 group-hover:-rotate-12">
+                <Crown className="w-6 h-6 text-[#ffd84d]" />
+                <span className="font-tactical-mono text-[11px] font-extrabold text-[#ffd84d]">5★</span>
+              </div>
+              <Swords className="w-7 h-7 text-[#f87171] drop-shadow-[0_2px_8px_rgba(239,68,68,0.6)]" />
+              <div className="w-16 h-22 sm:w-20 sm:h-28 border-2 border-[#9be87a] bg-[#183b22]/95 shadow-[0_8px_18px_rgba(0,0,0,0.65)] flex flex-col items-center justify-center gap-1 rotate-6 transition-transform duration-300 group-hover:rotate-12">
+                <Sparkles className="w-6 h-6 text-[#9be87a]" />
+                <span className="font-tactical-mono text-[11px] font-extrabold text-[#9be87a]">×25</span>
+              </div>
+            </div>
+
+            <div className="df-card-sheen" />
+
+            <div className="absolute inset-x-0 bottom-0 h-44 bg-gradient-to-t from-[#0d100a] via-[#0d100a]/90 to-transparent pointer-events-none" />
+
+            <div className="relative z-10 space-y-2">
+              <div className="text-xs font-tactical-mono text-[#d2ccb0]">
+                {waitingBattlesCount > 0 ? (
+                  <span className="text-[#ffd84d] font-bold">
+                    Активных комнат: {waitingBattlesCount} · до 4 игроков · Колесо Фортуны
+                  </span>
+                ) : (
+                  <span>1–25 паков · 2–4 игрока · Все карты победителю</span>
+                )}
+              </div>
+
+              <div className="flex items-end justify-between gap-4">
+                <div>
+                  <h2 className="font-pixel text-xl sm:text-2xl text-[#ffd84d] df-text-shadow">
+                    Пак-батл
+                  </h2>
+                  <p className="text-xs sm:text-sm text-[#e6e0c5] mt-1 max-w-md leading-snug">
+                    Соревнуйтесь с другими игроками в открытии паков и забирайте весь призовой банк.
+                  </p>
+                </div>
+                <span className="df-btn df-btn-amber px-4 py-2.5 text-xs sm:text-sm font-extrabold inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap">
+                  <span>Открыть</span>
+                  <ArrowRight className="w-4 h-4" />
+                </span>
+              </div>
+            </div>
+          </button>
+
+          {/* Card 4: 21 (Blackjack) */}
+          <button
+            type="button"
+            onClick={() => {
+              tacticalAudio.playClick();
+              setActiveView('twentyone');
+            }}
+            className="group relative overflow-hidden df-panel text-left min-h-[290px] sm:min-h-[320px] flex flex-col justify-end p-5 sm:p-6 cursor-pointer transition-transform duration-200 hover:-translate-y-1 hover:border-[#9be87a] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9be87a]"
+          >
+            {/* Atmospheric Blackjack Felt Backdrop */}
+            <div
+              className="absolute inset-0 pointer-events-none"
+              style={{
+                background:
+                  'radial-gradient(circle at 75% 26%, rgba(54, 172, 29, 0.28) 0%, rgba(28, 51, 34, 0.45) 48%, rgba(16, 20, 14, 0.98) 100%)',
+              }}
+            />
+
+            {/* Illustrated 21 Fanned Cards Preview */}
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute top-5 right-7 sm:right-9 flex items-center transition-transform duration-300 group-hover:scale-105"
+            >
+              <div className="w-16 h-24 sm:w-20 sm:h-28 border-2 border-[#c8b252] bg-[#1f2618] shadow-[0_8px_18px_rgba(0,0,0,0.7)] flex flex-col items-center justify-between p-2 -rotate-12 transition-transform duration-300 group-hover:-rotate-[16deg]">
+                <span className="self-start font-tactical-mono text-xs font-extrabold text-[#ffd84d]">A</span>
+                <Spade className="w-6 h-6 text-[#ffd84d]" />
+                <span className="self-end font-tactical-mono text-[10px] text-[#bdb696]">11</span>
+              </div>
+              <div className="w-16 h-24 sm:w-20 sm:h-28 -ml-6 border-2 border-[#6ee64f] bg-[#183b22] shadow-[0_10px_22px_rgba(0,0,0,0.75)] flex flex-col items-center justify-between p-2 rotate-6 transition-transform duration-300 group-hover:rotate-12">
+                <span className="self-start font-tactical-mono text-xs font-extrabold text-[#9be87a]">10</span>
+                <span className="font-pixel text-lg text-[#9be87a]">21</span>
+                <span className="self-end font-tactical-mono text-[10px] text-[#bbf7d0]">ОЧКО</span>
+              </div>
+            </div>
+
+            <div className="df-card-sheen" />
+
+            <div className="absolute inset-x-0 bottom-0 h-44 bg-gradient-to-t from-[#0d100a] via-[#0d100a]/90 to-transparent pointer-events-none" />
+
+            <div className="relative z-10 space-y-2">
+              <div className="text-xs font-tactical-mono text-[#d2ccb0]">
+                <span>Рейтинговая игра · Карточная колода · Награда в кредитах</span>
+              </div>
+
+              <div className="flex items-end justify-between gap-4">
+                <div>
+                  <h2 className="font-pixel text-xl sm:text-2xl text-[#9be87a] df-text-shadow">
+                    21 (Очко)
+                  </h2>
+                  <p className="text-xs sm:text-sm text-[#e6e0c5] mt-1 max-w-md leading-snug">
+                    Добирайте карты до 21, переигрывайте дилера и поднимайтесь в рейтинге игроков.
+                  </p>
+                </div>
+                <span className="df-btn df-btn-green px-4 py-2.5 text-xs sm:text-sm font-extrabold inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap">
+                  <span>Открыть</span>
                   <ArrowRight className="w-4 h-4" />
                 </span>
               </div>
@@ -1564,6 +1785,8 @@ export function CasinoView({
               </div>
             </div>
           </section>
+        </div>
+      )}
         </div>
       )}
     </div>

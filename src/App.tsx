@@ -40,8 +40,6 @@ import { PromoView, type RedeemedPromoReward, type SyncedTelegramWallet } from '
 import { ShopView } from './components/ShopView';
 import { TopCommandBar } from './components/TopCommandBar';
 import { TradeView } from './components/TradeView';
-import { TwentyOneView } from './components/TwentyOneView';
-import { PackBattleView } from './components/PackBattleView';
 import { CasinoView } from './components/CasinoView';
 import { ProgressionView, requestProgression } from './components/ProgressionView';
 import { useOnlineLobbySync } from './utils/onlineSocket';
@@ -846,11 +844,18 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'twentyone' && (
-            <TwentyOneView
+          {activeTab === 'casino' && (
+            <CasinoView
               allCards={allCards}
               playerId={effectivePlayerId}
               playerName={effectivePlayerName}
+              isTelegramUser={isTelegramUser}
+              credits={
+                isTelegramUser
+                  ? effectiveCredits
+                  : (onlineLobby.webWallet?.credits ?? effectiveCredits)
+              }
+              onlineLobby={onlineLobby}
               onInspectCard={(card) => {
                 tacticalAudio.playClick();
                 setInspectedCard(card);
@@ -860,7 +865,18 @@ export default function App() {
                 setLeaderboardMetric('rating');
                 setActiveTab('leaderboard');
               }}
-              onCreditsEarned={(reward, creditsAfter) => {
+              onCreditsChange={(_delta, creditsAfter) => {
+                if (isTelegramUser) {
+                  if (typeof creditsAfter === 'number') {
+                    setTgWallet((prev) => (prev ? { ...prev, credits: creditsAfter } : prev));
+                  }
+                  void refreshAuth();
+                } else if (typeof creditsAfter === 'number') {
+                  onlineLobby.setWebWalletCredits(creditsAfter);
+                  setProgress((prev) => ({ ...prev, credits: creditsAfter }));
+                }
+              }}
+              onTwentyOneCreditsEarned={(reward, creditsAfter) => {
                 if (tgWallet) {
                   setTgWallet((prev) =>
                     prev
@@ -876,35 +892,10 @@ export default function App() {
                 } else {
                   setProgress((prev) => ({
                     ...prev,
-                    credits: prev.credits + reward,
+                    credits:
+                      typeof creditsAfter === 'number' ? creditsAfter : prev.credits + reward,
                   }));
                   void onlineLobby.refreshLobby();
-                }
-              }}
-            />
-          )}
-
-          {activeTab === 'packbattle' && (
-            <PackBattleView
-              allCards={allCards}
-              playerId={effectivePlayerId}
-              playerName={effectivePlayerName}
-              isTelegramUser={isTelegramUser}
-              credits={effectiveCredits}
-              onlineLobby={onlineLobby}
-              onInspectCard={(card) => {
-                tacticalAudio.playClick();
-                setInspectedCard(card);
-              }}
-              onCreditsChange={(_delta, creditsAfter) => {
-                if (isTelegramUser) {
-                  if (typeof creditsAfter === 'number') {
-                    setTgWallet((prev) => (prev ? { ...prev, credits: creditsAfter } : prev));
-                  }
-                  void refreshAuth();
-                } else if (typeof creditsAfter === 'number') {
-                  onlineLobby.setWebWalletCredits(creditsAfter);
-                  setProgress((prev) => ({ ...prev, credits: creditsAfter }));
                 }
               }}
               onSyncAfterBattle={(wonRoom: PackBattleRoom | null) => {
@@ -954,29 +945,6 @@ export default function App() {
                   }
                 }
                 void onlineLobby.refreshLobby();
-              }}
-            />
-          )}
-
-          {activeTab === 'casino' && (
-            <CasinoView
-              playerId={effectivePlayerId}
-              playerName={effectivePlayerName}
-              credits={
-                isTelegramUser
-                  ? effectiveCredits
-                  : (onlineLobby.webWallet?.credits ?? effectiveCredits)
-              }
-              onCreditsChange={(_delta, creditsAfter) => {
-                if (isTelegramUser) {
-                  if (typeof creditsAfter === 'number') {
-                    setTgWallet((prev) => (prev ? { ...prev, credits: creditsAfter } : prev));
-                  }
-                  void refreshAuth();
-                } else if (typeof creditsAfter === 'number') {
-                  onlineLobby.setWebWalletCredits(creditsAfter);
-                  setProgress((prev) => ({ ...prev, credits: creditsAfter }));
-                }
               }}
             />
           )}
