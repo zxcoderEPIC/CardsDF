@@ -1,4 +1,4 @@
-import { ArrowLeftRight, Coins, Flame, ShieldCheck, ShoppingBag, Spade, Star, Store, Swords, Ticket, Trophy, Volume2, VolumeX } from 'lucide-react';
+import { ArrowLeftRight, Coins, Dices, Flame, ShieldCheck, ShoppingBag, Spade, Star, Store, Swords, Ticket, Trophy, Volume2, VolumeX } from 'lucide-react';
 import type { AppTab } from '../types/gacha';
 
 interface TopCommandBarProps {
@@ -37,6 +37,7 @@ export function TopCommandBar({
       icon: <ArrowLeftRight className="w-3.5 h-3.5 shrink-0" />,
     },
     { id: 'packbattle', label: 'Батл', icon: <Swords className="w-3.5 h-3.5 shrink-0" /> },
+    { id: 'casino', label: 'Казино', icon: <Dices className="w-3.5 h-3.5 shrink-0" /> },
     { id: 'shop', label: 'Магазин', icon: <ShoppingBag className="w-3.5 h-3.5 shrink-0" /> },
     { id: 'twentyone', label: '21', icon: <Spade className="w-3.5 h-3.5 shrink-0" /> },
     { id: 'leaderboard', label: 'Лидеры', icon: <Trophy className="w-3.5 h-3.5 shrink-0" /> },
@@ -63,11 +64,11 @@ export function TopCommandBar({
           <img
             src="/assets/df/icon.png"
             alt="Иконка DroneflamesBruh"
-            className="w-8 h-8 object-contain bg-[#1b2016] p-0.5 border-2 border-[#c8b252] shrink-0"
+            className="w-8 h-8 object-contain bg-[#1b2016] p-0.5 border-2 border-[#c8b252] shrink-0 transition-transform duration-150 group-hover:scale-105"
             style={{ imageRendering: 'pixelated' }}
           />
           <div className="text-left leading-tight">
-            <span className="font-pixel text-xs sm:text-sm text-[#ffd84d] group-hover:text-white df-text-shadow block">
+            <span className="font-pixel text-xs sm:text-sm text-[#ffd84d] group-hover:text-white transition-colors duration-150 df-text-shadow block">
               DroneflamesBruh
             </span>
             <span className="text-[11px] text-[#bdb696] font-tactical-mono block">
@@ -94,7 +95,12 @@ export function TopCommandBar({
                 }`}
               >
                 {item.icon}
-                <span>{item.label}</span>
+                <span
+                  key={item.id === 'trades' ? `tr-${incomingTradesCount}` : item.id}
+                  className={item.id === 'trades' && incomingTradesCount > 0 ? 'animate-feedback-pop' : undefined}
+                >
+                  {item.label}
+                </span>
               </button>
             );
           })}

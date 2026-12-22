@@ -60,11 +60,17 @@ export function CardInspectorModal({
         if (!cancelled) setHoldersLoading(false);
       });
 
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+
     return () => {
       cancelled = true;
       controller.abort();
+      window.removeEventListener('keydown', onKeyDown);
     };
-  }, [card]);
+  }, [card, onClose]);
 
   if (!card) return null;
 
@@ -79,14 +85,14 @@ export function CardInspectorModal({
       role="dialog"
       aria-modal="true"
       aria-label={`Карточка ${card.name}`}
-      className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-[2px] flex items-center justify-center p-4 animate-modal-backdrop"
       onClick={onClose}
     >
       <div
-        className="df-panel max-w-2xl w-full p-5 grid grid-cols-1 sm:grid-cols-12 gap-5 max-h-[92vh] overflow-y-auto"
+        className="df-panel max-w-2xl w-full p-5 grid grid-cols-1 sm:grid-cols-12 gap-5 max-h-[92vh] overflow-y-auto animate-modal-panel"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="sm:col-span-5 max-w-[260px] mx-auto w-full">
+        <div className="sm:col-span-5 max-w-[260px] mx-auto w-full animate-card-reveal">
           <CardVisual
             card={card}
             ownedCount={ownedCount > 0 ? ownedCount : undefined}

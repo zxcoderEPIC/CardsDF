@@ -147,6 +147,21 @@ import {
   resolvePackBattleMatch,
   type PackBattleRoom,
 } from './src/logic/packBattleEngine.ts';
+import {
+  CASINO_MAX_BET,
+  CASINO_MIN_BET,
+  cashoutMinesRound,
+  cashoutRoadRound,
+  createMinesRound,
+  createRoadRound,
+  normalizeCasinoBet,
+  normalizeMineCount,
+  normalizeRoadDifficulty,
+  serializeMinesState,
+  serializeRoadState,
+  stepMinesRound,
+  stepRoadRound,
+} from './src/logic/casinoEngine.ts';
 
 interface TelegramApiUser {
   id: number;
@@ -926,18 +941,38 @@ async function sendRichOrFallback(
       : undefined;
 
   if (opts?.cardForPhoto) {
+    if (plainText.length <= 980) {
+      await sendTelegramCardPhoto(
+        token,
+        chatId,
+        opts.cardForPhoto,
+        plainText,
+        replyMarkup,
+        opts?.replyToMessageId
+      );
+      if (editMsgId) {
+        callTelegramApi(token, 'deleteMessage', { chat_id: chatId, message_id: editMsgId }).catch(() => undefined);
+      }
+      return null;
+    }
     await sendTelegramCardPhoto(
       token,
       chatId,
       opts.cardForPhoto,
-      plainText.slice(0, 1000),
-      replyMarkup,
+      `🃏 ${opts.cardForPhoto.name} (${starsStr(opts.cardForPhoto.stars)})`,
+      undefined,
       opts?.replyToMessageId
     );
+    const fullMsg = await callTelegramApi<{ message_id?: number }>(token, 'sendMessage', {
+      chat_id: chatId,
+      text: plainText,
+      ...(opts?.replyToMessageId ? { reply_to_message_id: opts.replyToMessageId } : {}),
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+    });
     if (editMsgId) {
       callTelegramApi(token, 'deleteMessage', { chat_id: chatId, message_id: editMsgId }).catch(() => undefined);
     }
-    return null;
+    return typeof fullMsg.message_id === 'number' ? fullMsg.message_id : null;
   }
   const msg = await callTelegramApi<{ message_id?: number }>(token, 'sendMessage', {
     chat_id: chatId,
@@ -1181,6 +1216,48 @@ async function sendShopScreen(
 }
 
 let notifyOnlineLobbyUpdated: (() => Promise<void>) | null = null;
+
+function ensureWebWallet(
+  store: Awaited<ReturnType<typeof readStore>>,
+  playerId: string,
+  displayName?: string,
+  now: number = Date.now()
+) {
+  if (!store.webWallets) store.webWallets = {};
+  if (!store.webWallets[playerId]) {
+    store.webWallets[playerId] = {
+      playerId,
+      credits: 600,
+      ownedCounts: {},
+      ownedSerials: {},
+      updatedAt: now,
+    };
+  }
+  const cleanName = typeof displayName === 'string' ? displayName.trim().slice(0, 24) : '';
+  if (cleanName && cleanName !== 'Игрок') {
+    if (!store.twentyOneProfiles) store.twentyOneProfiles = {};
+    const existingProfile = store.twentyOneProfiles[playerId];
+    if (!existingProfile) {
+      store.twentyOneProfiles[playerId] = {
+        playerId,
+        displayName: cleanName,
+        rating: INITIAL_RATING,
+        wins: 0,
+        losses: 0,
+        draws: 0,
+        streak: 0,
+        bestStreak: 0,
+        updatedAt: now,
+      };
+    } else if (existingProfile.displayName !== cleanName) {
+      store.twentyOneProfiles[playerId] = {
+        ...existingProfile,
+        displayName: cleanName,
+      };
+    }
+  }
+  return store.webWallets[playerId];
+}
 
 function readPlayerTradeInventory(
   store: Awaited<ReturnType<typeof readStore>>,
@@ -4464,27 +4541,25 @@ async function createServer() {
           ownedSerials: user.ownedSerials ?? {},
           incomePerSecond: calculateTotalIncomePerSecond(allCards, user.ownedCounts),
         };
-      } else if (grantedCard && /^web:[a-zA-Z0-9_-]{6,40}$/.test(redeemerId)) {
-        if (!store.webWallets) store.webWallets = {};
+      } else if (/^web:[a-zA-Z0-9_-]{6,40}$/.test(redeemerId)) {
         const now = Date.now();
-        const existingWallet = store.webWallets[redeemerId] ?? {
-          playerId: redeemerId,
-          credits: 600,
-          ownedCounts: {},
-          ownedSerials: {},
-          updatedAt: now,
-        };
-        existingWallet.ownedCounts[grantedCard.id] =
-          (existingWallet.ownedCounts[grantedCard.id] ?? 0) + 1;
-        if (typeof grantedSerial === 'number') {
-          existingWallet.ownedSerials = addSerial(
-            existingWallet.ownedSerials,
-            grantedCard.id,
-            grantedSerial
-          );
+        const existingWallet = ensureWebWallet(store, redeemerId, undefined, now);
+        if (promo.rewardType === 'credits' && (promo.creditsAmount ?? 0) > 0) {
+          existingWallet.credits += Math.floor(promo.creditsAmount ?? 0);
+          existingWallet.updatedAt = now;
         }
-        existingWallet.updatedAt = now;
-        store.webWallets[redeemerId] = existingWallet;
+        if (grantedCard) {
+          existingWallet.ownedCounts[grantedCard.id] =
+            (existingWallet.ownedCounts[grantedCard.id] ?? 0) + 1;
+          if (typeof grantedSerial === 'number') {
+            existingWallet.ownedSerials = addSerial(
+              existingWallet.ownedSerials,
+              grantedCard.id,
+              grantedSerial
+            );
+          }
+          existingWallet.updatedAt = now;
+        }
       }
 
       const rewardPayload = {
@@ -4809,9 +4884,15 @@ async function createServer() {
         });
         profile = applyMatchResultToProfile(profile, outcome, delta, now);
         saveTwentyOneProfile(store, profile, player.tgId);
-        if (creditsReward > 0 && player.tgId && store.users[player.tgId]) {
-          store.users[player.tgId].credits += creditsReward;
-          creditsAfter = store.users[player.tgId].credits;
+        if (creditsReward > 0) {
+          if (player.tgId && store.users[player.tgId]) {
+            store.users[player.tgId].credits += creditsReward;
+            creditsAfter = store.users[player.tgId].credits;
+          } else if (!player.tgId) {
+            const w = ensureWebWallet(store, player.playerId, player.displayName, now);
+            w.credits += creditsReward;
+            w.updatedAt = now;
+          }
         }
         match.phase = 'finished';
         match.outcome = outcome;
@@ -4931,9 +5012,15 @@ async function createServer() {
       saveTwentyOneProfile(store, profile, player.tgId);
 
       let creditsAfter: number | null = null;
-      if (creditsReward > 0 && player.tgId && store.users[player.tgId]) {
-        store.users[player.tgId].credits += creditsReward;
-        creditsAfter = store.users[player.tgId].credits;
+      if (creditsReward > 0) {
+        if (player.tgId && store.users[player.tgId]) {
+          store.users[player.tgId].credits += creditsReward;
+          creditsAfter = store.users[player.tgId].credits;
+        } else if (!player.tgId) {
+          const w = ensureWebWallet(store, player.playerId, player.displayName, now);
+          w.credits += creditsReward;
+          w.updatedAt = now;
+        }
       }
 
       match.phase = 'finished';
@@ -5135,6 +5222,366 @@ async function createServer() {
     }
   };
 
+  // --- Server-authoritative Casino: Mines & Road Crossing ---
+  const cryptoRng = () => crypto.randomInt(0, 1_000_000) / 1_000_000;
+
+  app.get('/api/game/casino/state', async (req, res) => {
+    const rawPlayerId = typeof req.query.playerId === 'string' ? req.query.playerId : '';
+    const rawName = typeof req.query.playerName === 'string' ? req.query.playerName : '';
+    const store = await readStore();
+    const player = resolveTwentyOnePlayer(req, rawPlayerId, rawName, store.users);
+    if (!player) {
+      res.status(400).json({ error: 'Не указан корректный идентификатор игрока.' });
+      return;
+    }
+    const mines = store.casinoMines?.[player.playerId];
+    const road = store.casinoRoad?.[player.playerId];
+    const credits = player.tgId
+      ? store.users[player.tgId]?.credits ?? 600
+      : store.webWallets?.[player.playerId]?.credits ?? 600;
+    res.json({
+      credits,
+      mines: mines ? serializeMinesState(mines) : null,
+      road: road ? serializeRoadState(road) : null,
+    });
+  });
+
+  app.post('/api/game/casino/mines/start', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawPlayerId = typeof body.playerId === 'string' ? body.playerId : '';
+    const rawName = typeof body.playerName === 'string' ? body.playerName : '';
+    const bet = normalizeCasinoBet(body.bet);
+    const mineCount = normalizeMineCount(body.mineCount);
+    if (bet === null) {
+      res.status(400).json({
+        error: `Ставка должна быть от ${CASINO_MIN_BET} до ${CASINO_MAX_BET.toLocaleString('ru-RU')} кр.`,
+      });
+      return;
+    }
+
+    const payload = await mutateStore((store) => {
+      const now = Date.now();
+      const player = resolveTwentyOnePlayer(req, rawPlayerId, rawName, store.users);
+      if (!player) return { error: 'Некорректный идентификатор игрока.', status: 400 as const };
+
+      if (!store.casinoMines) store.casinoMines = {};
+      const existing = store.casinoMines[player.playerId];
+      if (existing && existing.status === 'playing') {
+        return {
+          error: 'У вас уже идёт раунд в Минах — завершите его или заберите выигрыш.',
+          status: 409 as const,
+        };
+      }
+
+      if (!debitPlayerPackCredits(store, player, bet, now)) {
+        const available = getPlayerPackCredits(store, player);
+        return {
+          error: `Недостаточно кредитов (нужно ${bet} кр., у вас ${available} кр.).`,
+          status: 400 as const,
+        };
+      }
+
+      const round = createMinesRound({
+        roundId: crypto.randomUUID(),
+        playerId: player.playerId,
+        bet,
+        mineCount,
+        now,
+        rng: cryptoRng,
+      });
+      store.casinoMines[player.playerId] = round;
+      recordEconomyDetail(store, {
+        type: 'casino_mines_start',
+        playerId: player.playerId,
+        bet,
+        mineCount,
+      });
+
+      const creditsAfter = getPlayerPackCredits(store, player);
+      return {
+        mines: serializeMinesState(round),
+        creditsAfter,
+        creditsDelta: -bet,
+      };
+    });
+
+    if ('error' in payload) {
+      res.status(payload.status ?? 400).json({ error: payload.error });
+      return;
+    }
+    res.json(payload);
+  });
+
+  app.post('/api/game/casino/mines/reveal', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawPlayerId = typeof body.playerId === 'string' ? body.playerId : '';
+    const rawName = typeof body.playerName === 'string' ? body.playerName : '';
+    const cellIndex = Number(body.cellIndex);
+
+    const payload = await mutateStore((store) => {
+      const now = Date.now();
+      const player = resolveTwentyOnePlayer(req, rawPlayerId, rawName, store.users);
+      if (!player) return { error: 'Некорректный игрок.', status: 400 as const };
+
+      const current = store.casinoMines?.[player.playerId];
+      if (!current || current.status !== 'playing') {
+        return { error: 'Нет активного раунда в Минах. Сделайте ставку.', status: 409 as const };
+      }
+
+      const stepRes = stepMinesRound(current, cellIndex, now);
+      if (!stepRes.ok) {
+        return { error: stepRes.error, status: 400 as const };
+      }
+
+      store.casinoMines[player.playerId] = stepRes.round;
+      let creditsDelta = 0;
+      if (stepRes.round.status === 'won' && stepRes.round.payout > 0) {
+        refundPlayerPackCredits(store, player, stepRes.round.payout, now);
+        creditsDelta = stepRes.round.payout;
+        recordEconomyDetail(store, {
+          type: 'casino_mines_win',
+          playerId: player.playerId,
+          payout: stepRes.round.payout,
+          multiplier: stepRes.round.multiplier,
+        });
+      } else if (stepRes.hitMine) {
+        recordEconomyDetail(store, {
+          type: 'casino_mines_bust',
+          playerId: player.playerId,
+          bet: stepRes.round.bet,
+        });
+      }
+
+      const creditsAfter = getPlayerPackCredits(store, player);
+      return {
+        mines: serializeMinesState(stepRes.round),
+        hitMine: stepRes.hitMine,
+        creditsAfter,
+        creditsDelta,
+      };
+    });
+
+    if ('error' in payload) {
+      res.status(payload.status ?? 400).json({ error: payload.error });
+      return;
+    }
+    res.json(payload);
+  });
+
+  app.post('/api/game/casino/mines/cashout', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawPlayerId = typeof body.playerId === 'string' ? body.playerId : '';
+    const rawName = typeof body.playerName === 'string' ? body.playerName : '';
+
+    const payload = await mutateStore((store) => {
+      const now = Date.now();
+      const player = resolveTwentyOnePlayer(req, rawPlayerId, rawName, store.users);
+      if (!player) return { error: 'Некорректный игрок.', status: 400 as const };
+
+      const current = store.casinoMines?.[player.playerId];
+      if (!current) {
+        return { error: 'Нет активного раунда в Минах.', status: 409 as const };
+      }
+
+      const cashRes = cashoutMinesRound(current, now);
+      if (!cashRes.ok) {
+        return { error: cashRes.error, status: 400 as const };
+      }
+
+      store.casinoMines[player.playerId] = cashRes.round;
+      if (cashRes.round.payout > 0) {
+        refundPlayerPackCredits(store, player, cashRes.round.payout, now);
+        recordEconomyDetail(store, {
+          type: 'casino_mines_cashout',
+          playerId: player.playerId,
+          payout: cashRes.round.payout,
+          multiplier: cashRes.round.multiplier,
+        });
+      }
+
+      const creditsAfter = getPlayerPackCredits(store, player);
+      return {
+        mines: serializeMinesState(cashRes.round),
+        creditsAfter,
+        creditsDelta: cashRes.round.payout,
+      };
+    });
+
+    if ('error' in payload) {
+      res.status(payload.status ?? 400).json({ error: payload.error });
+      return;
+    }
+    res.json(payload);
+  });
+
+  app.post('/api/game/casino/road/start', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawPlayerId = typeof body.playerId === 'string' ? body.playerId : '';
+    const rawName = typeof body.playerName === 'string' ? body.playerName : '';
+    const bet = normalizeCasinoBet(body.bet);
+    const difficulty = normalizeRoadDifficulty(body.difficulty);
+    if (bet === null) {
+      res.status(400).json({
+        error: `Ставка должна быть от ${CASINO_MIN_BET} до ${CASINO_MAX_BET.toLocaleString('ru-RU')} кр.`,
+      });
+      return;
+    }
+
+    const payload = await mutateStore((store) => {
+      const now = Date.now();
+      const player = resolveTwentyOnePlayer(req, rawPlayerId, rawName, store.users);
+      if (!player) return { error: 'Некорректный идентификатор игрока.', status: 400 as const };
+
+      if (!store.casinoRoad) store.casinoRoad = {};
+      const existing = store.casinoRoad[player.playerId];
+      if (existing && existing.status === 'playing') {
+        return {
+          error: 'У вас уже идёт переход дороги — завершите его или заберите выигрыш.',
+          status: 409 as const,
+        };
+      }
+
+      if (!debitPlayerPackCredits(store, player, bet, now)) {
+        const available = getPlayerPackCredits(store, player);
+        return {
+          error: `Недостаточно кредитов (нужно ${bet} кр., у вас ${available} кр.).`,
+          status: 400 as const,
+        };
+      }
+
+      const round = createRoadRound({
+        roundId: crypto.randomUUID(),
+        playerId: player.playerId,
+        bet,
+        difficulty,
+        now,
+        rng: cryptoRng,
+      });
+      store.casinoRoad[player.playerId] = round;
+      recordEconomyDetail(store, {
+        type: 'casino_road_start',
+        playerId: player.playerId,
+        bet,
+        difficulty,
+      });
+
+      const creditsAfter = getPlayerPackCredits(store, player);
+      return {
+        road: serializeRoadState(round),
+        creditsAfter,
+        creditsDelta: -bet,
+      };
+    });
+
+    if ('error' in payload) {
+      res.status(payload.status ?? 400).json({ error: payload.error });
+      return;
+    }
+    res.json(payload);
+  });
+
+  app.post('/api/game/casino/road/step', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawPlayerId = typeof body.playerId === 'string' ? body.playerId : '';
+    const rawName = typeof body.playerName === 'string' ? body.playerName : '';
+
+    const payload = await mutateStore((store) => {
+      const now = Date.now();
+      const player = resolveTwentyOnePlayer(req, rawPlayerId, rawName, store.users);
+      if (!player) return { error: 'Некорректный игрок.', status: 400 as const };
+
+      const current = store.casinoRoad?.[player.playerId];
+      if (!current || current.status !== 'playing') {
+        return { error: 'Нет активного перехода. Сделайте ставку.', status: 409 as const };
+      }
+
+      const stepRes = stepRoadRound(current, now);
+      if (!stepRes.ok) {
+        return { error: stepRes.error, status: 400 as const };
+      }
+
+      store.casinoRoad[player.playerId] = stepRes.round;
+      let creditsDelta = 0;
+      if (stepRes.round.status === 'won' && stepRes.round.payout > 0) {
+        refundPlayerPackCredits(store, player, stepRes.round.payout, now);
+        creditsDelta = stepRes.round.payout;
+        recordEconomyDetail(store, {
+          type: 'casino_road_win',
+          playerId: player.playerId,
+          payout: stepRes.round.payout,
+          multiplier: stepRes.round.multiplier,
+        });
+      } else if (stepRes.crashed) {
+        recordEconomyDetail(store, {
+          type: 'casino_road_bust',
+          playerId: player.playerId,
+          bet: stepRes.round.bet,
+          lane: stepRes.steppedLane,
+        });
+      }
+
+      const creditsAfter = getPlayerPackCredits(store, player);
+      return {
+        road: serializeRoadState(stepRes.round),
+        crashed: stepRes.crashed,
+        creditsAfter,
+        creditsDelta,
+      };
+    });
+
+    if ('error' in payload) {
+      res.status(payload.status ?? 400).json({ error: payload.error });
+      return;
+    }
+    res.json(payload);
+  });
+
+  app.post('/api/game/casino/road/cashout', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawPlayerId = typeof body.playerId === 'string' ? body.playerId : '';
+    const rawName = typeof body.playerName === 'string' ? body.playerName : '';
+
+    const payload = await mutateStore((store) => {
+      const now = Date.now();
+      const player = resolveTwentyOnePlayer(req, rawPlayerId, rawName, store.users);
+      if (!player) return { error: 'Некорректный игрок.', status: 400 as const };
+
+      const current = store.casinoRoad?.[player.playerId];
+      if (!current) {
+        return { error: 'Нет активного перехода.', status: 409 as const };
+      }
+
+      const cashRes = cashoutRoadRound(current, now);
+      if (!cashRes.ok) {
+        return { error: cashRes.error, status: 400 as const };
+      }
+
+      store.casinoRoad[player.playerId] = cashRes.round;
+      if (cashRes.round.payout > 0) {
+        refundPlayerPackCredits(store, player, cashRes.round.payout, now);
+        recordEconomyDetail(store, {
+          type: 'casino_road_cashout',
+          playerId: player.playerId,
+          payout: cashRes.round.payout,
+          multiplier: cashRes.round.multiplier,
+        });
+      }
+
+      const creditsAfter = getPlayerPackCredits(store, player);
+      return {
+        road: serializeRoadState(cashRes.round),
+        creditsAfter,
+        creditsDelta: cashRes.round.payout,
+      };
+    });
+
+    if ('error' in payload) {
+      res.status(payload.status ?? 400).json({ error: payload.error });
+      return;
+    }
+    res.json(payload);
+  });
+
   // Web & Mini App Shop endpoint
   app.post('/api/shop/buy', async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
@@ -5194,8 +5641,20 @@ async function createServer() {
   app.get('/api/online/lobby', async (req, res) => {
     const rawPlayerId = typeof req.query.playerId === 'string' ? req.query.playerId : '';
     const rawName = typeof req.query.playerName === 'string' ? req.query.playerName : '';
-    const store = await readStore();
+    let store = await readStore();
     const player = resolveTwentyOnePlayer(req, rawPlayerId, rawName, store.users);
+    if (player && !player.tgId) {
+      const hasWallet = Boolean(store.webWallets?.[player.playerId]);
+      const cleanName = player.displayName.trim();
+      const currentProfileName = store.twentyOneProfiles?.[player.playerId]?.displayName?.trim() ?? '';
+      const needsNameSync = Boolean(cleanName && cleanName !== 'Игрок' && currentProfileName !== cleanName);
+      if (!hasWallet || needsNameSync) {
+        await mutateStore((mut) => {
+          ensureWebWallet(mut, player.playerId, player.displayName);
+        });
+        store = await readStore();
+      }
+    }
     const viewerId = player?.playerId ?? '';
     const lobby = buildOnlineLobbyPayload(store, viewerId);
     const webWallet =
@@ -5659,6 +6118,15 @@ async function createServer() {
         );
         tgSellerRecord.lastActiveAt = Date.now();
         store.users[tgUser.id] = tgSellerRecord;
+      } else if (!tgUser && sellerId.startsWith('web:') && store.webWallets?.[sellerId]) {
+        const w = store.webWallets[sellerId];
+        if ((w.ownedCounts[card.id] ?? 0) > 0) {
+          const nextQty = Math.max(0, (w.ownedCounts[card.id] ?? 0) - 1);
+          if (nextQty > 0) w.ownedCounts[card.id] = nextQty;
+          else delete w.ownedCounts[card.id];
+          w.ownedSerials = removeOneSerial(w.ownedSerials, card.id, check.serialNumber);
+          w.updatedAt = Date.now();
+        }
       }
 
       const listing: MarketListing = {
@@ -5746,6 +6214,19 @@ async function createServer() {
         store.users[tgUser.id] = buyerRecord;
       } else if (!Number.isFinite(requestedBuyerCredits) || requestedBuyerCredits < listing.price) {
         return { ok: false as const, status: 400, error: 'Недостаточно кредитов для покупки.' };
+      } else {
+        const buyerWallet = ensureWebWallet(store, buyerId, buyerName);
+        if (buyerWallet.credits >= listing.price) {
+          buyerWallet.credits = Math.max(0, buyerWallet.credits - listing.price);
+        }
+        buyerWallet.ownedCounts[listing.cardId] =
+          (buyerWallet.ownedCounts[listing.cardId] ?? 0) + 1;
+        buyerWallet.ownedSerials = addSerial(
+          buyerWallet.ownedSerials,
+          listing.cardId,
+          listing.serialNumber
+        );
+        buyerWallet.updatedAt = Date.now();
       }
 
       const soldListing: MarketListing = {
@@ -5843,6 +6324,16 @@ async function createServer() {
           owner.ownedSerials = addSerial(owner.ownedSerials, listing.cardId, listing.serialNumber);
           store.users[tgUser.id] = owner;
         }
+      } else if (requesterId.startsWith('web:')) {
+        const ownerWallet = ensureWebWallet(store, requesterId);
+        ownerWallet.ownedCounts[listing.cardId] =
+          (ownerWallet.ownedCounts[listing.cardId] ?? 0) + 1;
+        ownerWallet.ownedSerials = addSerial(
+          ownerWallet.ownedSerials,
+          listing.cardId,
+          listing.serialNumber
+        );
+        ownerWallet.updatedAt = Date.now();
       }
       const cancelled: MarketListing = { ...listing, status: 'cancelled' };
       store.marketListings[idx] = cancelled;
@@ -5866,6 +6357,9 @@ async function createServer() {
       const amount = Math.max(0, Math.floor(store.pendingPayouts[playerId] ?? 0));
       if (amount > 0) {
         delete store.pendingPayouts[playerId];
+        const wallet = ensureWebWallet(store, playerId);
+        wallet.credits += amount;
+        wallet.updatedAt = Date.now();
       }
       return amount;
     });
@@ -5949,6 +6443,9 @@ async function createServer() {
           });
         }
       }
+      if (!caller.tgId && /^web:[a-zA-Z0-9_-]{6,40}$/.test(caller.playerId)) {
+        ensureWebWallet(store, caller.playerId, caller.displayName, now);
+      }
       const fromInventory = readPlayerTradeInventory(store, caller.playerId, allCards, now);
       if (!fromInventory) {
         return {
@@ -5956,7 +6453,7 @@ async function createServer() {
           status: 400,
           error: caller.tgId
             ? 'Профиль в боте не найден. Сначала откройте бота и нажмите /start.'
-            : 'У веб-гостя пока нет серверного инвентаря. Заработайте карты или кредиты в Батле паков или промокодах.',
+            : 'Не удалось инициализировать инвентарь игрока.',
         };
       }
       const toInventory = readPlayerTradeInventory(store, toPlayerId, allCards, now);
@@ -6245,6 +6742,40 @@ async function createServer() {
     res.json({ user: updated, currency, mode, grantedAmount: amount });
   });
 
+  app.post('/api/admin/web-wallet/grant', async (req, res) => {
+    const { auth } = await isAdminRequest(req);
+    if (!auth.isAdmin) {
+      res.status(403).json({ error: 'Доступ запрещён.' });
+      return;
+    }
+
+    const playerId = typeof req.body?.playerId === 'string' ? req.body.playerId.trim() : '';
+    const amount = Number(req.body?.amount);
+    const currency = req.body?.currency === 'stars' ? 'stars' : 'credits';
+    if (!/^web:[a-zA-Z0-9_-]{6,40}$/.test(playerId)) {
+      res.status(400).json({ error: 'Некорректный ID веб-игрока.' });
+      return;
+    }
+    if (!Number.isInteger(amount) || amount < 1 || amount > 10_000_000) {
+      res.status(400).json({ error: 'Сумма должна быть целым числом от 1 до 10 000 000.' });
+      return;
+    }
+    if (currency !== 'credits') {
+      res.json({ ok: true, credits: null });
+      return;
+    }
+
+    const wallet = await mutateStore((store) => {
+      const now = Date.now();
+      const target = ensureWebWallet(store, playerId, undefined, now);
+      target.credits += amount;
+      target.updatedAt = now;
+      return target;
+    });
+
+    res.json({ ok: true, wallet });
+  });
+
   // Admin Action: grant a specific card (automatically assigns sequential serial # for NFT / limited cards)
   app.post('/api/admin/users/:telegramId/grant-card', async (req, res) => {
     const { auth } = await isAdminRequest(req);
@@ -6458,6 +6989,9 @@ async function createServer() {
       store.promoCodes = [];
       store.twentyOneProfiles = {};
       store.twentyOneMatches = {};
+      store.packBattleRooms = {};
+      store.casinoMines = {};
+      store.casinoRoad = {};
       store.totalMessagesProcessed = 0;
       store.resetEpoch = newResetEpoch;
     });

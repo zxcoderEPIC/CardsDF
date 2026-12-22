@@ -893,7 +893,8 @@ export function processBotTextMessage(params: {
       updatedLimitedMinted: workingMinted,
       ...(featuredPhotoCard ? { photoCard: featuredPhotoCard } : {}),
       text:
-        `🎁 Открытие ×${count} (-${result.spentCredits} кр.):\n\n` +
+        `🎁 Открытие ×${count} (-${result.spentCredits} кр.):\n` +
+        `📦 Выпало карт: ${result.items.length} из ${count}\n\n` +
         `${dropSummaryBlock}\n\n` +
         `💳 Кредиты: ${user.credits} кр. (было ${creditsBefore} − ${result.spentCredits}${refundNote}) | ⭐ Звёзды: ${user.starsCurrency ?? 0}\n` +
         `⚡ Доход: +${nextIncome} кр./с\n` +

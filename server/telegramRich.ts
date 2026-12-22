@@ -558,6 +558,7 @@ export function buildMultiPullRich(params: {
       : `${user.pityCounter}/${PITY_THRESHOLD}`;
 
   const summaryRows: RichTableCell[][] = [
+    [cell('Открыто карт'), cell(rtBold(`${result.items.length} из ${result.items.length}`), { align: 'right' })],
     [cell('Баланс'), cell(rtBold(balanceMath), { align: 'right' })],
     [cell('Новых / Дублей'), cell(`${newCount} / ${result.items.length - newCount} (+${result.refundedCredits} кр.)`, { align: 'right' })],
     [cell('Доход / Гарант'), cell(`${fmtIncome(nextIncome)} · 🎯 ${pityNote}`, { align: 'right' })],
@@ -605,7 +606,7 @@ export function buildMultiPullRich(params: {
 
     displayDropRows = [
       [
-        cell('×', { header: true, align: 'center' }),
+        cell('Шт.', { header: true, align: 'center' }),
         cell('Карта', { header: true }),
         cell('★', { header: true, align: 'center' }),
         cell('Итог', { header: true, align: 'right' }),
@@ -616,9 +617,12 @@ export function buildMultiPullRich(params: {
         g.serials.length > 0
           ? ` ${g.serials.map((s) => formatSerialBadge(s, g.card.maxSupply)).join(',')}`
           : '';
+      const dupesInGroup = g.count - g.newCount;
       const outcome =
         g.newCount > 0
-          ? `НОВАЯ +${getCardIncomePerSecond(g.card)}/с`
+          ? dupesInGroup > 0
+            ? `НОВАЯ +${g.refund} кр.`
+            : `НОВАЯ +${getCardIncomePerSecond(g.card)}/с`
           : `+${g.refund} кр.`;
       displayDropRows.push([
         cell(`×${g.count}`, { align: 'center' }),
@@ -653,6 +657,17 @@ export function buildMultiPullRich(params: {
   blocks.push(
     table(displayDropRows, { bordered: true, compact: true }),
     table(summaryRows, { bordered: true, compact: true }),
+  );
+  if (isLargeBatch) {
+    blocks.push(
+      details(
+        `📋 Все ${result.items.length} открытых карт (#1–#${result.items.length})`,
+        [table(dropRows, { bordered: true, compact: true })],
+        false
+      )
+    );
+  }
+  blocks.push(
     btnRow(
       ...inspectCandidates.map((c, idx) =>
         btn(`${idx + 1}. ${c.name.slice(0, 12)}`, { cb: `inspect:${c.id}` })
@@ -1696,7 +1711,7 @@ export function buildTradeOfferDmRich(params: {
     ),
     btnRow(
       btn('🤝 Все трейды', { cb: 'nav:trades' }),
-      ...(publicAppUrl ? [btn('🌐 Mini App', { url: publicAppUrl })] : [])
+      ...(publicAppUrl ? [btn('🌐 Mini App', { webAppUrl: publicAppUrl })] : [])
     ),
   ];
 

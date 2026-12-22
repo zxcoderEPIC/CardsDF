@@ -149,7 +149,6 @@ export function TradeView({
       const serialNumbers = [...rawSerials]
         .filter((n) => Number.isInteger(n) && n > 0)
         .sort((a, b) => a - b);
-      if (typeof card.maxSupply === 'number' && serialNumbers.length === 0) continue;
       entries.push({
         cardId: card.id,
         cardName: card.name,
@@ -380,7 +379,7 @@ export function TradeView({
     const rightLabel = isSender ? `${trade.toDisplayName} отдаёт` : 'Вы отдаёте';
 
     return (
-      <div key={trade.id} className="df-panel p-4 space-y-3">
+      <div key={trade.id} className="df-panel p-4 space-y-3 animate-card-reveal">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#595434] pb-2.5">
           <div className="flex items-center gap-2 text-xs sm:text-sm">
             <span className="font-tactical-mono font-bold text-[#ffd84d]">
@@ -545,13 +544,13 @@ export function TradeView({
 
         {!isTelegramUser && (
           <div className="df-panel-dark px-3.5 py-2.5 text-xs text-[#dfd8b8]">
-            Для веб-гостя в трейдах используются серверные карты и кредиты (выигранные в Батле паков или полученные по промокоду). При входе из Telegram используется весь баланс аккаунта.
+            Для веб-игрока доступен серверный баланс трейдов (стартовые 600 кр., награды из 21, Батла паков, Рынка и промокодов). В Telegram Mini App используется весь баланс аккаунта.
           </div>
         )}
 
         {feedback && (
           <div
-            className={`px-3.5 py-2.5 text-xs sm:text-sm font-bold border ${
+            className={`px-3.5 py-2.5 text-xs sm:text-sm font-bold border animate-feedback-pop ${
               feedback.type === 'ok'
                 ? 'bg-[#1c3a16] text-[#bdf2a6] border-[#4c9a32]'
                 : 'bg-[#3d1c1c] text-[#f7b2b2] border-[#963b3b]'
@@ -564,7 +563,7 @@ export function TradeView({
 
       {/* Section: Create Trade */}
       {section === 'create' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start animate-view-enter">
           {/* Left: Target player picker */}
           <div className="lg:col-span-5 df-panel p-4 space-y-3">
             <div className="flex items-center justify-between gap-2">
@@ -605,10 +604,10 @@ export function TradeView({
                         tacticalAudio.playClick();
                         setSelectedTargetId(p.playerId);
                       }}
-                      className={`w-full text-left p-3 border transition-colors cursor-pointer ${
+                      className={`w-full text-left p-3 border transition-[transform,border-color,background-color] duration-150 cursor-pointer ${
                         isSelected
                           ? 'bg-[#2a351d] border-[#ffd84d]'
-                          : 'bg-[#171a12] border-[#504b30] hover:border-[#8e8554]'
+                          : 'bg-[#171a12] border-[#504b30] hover:border-[#8e8554] hover:translate-x-0.5'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
@@ -704,10 +703,10 @@ export function TradeView({
                                   : ''
                               );
                             }}
-                            className={`text-left p-1.5 border transition-colors cursor-pointer ${
+                            className={`text-left p-1.5 border transition-[transform,border-color,background-color] duration-150 cursor-pointer ${
                               active
-                                ? 'border-[#9be87a] bg-[#243419]'
-                                : 'border-[#4a452b] bg-[#14170f] hover:border-[#8e8554]'
+                                ? 'border-[#9be87a] bg-[#243419] -translate-y-0.5'
+                                : 'border-[#4a452b] bg-[#14170f] hover:border-[#8e8554] hover:-translate-y-0.5'
                             }`}
                           >
                             <CardVisual
@@ -813,10 +812,10 @@ export function TradeView({
                                   : ''
                               );
                             }}
-                            className={`text-left p-1.5 border transition-colors cursor-pointer ${
+                            className={`text-left p-1.5 border transition-[transform,border-color,background-color] duration-150 cursor-pointer ${
                               active
-                                ? 'border-[#ffd84d] bg-[#312d17]'
-                                : 'border-[#4a452b] bg-[#14170f] hover:border-[#8e8554]'
+                                ? 'border-[#ffd84d] bg-[#312d17] -translate-y-0.5'
+                                : 'border-[#4a452b] bg-[#14170f] hover:border-[#8e8554] hover:-translate-y-0.5'
                             }`}
                           >
                             <CardVisual
@@ -936,7 +935,7 @@ export function TradeView({
 
       {/* Section: Incoming */}
       {section === 'incoming' && (
-        <div className="space-y-4">
+        <div className="space-y-4 animate-view-enter">
           {trades.incoming.length === 0 ? (
             <div className="df-panel p-8 text-center space-y-2">
               <p className="text-sm font-bold text-[#ffd84d]">Входящих трейдов пока нет</p>
@@ -952,7 +951,7 @@ export function TradeView({
 
       {/* Section: Outgoing & History */}
       {section === 'outgoing' && (
-        <div className="space-y-5">
+        <div className="space-y-5 animate-view-enter">
           <div className="space-y-3">
             <h2 className="text-sm sm:text-base font-bold text-[#ffd84d]">
               Активные исходящие ({trades.outgoing.length})

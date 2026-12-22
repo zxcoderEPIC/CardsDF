@@ -89,7 +89,9 @@ export function CardVisual({
                 alt={card.name}
                 referrerPolicy="no-referrer"
                 onError={() => setImgError(true)}
-                className="w-full h-full object-cover"
+                className={`w-full h-full object-cover transition-transform duration-200 ease-out ${
+                  locked ? '' : 'group-hover:scale-[1.04]'
+                }`}
               />
             )}
           </div>
@@ -148,7 +150,9 @@ export function CardVisual({
               alt={card.name}
               referrerPolicy="no-referrer"
               onError={() => setImgError(true)}
-              className="w-full h-full object-cover"
+              className={`w-full h-full object-cover transition-transform duration-200 ease-out ${
+                locked ? '' : 'group-hover:scale-[1.04]'
+              }`}
             />
           )}
           <div className="absolute bottom-0 inset-x-0 bg-gradient-to-t from-black/80 via-black/30 to-transparent px-2 py-1 flex items-center justify-between text-[10px] text-[#f4f1e1]">
@@ -193,13 +197,14 @@ export function CardVisual({
       type={onClick ? 'button' : undefined}
       onClick={onClick}
       aria-label={onClick ? `Открыть карту ${card.name}` : undefined}
-      className={`group relative w-full aspect-[3/4] text-left border-2 ${rarityStyle.border} bg-[#0b1016] overflow-hidden transition-transform duration-150 ${
+      className={`group relative w-full aspect-[3/4] text-left border-2 ${rarityStyle.border} bg-[#0b1016] overflow-hidden transition-[transform,box-shadow] duration-180 ease-out ${
         onClick
-          ? 'cursor-pointer hover:-translate-y-1 focus-visible:outline-2 focus-visible:outline-amber-400'
+          ? 'cursor-pointer hover:-translate-y-1.5 hover:shadow-[0_10px_20px_rgba(0,0,0,0.55)] active:translate-y-0 active:scale-[0.985] focus-visible:outline-2 focus-visible:outline-amber-400'
           : ''
       }`}
     >
       {renderInnerCard()}
+      {!locked && (card.stars >= 5 || card.isNft) && <div className="df-card-sheen" aria-hidden="true" />}
 
       {showNewBadge ? (
         <div className="absolute top-2 right-2 bg-emerald-500 text-slate-950 font-pixel text-[9px] px-1.5 py-1 border border-emerald-200 shadow">

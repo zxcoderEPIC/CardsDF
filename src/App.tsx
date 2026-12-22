@@ -42,6 +42,7 @@ import { TopCommandBar } from './components/TopCommandBar';
 import { TradeView } from './components/TradeView';
 import { TwentyOneView } from './components/TwentyOneView';
 import { PackBattleView } from './components/PackBattleView';
+import { CasinoView } from './components/CasinoView';
 import { ProgressionView, requestProgression } from './components/ProgressionView';
 import { useOnlineLobbySync } from './utils/onlineSocket';
 import type { PackBattleRoom } from './logic/packBattleEngine';
@@ -175,20 +176,87 @@ export default function App() {
     }
   }, [activeTab, isAdmin]);
 
-  // Refresh Telegram wallet automatically when another player accepts a live trade
+  // Refresh Telegram or web wallet automatically when another player accepts a live trade
   const seenAcceptedTradesRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    let sawNewAccepted = false;
-    for (const t of onlineLobby.trades.history) {
-      if (t.status === 'accepted' && !seenAcceptedTradesRef.current.has(t.id)) {
-        seenAcceptedTradesRef.current.add(t.id);
-        sawNewAccepted = true;
-      }
+    const newAccepted = onlineLobby.trades.history.filter(
+      (t) => t.status === 'accepted' && !seenAcceptedTradesRef.current.has(t.id)
+    );
+    if (newAccepted.length === 0) return;
+
+    for (const t of newAccepted) {
+      seenAcceptedTradesRef.current.add(t.id);
     }
-    if (sawNewAccepted && isTelegramUser) {
+
+    if (isTelegramUser) {
       void refreshAuth();
+      return;
     }
-  }, [onlineLobby.trades.history, isTelegramUser, refreshAuth]);
+
+    void onlineLobby.refreshLobby();
+
+    const STORAGE_KEY = 'df_synced_web_trades_v1';
+    let syncedIds: string[] = [];
+    try {
+      const raw = window.localStorage.getItem(STORAGE_KEY);
+      const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+      if (Array.isArray(parsed)) {
+        syncedIds = parsed.filter((id): id is string => typeof id === 'string');
+      }
+    } catch {
+      syncedIds = [];
+    }
+    const syncedSet = new Set(syncedIds);
+    const toApply = newAccepted.filter(
+      (t) =>
+        !syncedSet.has(t.id) &&
+        (t.fromPlayerId === webPlayerId || t.toPlayerId === webPlayerId)
+    );
+    if (toApply.length === 0) return;
+
+    for (const t of toApply) {
+      syncedSet.add(t.id);
+    }
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify([...syncedSet].slice(-120)));
+    } catch {
+      // Ignore storage quota errors
+    }
+
+    setProgress((prev) => {
+      let creditsDelta = 0;
+      const nextOwned = { ...prev.ownedCounts };
+      let nextSerials = { ...(prev.ownedSerials ?? {}) };
+
+      for (const t of toApply) {
+        const isSender = t.fromPlayerId === webPlayerId;
+        const given = isSender ? t.offer : t.request;
+        const received = isSender ? t.request : t.offer;
+
+        creditsDelta += (received.credits ?? 0) - (given.credits ?? 0);
+
+        if (given.card) {
+          const cid = given.card.cardId;
+          const rem = Math.max(0, (nextOwned[cid] ?? 0) - 1);
+          if (rem > 0) nextOwned[cid] = rem;
+          else delete nextOwned[cid];
+          nextSerials = removeOneSerial(nextSerials, cid, given.card.serialNumber);
+        }
+        if (received.card) {
+          const cid = received.card.cardId;
+          nextOwned[cid] = (nextOwned[cid] ?? 0) + 1;
+          nextSerials = addSerial(nextSerials, cid, received.card.serialNumber);
+        }
+      }
+
+      return {
+        ...prev,
+        credits: Math.max(0, prev.credits + creditsDelta),
+        ownedCounts: nextOwned,
+        ownedSerials: nextSerials,
+      };
+    });
+  }, [onlineLobby, isTelegramUser, refreshAuth, webPlayerId]);
 
   // Sync custom cards & drop overrides from server (includes cards created in bot/web and admin limits)
   const refreshCards = useCallback(async () => {
@@ -214,7 +282,15 @@ export default function App() {
         setProgress({ ...DEFAULT_PROGRESS });
         savePlayerProgress({ ...DEFAULT_PROGRESS });
         setTgWallet(null);
+        seenAcceptedTradesRef.current.clear();
+        try {
+          window.localStorage.removeItem('df_synced_web_trades_v1');
+          window.localStorage.removeItem('df_claimed_web_battles_v1');
+        } catch {
+          // Ignore storage error
+        }
         void refreshAuth();
+        void onlineLobby.refreshLobby();
       }
     } catch {
       // Fallback to localStorage cached catalog
@@ -350,6 +426,15 @@ export default function App() {
       starsCurrency:
         currency === 'stars' ? (prev.starsCurrency ?? 0) + safeAmount : (prev.starsCurrency ?? 0),
     }));
+    if (currency === 'credits' && isAdmin) {
+      void fetch('/api/admin/web-wallet/grant', {
+        method: 'POST',
+        headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ playerId: webPlayerId, currency: 'credits', amount: safeAmount }),
+      })
+        .then((r) => (r.ok ? onlineLobby.refreshLobby() : undefined))
+        .catch(() => undefined);
+    }
   };
 
   const handleChangePlayerName = (name: string) => {
@@ -373,6 +458,7 @@ export default function App() {
         tacticalAudio.playSupply();
         setProgress((prev) => ({ ...prev, credits: prev.credits + claimed }));
         setPendingPayout(0);
+        void onlineLobby.refreshLobby();
       }
     } catch {
       // Ignore error
@@ -420,6 +506,7 @@ export default function App() {
         });
       }
       await refreshMarket();
+      if (!isTelegramUser) void onlineLobby.refreshLobby();
       return { ok: true };
     } catch {
       return { ok: false, error: 'Сервер недоступен.' };
@@ -463,6 +550,7 @@ export default function App() {
         }));
       }
       await refreshMarket();
+      if (!isTelegramUser) void onlineLobby.refreshLobby();
       return { ok: true };
     } catch {
       return { ok: false, error: 'Сервер недоступен.' };
@@ -496,6 +584,7 @@ export default function App() {
         }));
       }
       await refreshMarket();
+      if (!isTelegramUser) void onlineLobby.refreshLobby();
       return { ok: true };
     } catch {
       return { ok: false, error: 'Сервер недоступен.' };
@@ -648,6 +737,9 @@ export default function App() {
             : prev.ownedSerials,
       }));
     }
+    if (!isTelegramUser) {
+      void onlineLobby.refreshLobby();
+    }
   };
 
   return (
@@ -669,6 +761,7 @@ export default function App() {
         />
 
         <main className="flex-1">
+          <div key={activeTab} className="animate-view-enter">
           {activeTab === 'market' && (
             <MarketView
               allCards={allCards}
@@ -706,7 +799,7 @@ export default function App() {
               credits={
                 isTelegramUser
                   ? effectiveCredits
-                  : (onlineLobby.webWallet?.credits ?? 0)
+                  : (onlineLobby.webWallet?.credits ?? 600)
               }
               ownedCounts={
                 isTelegramUser
@@ -785,6 +878,7 @@ export default function App() {
                     ...prev,
                     credits: prev.credits + reward,
                   }));
+                  void onlineLobby.refreshLobby();
                 }
               }}
             />
@@ -810,34 +904,79 @@ export default function App() {
                   void refreshAuth();
                 } else if (typeof creditsAfter === 'number') {
                   onlineLobby.setWebWalletCredits(creditsAfter);
+                  setProgress((prev) => ({ ...prev, credits: creditsAfter }));
                 }
               }}
               onSyncAfterBattle={(wonRoom: PackBattleRoom | null) => {
                 if (isTelegramUser) {
                   void refreshAuth();
                 } else if (wonRoom && wonRoom.winnerId === effectivePlayerId) {
-                  const allDrops = wonRoom.results.flatMap((r) => r.drops);
-                  setProgress((prev) => {
-                    const nextOwnedCounts = { ...prev.ownedCounts };
-                    let nextOwnedSerials = prev.ownedSerials ?? {};
-                    for (const drop of allDrops) {
-                      nextOwnedCounts[drop.cardId] = (nextOwnedCounts[drop.cardId] ?? 0) + 1;
-                      if (typeof drop.serialNumber === 'number') {
-                        nextOwnedSerials = addSerial(
-                          nextOwnedSerials,
-                          drop.cardId,
-                          drop.serialNumber
-                        );
-                      }
+                  const CLAIMED_KEY = 'df_claimed_web_battles_v1';
+                  let claimedIds: string[] = [];
+                  try {
+                    const raw = window.localStorage.getItem(CLAIMED_KEY);
+                    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+                    if (Array.isArray(parsed)) {
+                      claimedIds = parsed.filter((id): id is string => typeof id === 'string');
                     }
-                    return {
-                      ...prev,
-                      ownedCounts: nextOwnedCounts,
-                      ownedSerials: nextOwnedSerials,
-                    };
-                  });
+                  } catch {
+                    claimedIds = [];
+                  }
+                  if (!claimedIds.includes(wonRoom.roomId)) {
+                    try {
+                      window.localStorage.setItem(
+                        CLAIMED_KEY,
+                        JSON.stringify([...claimedIds, wonRoom.roomId].slice(-120))
+                      );
+                    } catch {
+                      // Ignore storage error
+                    }
+                    const allDrops = wonRoom.results.flatMap((r) => r.drops);
+                    setProgress((prev) => {
+                      const nextOwnedCounts = { ...prev.ownedCounts };
+                      let nextOwnedSerials = prev.ownedSerials ?? {};
+                      for (const drop of allDrops) {
+                        nextOwnedCounts[drop.cardId] = (nextOwnedCounts[drop.cardId] ?? 0) + 1;
+                        if (typeof drop.serialNumber === 'number') {
+                          nextOwnedSerials = addSerial(
+                            nextOwnedSerials,
+                            drop.cardId,
+                            drop.serialNumber
+                          );
+                        }
+                      }
+                      return {
+                        ...prev,
+                        ownedCounts: nextOwnedCounts,
+                        ownedSerials: nextOwnedSerials,
+                      };
+                    });
+                  }
                 }
                 void onlineLobby.refreshLobby();
+              }}
+            />
+          )}
+
+          {activeTab === 'casino' && (
+            <CasinoView
+              playerId={effectivePlayerId}
+              playerName={effectivePlayerName}
+              credits={
+                isTelegramUser
+                  ? effectiveCredits
+                  : (onlineLobby.webWallet?.credits ?? effectiveCredits)
+              }
+              onCreditsChange={(_delta, creditsAfter) => {
+                if (isTelegramUser) {
+                  if (typeof creditsAfter === 'number') {
+                    setTgWallet((prev) => (prev ? { ...prev, credits: creditsAfter } : prev));
+                  }
+                  void refreshAuth();
+                } else if (typeof creditsAfter === 'number') {
+                  onlineLobby.setWebWalletCredits(creditsAfter);
+                  setProgress((prev) => ({ ...prev, credits: creditsAfter }));
+                }
               }}
             />
           )}
@@ -890,11 +1029,20 @@ export default function App() {
                 setRecentSales([]);
                 setPendingPayout(0);
                 setLimitedMinted({});
+                seenAcceptedTradesRef.current.clear();
+                try {
+                  window.localStorage.removeItem('df_synced_web_trades_v1');
+                  window.localStorage.removeItem('df_claimed_web_battles_v1');
+                } catch {
+                  // Ignore storage error
+                }
                 void refreshAuth();
                 void refreshMarket();
+                void onlineLobby.refreshLobby();
               }}
             />
           )}
+          </div>
         </main>
 
         <CardInspectorModal

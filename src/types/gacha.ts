@@ -52,6 +52,7 @@ export type AppTab =
   | 'market'
   | 'trades'
   | 'twentyone'
+  | 'casino'
   | 'packbattle'
   | 'leaderboard'
   | 'promo'

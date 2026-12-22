@@ -13,6 +13,7 @@ import type { BotUserRecord } from '../src/logic/telegramBotEngine.ts';
 import type { TwentyOneMatchRecord, TwentyOneProfile } from '../src/logic/twentyOneEngine.ts';
 import { INITIAL_RATING } from '../src/logic/twentyOneEngine.ts';
 import type { PackBattleRoom } from '../src/logic/packBattleEngine.ts';
+import type { MinesGameRecord, RoadGameRecord } from '../src/logic/casinoEngine.ts';
 import { db, isSqlConfigured } from '../src/db/index.ts';
 import { botStoreState } from '../src/db/schema.ts';
 import {
@@ -47,6 +48,8 @@ export interface PersistedBotStore {
   webWallets: Record<string, WebWalletRecord>;
   tradeOffers: TradeOffer[];
   cardDropOverrides: Record<string, CardDropOverride>;
+  casinoMines: Record<string, MinesGameRecord>;
+  casinoRoad: Record<string, RoadGameRecord>;
   economyOutbox?: EconomyFrame[];
   progressionPromoSeeded?: boolean;
 }
@@ -78,6 +81,8 @@ const DEFAULT_STORE: PersistedBotStore = {
   webWallets: {},
   tradeOffers: [],
   cardDropOverrides: {},
+  casinoMines: {},
+  casinoRoad: {},
 };
 
 let writeQueue: Promise<void> = Promise.resolve();
@@ -114,6 +119,8 @@ function createEmptyStore(): PersistedBotStore {
     webWallets: {},
     tradeOffers: [],
     cardDropOverrides: {},
+    casinoMines: {},
+    casinoRoad: {},
   };
 }
 
@@ -286,6 +293,14 @@ function normalizeStore(raw: unknown): PersistedBotStore {
         : {},
     tradeOffers: Array.isArray(parsed.tradeOffers) ? parsed.tradeOffers : [],
     cardDropOverrides: normalizedDropOverrides,
+    casinoMines:
+      parsed.casinoMines && typeof parsed.casinoMines === 'object'
+        ? parsed.casinoMines
+        : {},
+    casinoRoad:
+      parsed.casinoRoad && typeof parsed.casinoRoad === 'object'
+        ? parsed.casinoRoad
+        : {},
     economyOutbox: Array.isArray(parsed.economyOutbox) ? parsed.economyOutbox : [],
     progressionPromoSeeded: parsed.progressionPromoSeeded === true,
   };

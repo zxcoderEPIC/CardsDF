@@ -91,7 +91,7 @@ export function ShopView({
 
       {feedback && (
         <div
-          className={`df-panel-dark p-3 text-xs sm:text-sm border ${
+          className={`df-panel-dark p-3 text-xs sm:text-sm border animate-feedback-pop ${
             feedback.type === 'ok'
               ? 'border-[#63b252] text-[#9be87a]'
               : 'border-[#e05252] text-[#ff9b9b]'
@@ -125,10 +125,10 @@ export function ShopView({
                     type="button"
                     onClick={() => setSelectedCardId(card.id)}
                     aria-pressed={isSelected}
-                    className={`w-full text-left p-3 border-2 transition-colors flex items-center gap-3 cursor-pointer ${
+                    className={`w-full text-left p-3 border-2 transition-[transform,border-color,background-color] duration-150 flex items-center gap-3 cursor-pointer ${
                       isSelected
                         ? 'bg-[#2a311e] border-[#f2cb46] shadow-[0_3px_0_#10130b]'
-                        : 'bg-[#191d13] border-[#595434] hover:border-[#9e9357]'
+                        : 'bg-[#191d13] border-[#595434] hover:border-[#9e9357] hover:translate-x-0.5'
                     }`}
                   >
                     <div className="w-16 h-20 shrink-0 border border-[#635d38] bg-[#0f120b] overflow-hidden">
@@ -191,11 +191,12 @@ export function ShopView({
                 <div
                   key={activeEntry.card.id}
                   onClick={() => onInspectCard(activeEntry.card)}
-                  className="w-56 max-w-full cursor-pointer transition-transform hover:scale-[1.02]"
+                  className="w-56 max-w-full cursor-pointer animate-card-reveal"
                 >
                   <CardVisual
                     card={activeEntry.card}
                     ownedCount={ownedCounts[activeEntry.card.id] ?? 0}
+                    onClick={() => onInspectCard(activeEntry.card)}
                   />
                 </div>
                 <button

@@ -59,17 +59,23 @@
     inset 0 2px 0 rgba(255, 255, 255, 0.14),
     inset 0 -2px 0 rgba(0, 0, 0, 0.32),
     0 2px 0 #11140c;
-  transition: transform 90ms ease, filter 120ms ease, background-color 120ms ease;
+  transition:
+    transform 130ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 140ms ease,
+    background-color 140ms ease,
+    border-color 140ms ease,
+    box-shadow 130ms ease;
 }
 
 .df-btn:hover:not(:disabled) {
-  filter: brightness(1.08);
+  filter: brightness(1.09);
+  transform: translateY(-1px);
 }
 
 .df-btn:active:not(:disabled) {
-  transform: translateY(1px);
+  transform: translateY(1px) scale(0.985);
   box-shadow:
-    inset 0 2px 0 rgba(0, 0, 0, 0.3),
+    inset 0 2px 0 rgba(0, 0, 0, 0.32),
     0 1px 0 #11140c;
 }
 
@@ -117,7 +123,27 @@
 @keyframes cardDropReveal {
   0% {
     opacity: 0;
-    transform: translateY(14px) scale(0.94);
+    transform: translateY(16px) scale(0.91);
+    filter: brightness(1.24);
+  }
+  70% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    filter: brightness(1);
+  }
+}
+
+.animate-card-reveal {
+  animation: cardDropReveal 260ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes dfViewEnter {
+  0% {
+    opacity: 0;
+    transform: translateY(8px) scale(0.994);
   }
   100% {
     opacity: 1;
@@ -125,15 +151,378 @@
   }
 }
 
-.animate-card-reveal {
-  animation: cardDropReveal 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+.animate-view-enter {
+  animation: dfViewEnter 190ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes dfModalBackdrop {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+.animate-modal-backdrop {
+  animation: dfModalBackdrop 160ms ease-out both;
+}
+
+@keyframes dfModalPanel {
+  0% {
+    opacity: 0;
+    transform: translateY(12px) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-modal-panel {
+  animation: dfModalPanel 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes dfFeedbackPop {
+  0% {
+    opacity: 0;
+    transform: translateY(-5px) scale(0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-feedback-pop {
+  animation: dfFeedbackPop 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes dfCardSheen {
+  0% {
+    opacity: 0;
+    transform: translateX(-140%) skewX(-20deg);
+  }
+  20% {
+    opacity: 0.7;
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(260%) skewX(-20deg);
+  }
+}
+
+.df-card-sheen {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.df-card-sheen::after {
+  content: '';
+  position: absolute;
+  top: -15%;
+  bottom: -15%;
+  width: 48%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 236, 158, 0.24) 50%,
+    transparent 100%
+  );
+  transform: translateX(-160%) skewX(-20deg);
+  opacity: 0;
+}
+
+.group:hover .df-card-sheen::after {
+  animation: dfCardSheen 620ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes dfCasinoTilePop {
+  0% {
+    opacity: 0.45;
+    transform: perspective(600px) rotateY(-85deg) scale(0.86);
+  }
+  65% {
+    opacity: 1;
+    transform: perspective(600px) rotateY(8deg) scale(1.06);
+  }
+  100% {
+    opacity: 1;
+    transform: perspective(600px) rotateY(0deg) scale(1);
+  }
+}
+
+.animate-casino-tile-pop {
+  animation: dfCasinoTilePop 320ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes dfCasinoWaveReveal {
+  0% {
+    opacity: 0.25;
+    transform: perspective(600px) rotateX(68deg) scale(0.88);
+  }
+  100% {
+    opacity: 1;
+    transform: perspective(600px) rotateX(0deg) scale(1);
+  }
+}
+
+.animate-casino-wave-reveal {
+  animation: dfCasinoWaveReveal 260ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes dfCasinoRipple {
+  0% {
+    opacity: 0.85;
+    transform: scale(0.45);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.65);
+  }
+}
+
+.animate-casino-ripple {
+  animation: dfCasinoRipple 460ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes dfCasinoBoom {
+  0% {
+    transform: scale(0.82);
+    filter: brightness(1.65);
+  }
+  20% {
+    transform: translate3d(-5px, 2px, 0) scale(1.1) rotate(-3deg);
+  }
+  40% {
+    transform: translate3d(5px, -2px, 0) scale(1.07) rotate(3deg);
+  }
+  60% {
+    transform: translate3d(-3px, 1px, 0) scale(1.03) rotate(-1.5deg);
+  }
+  80% {
+    transform: translate3d(2px, -1px, 0) scale(1.01) rotate(0.5deg);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) scale(1) rotate(0deg);
+    filter: brightness(1);
+  }
+}
+
+.animate-casino-boom {
+  animation: dfCasinoBoom 420ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes dfBoardShake {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  18% {
+    transform: translate3d(-5px, 3px, 0);
+  }
+  36% {
+    transform: translate3d(5px, -3px, 0);
+  }
+  54% {
+    transform: translate3d(-3px, -2px, 0);
+  }
+  72% {
+    transform: translate3d(3px, 2px, 0);
+  }
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.animate-board-shake {
+  animation: dfBoardShake 380ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes dfMultiplierPop {
+  0% {
+    transform: scale(0.86);
+    filter: brightness(1.4);
+  }
+  60% {
+    transform: scale(1.12);
+  }
+  100% {
+    transform: scale(1);
+    filter: brightness(1);
+  }
+}
+
+.animate-multiplier-pop {
+  animation: dfMultiplierPop 250ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes dfRoadHop {
+  0% {
+    transform: translate3d(0, 2px, 0) scale(1.08, 0.9);
+  }
+  38% {
+    transform: translate3d(0, -24px, 0) scale(0.95, 1.09) rotate(4deg);
+  }
+  72% {
+    transform: translate3d(0, -4px, 0) scale(1.02, 0.98) rotate(-2deg);
+  }
+  88% {
+    transform: translate3d(0, 3px, 0) scale(1.07, 0.93) rotate(0deg);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) scale(1, 1) rotate(0deg);
+  }
+}
+
+.animate-road-hop {
+  animation: dfRoadHop 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes dfRoadShadow {
+  0% {
+    opacity: 0.55;
+    transform: scale(1.08);
+  }
+  38% {
+    opacity: 0.25;
+    transform: scale(0.66);
+  }
+  88% {
+    opacity: 0.65;
+    transform: scale(1.12);
+  }
+  100% {
+    opacity: 0.5;
+    transform: scale(1);
+  }
+}
+
+.animate-road-shadow {
+  animation: dfRoadShadow 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes dfRoadFloatBadge {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.8);
+  }
+  30% {
+    opacity: 1;
+    transform: translate3d(0, -6px, 0) scale(1.06);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -22px, 0) scale(0.96);
+  }
+}
+
+.animate-road-float-badge {
+  animation: dfRoadFloatBadge 680ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes dfRoadTrafficDown {
+  0% {
+    transform: translate3d(0, -60px, 0);
+    opacity: 0;
+  }
+  14% {
+    opacity: 0.92;
+  }
+  86% {
+    opacity: 0.92;
+  }
+  100% {
+    transform: translate3d(0, 236px, 0);
+    opacity: 0;
+  }
+}
+
+.animate-road-traffic-down {
+  animation: dfRoadTrafficDown 2.5s linear infinite;
+}
+
+@keyframes dfRoadTrafficUp {
+  0% {
+    transform: translate3d(0, 236px, 0);
+    opacity: 0;
+  }
+  14% {
+    opacity: 0.92;
+  }
+  86% {
+    opacity: 0.92;
+  }
+  100% {
+    transform: translate3d(0, -60px, 0);
+    opacity: 0;
+  }
+}
+
+.animate-road-traffic-up {
+  animation: dfRoadTrafficUp 2.35s linear infinite;
+}
+
+@keyframes dfRoadCarCrash {
+  0% {
+    transform: translate3d(0, -110px, 0) scale(0.92) rotate(-6deg);
+    opacity: 0.45;
+  }
+  70% {
+    transform: translate3d(0, 4px, 0) scale(1.08) rotate(3deg);
+    opacity: 1;
+  }
+  100% {
+    transform: translate3d(0, 0, 0) scale(1.02) rotate(0deg);
+    opacity: 1;
+  }
+}
+
+.animate-road-car-crash {
+  animation: dfRoadCarCrash 260ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes dfRoadLaneScroll {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(0, 28px, 0);
+  }
+}
+
+.animate-road-lane-scroll {
+  animation: dfRoadLaneScroll 0.8s linear infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .animate-card-reveal {
+  .animate-card-reveal,
+  .animate-view-enter,
+  .animate-modal-backdrop,
+  .animate-modal-panel,
+  .animate-feedback-pop,
+  .animate-casino-tile-pop,
+  .animate-casino-wave-reveal,
+  .animate-casino-ripple,
+  .animate-casino-boom,
+  .animate-board-shake,
+  .animate-multiplier-pop,
+  .animate-road-hop,
+  .animate-road-shadow,
+  .animate-road-float-badge,
+  .animate-road-traffic-down,
+  .animate-road-traffic-up,
+  .animate-road-car-crash,
+  .animate-road-lane-scroll,
+  .group:hover .df-card-sheen::after {
     animation: none;
   }
   .df-btn {
     transition: none;
+  }
+  .df-btn:hover:not(:disabled),
+  .df-btn:active:not(:disabled) {
+    transform: none;
   }
 }
