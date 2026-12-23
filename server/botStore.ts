@@ -7,9 +7,14 @@ import type {
   CardDropOverride,
   MarketListing,
   PromoCodeRecord,
+  ShopOfferConfig,
   TradeOffer,
 } from '../src/types/gacha.ts';
-import type { BotUserRecord } from '../src/logic/telegramBotEngine.ts';
+import {
+  DEFAULT_SHOP_PURCHASE_LIMIT,
+  normalizeShopPurchaseLimit,
+  type BotUserRecord,
+} from '../src/logic/telegramBotEngine.ts';
 import type { TwentyOneMatchRecord, TwentyOneProfile } from '../src/logic/twentyOneEngine.ts';
 import { INITIAL_RATING } from '../src/logic/twentyOneEngine.ts';
 import type { PackBattleRoom } from '../src/logic/packBattleEngine.ts';
@@ -26,9 +31,15 @@ import {
 export interface WebWalletRecord {
   playerId: string;
   credits: number;
+  starsCurrency?: number;
   ownedCounts: Record<string, number>;
   ownedSerials: Record<string, number[]>;
   updatedAt: number;
+}
+
+export interface ShopPurchaseCounter {
+  epoch: number;
+  count: number;
 }
 
 export interface PersistedBotStore {
@@ -48,6 +59,10 @@ export interface PersistedBotStore {
   webWallets: Record<string, WebWalletRecord>;
   tradeOffers: TradeOffer[];
   cardDropOverrides: Record<string, CardDropOverride>;
+  customShopOffers: ShopOfferConfig[];
+  shopPurchaseLimit: number;
+  shopResetEpoch: number;
+  shopPurchases: Record<string, ShopPurchaseCounter>;
   casinoMines: Record<string, MinesGameRecord>;
   casinoRoad: Record<string, RoadGameRecord>;
   economyOutbox?: EconomyFrame[];
@@ -81,6 +96,10 @@ const DEFAULT_STORE: PersistedBotStore = {
   webWallets: {},
   tradeOffers: [],
   cardDropOverrides: {},
+  customShopOffers: [],
+  shopPurchaseLimit: DEFAULT_SHOP_PURCHASE_LIMIT,
+  shopResetEpoch: 0,
+  shopPurchases: {},
   casinoMines: {},
   casinoRoad: {},
 };
@@ -119,6 +138,10 @@ function createEmptyStore(): PersistedBotStore {
     webWallets: {},
     tradeOffers: [],
     cardDropOverrides: {},
+    customShopOffers: [],
+    shopPurchaseLimit: DEFAULT_SHOP_PURCHASE_LIMIT,
+    shopResetEpoch: 0,
+    shopPurchases: {},
     casinoMines: {},
     casinoRoad: {},
   };
@@ -260,6 +283,57 @@ function normalizeStore(raw: unknown): PersistedBotStore {
     }
   }
 
+  const normalizedCustomShopOffers: ShopOfferConfig[] = [];
+  const seenShopIds = new Set<string>();
+  if (Array.isArray(parsed.customShopOffers)) {
+    for (const rawOffer of parsed.customShopOffers) {
+      if (!rawOffer || typeof rawOffer !== 'object') continue;
+      const candidate = rawOffer as Partial<ShopOfferConfig>;
+      const cid = typeof candidate.cardId === 'string' ? candidate.cardId.trim() : '';
+      if (!cid || seenShopIds.has(cid)) continue;
+      seenShopIds.add(cid);
+      normalizedCustomShopOffers.push({
+        cardId: cid,
+        costStars: Math.max(1, Math.min(100_000, Math.floor(Number(candidate.costStars) || 1))),
+        costCredits: Math.max(
+          100,
+          Math.min(100_000_000, Math.floor(Number(candidate.costCredits) || 100))
+        ),
+        isCustomShopOffer: true,
+        addedAt:
+          typeof candidate.addedAt === 'number' && Number.isFinite(candidate.addedAt)
+            ? candidate.addedAt
+            : undefined,
+      });
+    }
+  }
+
+  const normalizedShopResetEpoch =
+    typeof parsed.shopResetEpoch === 'number' &&
+    Number.isFinite(parsed.shopResetEpoch) &&
+    parsed.shopResetEpoch >= 0
+      ? Math.floor(parsed.shopResetEpoch)
+      : 0;
+
+  const normalizedShopPurchases: Record<string, ShopPurchaseCounter> = {};
+  if (parsed.shopPurchases && typeof parsed.shopPurchases === 'object') {
+    for (const [playerKey, rawCounter] of Object.entries(parsed.shopPurchases)) {
+      if (!rawCounter || typeof rawCounter !== 'object') continue;
+      const cnt = rawCounter as Partial<ShopPurchaseCounter>;
+      const epoch =
+        typeof cnt.epoch === 'number' && Number.isFinite(cnt.epoch) && cnt.epoch >= 0
+          ? Math.floor(cnt.epoch)
+          : 0;
+      const count =
+        typeof cnt.count === 'number' && Number.isFinite(cnt.count) && cnt.count >= 0
+          ? Math.floor(cnt.count)
+          : 0;
+      if (count > 0 || epoch === normalizedShopResetEpoch) {
+        normalizedShopPurchases[playerKey] = { epoch, count };
+      }
+    }
+  }
+
   return {
     users: normalizedUsers,
     customCards: Array.isArray(parsed.customCards) ? parsed.customCards : [],
@@ -293,6 +367,10 @@ function normalizeStore(raw: unknown): PersistedBotStore {
         : {},
     tradeOffers: Array.isArray(parsed.tradeOffers) ? parsed.tradeOffers : [],
     cardDropOverrides: normalizedDropOverrides,
+    customShopOffers: normalizedCustomShopOffers,
+    shopPurchaseLimit: normalizeShopPurchaseLimit(parsed.shopPurchaseLimit),
+    shopResetEpoch: normalizedShopResetEpoch,
+    shopPurchases: normalizedShopPurchases,
     casinoMines:
       parsed.casinoMines && typeof parsed.casinoMines === 'object'
         ? parsed.casinoMines

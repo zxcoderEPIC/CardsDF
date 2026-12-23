@@ -28,6 +28,14 @@ export interface CardDropOverride {
   dropWeightOverride?: number | null;
 }
 
+export interface ShopOfferConfig {
+  cardId: string;
+  costStars: number;
+  costCredits: number;
+  isCustomShopOffer?: boolean;
+  addedAt?: number;
+}
+
 export interface PullOutcomeItem {
   card: CardDefinition;
   isNew: boolean;

@@ -26,6 +26,9 @@ import {
   PULL5_COOLDOWN_MS,
   PULL25_COOLDOWN_MS,
   FARM_COOLDOWN_MS,
+  DEFAULT_SHOP_PURCHASE_LIMIT,
+  MAX_SHOP_PURCHASE_LIMIT,
+  MIN_SHOP_PURCHASE_LIMIT,
   SHOP_EPIK_CARD_ID,
   SHOP_OFFERS,
   accrueBotUserIncome,
@@ -34,13 +37,17 @@ import {
   createNewBotUser,
   getGroupWelcomeText,
   getPendingFarmPreview,
+  getUserShopPurchasesUsed,
+  normalizeShopPurchaseLimit,
   processBotMarketCancel,
   processBotMarketPurchase,
   processBotShopPurchase,
   processBotTextMessage,
   processDailyClaim,
+  resolveShopOffers,
   sanitizeUserResetEpoch,
   type BotUserRecord,
+  type ShopOfferDefinition,
   type TelegramIdentity,
 } from './src/logic/telegramBotEngine.ts';
 import {
@@ -103,6 +110,7 @@ import type {
   MarketListing,
   PromoCodeRecord,
   PromoRewardType,
+  ShopOfferConfig,
   StarRarity,
   TradeOffer,
 } from './src/types/gacha.ts';
@@ -1170,13 +1178,50 @@ function grantCardToBotUser(
   return { ok: true, user: updated, card, serialNumber };
 }
 
+function getEffectiveShopOffers(
+  store: Pick<PersistedBotStore, 'customShopOffers' | 'customCards' | 'cardDropOverrides'>,
+  catalogCards?: CardDefinition[]
+): ShopOfferDefinition[] {
+  const cards = catalogCards ?? getCatalogCards(store);
+  const byId = new Set(cards.map((c) => c.id));
+  return resolveShopOffers(store.customShopOffers).filter((offer) => byId.has(offer.cardId));
+}
+
+function getStoreShopPurchaseLimit(store: Pick<PersistedBotStore, 'shopPurchaseLimit'>): number {
+  return normalizeShopPurchaseLimit(store.shopPurchaseLimit);
+}
+
+function getStoreShopResetEpoch(store: Pick<PersistedBotStore, 'shopResetEpoch'>): number {
+  return typeof store.shopResetEpoch === 'number' &&
+    Number.isFinite(store.shopResetEpoch) &&
+    store.shopResetEpoch >= 0
+    ? Math.floor(store.shopResetEpoch)
+    : 0;
+}
+
+function getPlayerShopPurchasesUsed(
+  store: Pick<PersistedBotStore, 'shopResetEpoch' | 'shopPurchases' | 'users'>,
+  playerKey: string | null | undefined,
+  userRecord?: BotUserRecord
+): number {
+  const epoch = getStoreShopResetEpoch(store);
+  const record = playerKey ? store.shopPurchases?.[playerKey] : undefined;
+  const fromShopMap =
+    record && record.epoch === epoch && typeof record.count === 'number'
+      ? Math.max(0, Math.floor(record.count))
+      : 0;
+  const fromUser = userRecord ? getUserShopPurchasesUsed(userRecord, epoch) : 0;
+  return Math.max(fromShopMap, fromUser);
+}
+
 function getShopSelectedCard(
   allCards: CardDefinition[],
+  shopOffers: ShopOfferDefinition[],
   selectedCardId?: string
 ): CardDefinition | undefined {
-  const offers = SHOP_OFFERS.map((o) => allCards.find((c) => c.id === o.cardId)).filter(
-    (c): c is CardDefinition => Boolean(c)
-  );
+  const offers = shopOffers
+    .map((o) => allCards.find((c) => c.id === o.cardId))
+    .filter((c): c is CardDefinition => Boolean(c));
   if (offers.length === 0) {
     return (
       allCards.find((c) => c.id === SHOP_EPIK_CARD_ID) ??
@@ -1192,9 +1237,23 @@ async function sendShopScreen(
   user: BotUserRecord,
   allCards: CardDefinition[],
   selectedCardId?: string,
-  opts?: { preferEdit?: boolean; editMessageId?: number; replyToMessageId?: number }
+  opts?: {
+    preferEdit?: boolean;
+    editMessageId?: number;
+    replyToMessageId?: number;
+    store?: PersistedBotStore;
+  }
 ): Promise<void> {
-  const selectedCard = getShopSelectedCard(allCards, selectedCardId);
+  const shopStore = opts?.store ?? (await readStore());
+  const shopOffers = getEffectiveShopOffers(shopStore, allCards);
+  const shopPurchaseLimit = getStoreShopPurchaseLimit(shopStore);
+  const shopResetEpoch = getStoreShopResetEpoch(shopStore);
+  const shopPurchasesUsed = getPlayerShopPurchasesUsed(
+    shopStore,
+    `tg:${user.telegramId}`,
+    user
+  );
+  const selectedCard = getShopSelectedCard(allCards, shopOffers, selectedCardId);
   const photo = selectedCard ? await prepareCardPhotoForRich(selectedCard, true) : {};
   await sendRichOrFallback(
     token,
@@ -1205,6 +1264,10 @@ async function sendShopScreen(
       allCards,
       selectedCardId: selectedCard?.id,
       photoMedia: photo.media,
+      shopOffers,
+      shopPurchaseLimit,
+      shopResetEpoch,
+      shopPurchasesUsed,
     }),
     {
       editMessageId: opts?.preferEdit ? opts.editMessageId : undefined,
@@ -2532,6 +2595,7 @@ async function processIncomingTelegramMessage(msg: TelegramApiMessage, token: st
       const allCards = getCatalogCards(snapshot);
       await sendShopScreen(token, chatId, user, allCards, undefined, {
         replyToMessageId: isGroup ? msg.message_id : undefined,
+        store: snapshot,
       });
       return;
     }
@@ -3355,16 +3419,34 @@ async function processIncomingCallbackQuery(
       const snapshot = await readStore();
       const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
       const allCards = getCatalogCards(snapshot);
+      const shopOffers = getEffectiveShopOffers(snapshot, allCards);
+      const shopPurchaseLimit = getStoreShopPurchaseLimit(snapshot);
+      const shopResetEpoch = getStoreShopResetEpoch(snapshot);
+      const shopPurchasesUsed = getPlayerShopPurchasesUsed(
+        snapshot,
+        `tg:${identity.telegramId}`,
+        user
+      );
       if (!chatId) {
-        const selected = getShopSelectedCard(allCards);
+        const selected = getShopSelectedCard(allCards, shopOffers);
         await render(
-          buildShopRich({ user, epikCard: selected, allCards, selectedCardId: selected?.id }),
+          buildShopRich({
+            user,
+            epikCard: selected,
+            allCards,
+            selectedCardId: selected?.id,
+            shopOffers,
+            shopPurchaseLimit,
+            shopResetEpoch,
+            shopPurchasesUsed,
+          }),
           { preferEdit: true }
         );
         return;
       }
       await sendShopScreen(token, chatId, user, allCards, undefined, {
         preferEdit: false,
+        store: snapshot,
       });
       return;
     }
@@ -3374,11 +3456,28 @@ async function processIncomingCallbackQuery(
       const snapshot = await readStore();
       const user = hydrateUserWithTwentyOne(snapshot, identity.telegramId, identity);
       const allCards = getCatalogCards(snapshot);
-      const selected = getShopSelectedCard(allCards, cardId);
+      const shopOffers = getEffectiveShopOffers(snapshot, allCards);
+      const shopPurchaseLimit = getStoreShopPurchaseLimit(snapshot);
+      const shopResetEpoch = getStoreShopResetEpoch(snapshot);
+      const shopPurchasesUsed = getPlayerShopPurchasesUsed(
+        snapshot,
+        `tg:${identity.telegramId}`,
+        user
+      );
+      const selected = getShopSelectedCard(allCards, shopOffers, cardId);
       await ack(selected ? `Выбрано: ${selected.name}` : undefined);
       if (!chatId) {
         await render(
-          buildShopRich({ user, epikCard: selected, allCards, selectedCardId: selected?.id }),
+          buildShopRich({
+            user,
+            epikCard: selected,
+            allCards,
+            selectedCardId: selected?.id,
+            shopOffers,
+            shopPurchaseLimit,
+            shopResetEpoch,
+            shopPurchasesUsed,
+          }),
           { preferEdit: true }
         );
         return;
@@ -3386,6 +3485,7 @@ async function processIncomingCallbackQuery(
       await sendShopScreen(token, chatId, user, allCards, cardId, {
         preferEdit: true,
         editMessageId: typeof messageId === 'number' ? messageId : undefined,
+        store: snapshot,
       });
       return;
     }
@@ -3670,18 +3770,54 @@ async function processIncomingCallbackQuery(
           ? hydrateUserWithTwentyOne(store, identity.telegramId, identity)
           : undefined;
         const allCards = getCatalogCards(store);
+        const shopOffers = getEffectiveShopOffers(store, allCards);
+        const shopPurchaseLimit = getStoreShopPurchaseLimit(store);
+        const shopResetEpoch = getStoreShopResetEpoch(store);
+        const usedFromStore = getPlayerShopPurchasesUsed(
+          store,
+          `tg:${identity.telegramId}`,
+          existing
+        );
+        const preparedUser = existing
+          ? {
+              ...existing,
+              shopPurchasesCount: usedFromStore,
+              shopResetEpoch,
+            }
+          : undefined;
         const outcome = processBotShopPurchase({
-          existingUser: existing,
+          existingUser: preparedUser,
           identity,
           currency,
           cardId,
           allCards,
           resetEpoch: store.resetEpoch,
+          shopOffers,
+          shopPurchaseLimit,
+          shopResetEpoch,
+          limitedMinted: store.limitedMinted,
         });
         store.users[identity.telegramId] = outcome.user;
+        if (outcome.ok) {
+          if (!store.shopPurchases) store.shopPurchases = {};
+          store.shopPurchases[`tg:${identity.telegramId}`] = {
+            epoch: shopResetEpoch,
+            count: outcome.shopPurchasesUsed,
+          };
+          if (typeof outcome.serialNumber === 'number' && outcome.card) {
+            store.limitedMinted[outcome.card.id] = outcome.serialNumber;
+          }
+        }
         return outcome;
       });
-      await ack(purchase.ok ? 'Покупка успешна!' : 'Недостаточно средств', !purchase.ok);
+      await ack(
+        purchase.ok
+          ? 'Покупка успешна!'
+          : purchase.shopPurchasesUsed >= purchase.shopPurchaseLimit
+          ? 'Лимит покупок исчерпан!'
+          : 'Не удалось купить',
+        !purchase.ok
+      );
       await render(
         buildNoticeRich({
           title: purchase.ok ? '🛍 Покупка успешна!' : '⚠️ Не удалось купить',
@@ -4318,6 +4454,13 @@ async function createServer() {
       const existing = hydrateUserWithTwentyOne(store, auth.tgUser.id, tgIdentity);
       const incomePerSecond = calculateTotalIncomePerSecond(allCards, existing.ownedCounts);
       const displayName = existing.username ? `@${existing.username}` : existing.firstName;
+      const shopPurchaseLimit = getStoreShopPurchaseLimit(store);
+      const shopResetEpoch = getStoreShopResetEpoch(store);
+      const shopPurchasesUsed = getPlayerShopPurchasesUsed(
+        store,
+        `tg:${auth.tgUser.id}`,
+        existing
+      );
       res.json({
         isAdmin: auth.isAdmin,
         adminReason: auth.adminReason,
@@ -4325,6 +4468,9 @@ async function createServer() {
         playerId: `tg:${auth.tgUser.id}`,
         displayName,
         resetEpoch: store.resetEpoch ?? 0,
+        shopPurchaseLimit,
+        shopResetEpoch,
+        shopPurchasesUsed,
         tgUser: {
           telegramId: auth.tgUser.id,
           username: auth.tgUser.username,
@@ -4342,6 +4488,10 @@ async function createServer() {
       return;
     }
 
+    const reqPlayerId =
+      typeof req.query.playerId === 'string' && /^web:[a-zA-Z0-9_-]{6,40}$/.test(req.query.playerId.trim())
+        ? req.query.playerId.trim()
+        : null;
     res.json({
       isAdmin: auth.isAdmin,
       adminReason: auth.adminReason,
@@ -4349,6 +4499,9 @@ async function createServer() {
       playerId: null,
       displayName: null,
       resetEpoch: store.resetEpoch ?? 0,
+      shopPurchaseLimit: getStoreShopPurchaseLimit(store),
+      shopResetEpoch: getStoreShopResetEpoch(store),
+      shopPurchasesUsed: reqPlayerId ? getPlayerShopPurchasesUsed(store, reqPlayerId) : 0,
     });
   });
 
@@ -4596,13 +4749,36 @@ async function createServer() {
     res.json(result);
   });
 
-  // Shared custom cards & drop overrides API (syncs browser with server/Telegram bot)
-  app.get('/api/cards', async (_req, res) => {
+  // Shared custom cards, drop overrides & shop catalog/limit API (syncs browser with server/Telegram bot)
+  app.get('/api/cards', async (req, res) => {
     const store = await readStore();
+    const allCards = getCatalogCards(store);
+    const shopOffers = getEffectiveShopOffers(store, allCards);
+    const shopPurchaseLimit = getStoreShopPurchaseLimit(store);
+    const shopResetEpoch = getStoreShopResetEpoch(store);
+
+    const rawInitData = String(req.headers['x-telegram-init-data'] || '').trim();
+    const tgUser = rawInitData ? verifyTelegramInitData(rawInitData, getBotToken()) : null;
+    const reqPlayerId =
+      typeof req.query.playerId === 'string' && /^web:[a-zA-Z0-9_-]{6,40}$/.test(req.query.playerId.trim())
+        ? req.query.playerId.trim()
+        : null;
+    const playerKey = tgUser ? `tg:${tgUser.id}` : reqPlayerId;
+    const tgRecord = tgUser ? store.users[tgUser.id] : undefined;
+    const shopPurchasesUsed = playerKey
+      ? getPlayerShopPurchasesUsed(store, playerKey, tgRecord)
+      : 0;
+
     res.json({
       customCards: store.customCards,
       cardDropOverrides: store.cardDropOverrides ?? {},
       resetEpoch: store.resetEpoch ?? 0,
+      shopOffers,
+      customShopOffers: store.customShopOffers ?? [],
+      shopPurchaseLimit,
+      shopResetEpoch,
+      shopPurchasesUsed,
+      limitedMinted: store.limitedMinted ?? {},
     });
   });
 
@@ -5582,59 +5758,243 @@ async function createServer() {
     res.json(payload);
   });
 
-  // Web & Mini App Shop endpoint
+  // Web & Mini App Shop endpoint (supports both Telegram users and Web players)
   app.post('/api/shop/buy', async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const cardId = typeof body.cardId === 'string' ? body.cardId.trim() : SHOP_EPIK_CARD_ID;
     const currency: 'stars' | 'credits' = body.currency === 'stars' ? 'stars' : 'credits';
+    const rawPlayerId = typeof body.playerId === 'string' ? body.playerId.trim() : '';
+    const rawPlayerName =
+      typeof body.playerName === 'string' && body.playerName.trim()
+        ? body.playerName.trim().slice(0, 24)
+        : 'Игрок';
+    const rawClientCredits = Number(body.clientCredits);
+    const rawClientStars = Number(body.clientStars);
     const rawInitData = String(req.headers['x-telegram-init-data'] || '').trim();
     const tgUser = rawInitData ? verifyTelegramInitData(rawInitData, getBotToken()) : null;
 
-    if (!tgUser) {
-      res.status(400).json({
-        error: 'Покупка через сервер доступна для авторизованных Telegram-игроков.',
-        webGuestOnly: true,
+    if (tgUser) {
+      const identity: TelegramIdentity = {
+        telegramId: tgUser.id,
+        username: tgUser.username,
+        firstName: tgUser.firstName,
+        lastName: tgUser.lastName,
+      };
+      const outcome = await mutateStore((store) => {
+        const existing = store.users[identity.telegramId]
+          ? hydrateUserWithTwentyOne(store, identity.telegramId, identity)
+          : undefined;
+        const allCards = getCatalogCards(store);
+        const shopOffers = getEffectiveShopOffers(store, allCards);
+        const shopPurchaseLimit = getStoreShopPurchaseLimit(store);
+        const shopResetEpoch = getStoreShopResetEpoch(store);
+        const usedFromStore = getPlayerShopPurchasesUsed(
+          store,
+          `tg:${identity.telegramId}`,
+          existing
+        );
+        const preparedUser = existing
+          ? {
+              ...existing,
+              shopPurchasesCount: usedFromStore,
+              shopResetEpoch,
+            }
+          : undefined;
+        const result = processBotShopPurchase({
+          existingUser: preparedUser,
+          identity,
+          currency,
+          cardId,
+          allCards,
+          resetEpoch: store.resetEpoch,
+          shopOffers,
+          shopPurchaseLimit,
+          shopResetEpoch,
+          limitedMinted: store.limitedMinted,
+        });
+        if (result.ok) {
+          store.users[identity.telegramId] = result.user;
+          if (!store.shopPurchases) store.shopPurchases = {};
+          store.shopPurchases[`tg:${identity.telegramId}`] = {
+            epoch: shopResetEpoch,
+            count: result.shopPurchasesUsed,
+          };
+          if (typeof result.serialNumber === 'number' && result.card) {
+            store.limitedMinted[result.card.id] = result.serialNumber;
+          }
+        }
+        return {
+          ...result,
+          limitedMinted: { ...store.limitedMinted },
+        };
+      });
+
+      if (!outcome.ok) {
+        res.status(400).json({
+          error: outcome.text,
+          shopPurchasesUsed: outcome.shopPurchasesUsed,
+          shopPurchaseLimit: outcome.shopPurchaseLimit,
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        message: outcome.text,
+        card: outcome.card,
+        serialNumber: outcome.serialNumber,
+        credits: outcome.user.credits,
+        starsCurrency: outcome.user.starsCurrency ?? 0,
+        ownedCounts: outcome.user.ownedCounts,
+        ownedSerials: outcome.user.ownedSerials ?? {},
+        shopPurchasesUsed: outcome.shopPurchasesUsed,
+        shopPurchaseLimit: outcome.shopPurchaseLimit,
+        limitedMinted: outcome.limitedMinted,
       });
       return;
     }
 
-    const identity: TelegramIdentity = {
-      telegramId: tgUser.id,
-      username: tgUser.username,
-      firstName: tgUser.firstName,
-      lastName: tgUser.lastName,
-    };
-    const outcome = await mutateStore((store) => {
-      const existing = store.users[identity.telegramId]
-        ? hydrateUserWithTwentyOne(store, identity.telegramId, identity)
-        : undefined;
-      const allCards = getCatalogCards(store);
-      const result = processBotShopPurchase({
-        existingUser: existing,
-        identity,
-        currency,
-        cardId,
-        allCards,
-        resetEpoch: store.resetEpoch,
+    if (!/^web:[a-zA-Z0-9_-]{6,40}$/.test(rawPlayerId)) {
+      res.status(400).json({
+        error: 'Некорректный ID веб-игрока.',
       });
-      if (result.ok) {
-        store.users[identity.telegramId] = result.user;
+      return;
+    }
+
+    const webOutcome = await mutateStore((store) => {
+      const now = Date.now();
+      const allCards = getCatalogCards(store);
+      const shopOffers = getEffectiveShopOffers(store, allCards);
+      const shopPurchaseLimit = getStoreShopPurchaseLimit(store);
+      const shopResetEpoch = getStoreShopResetEpoch(store);
+      const usedBefore = getPlayerShopPurchasesUsed(store, rawPlayerId);
+
+      const offer = shopOffers.find((o) => o.cardId === cardId);
+      if (!offer) {
+        return {
+          ok: false as const,
+          status: 404,
+          error: 'Эта карта сейчас не продаётся в магазине.',
+          shopPurchasesUsed: usedBefore,
+          shopPurchaseLimit,
+        };
       }
-      return result;
+      const targetCard = allCards.find((c) => c.id === offer.cardId);
+      if (!targetCard) {
+        return {
+          ok: false as const,
+          status: 404,
+          error: 'Товар временно недоступен.',
+          shopPurchasesUsed: usedBefore,
+          shopPurchaseLimit,
+        };
+      }
+      if (usedBefore >= shopPurchaseLimit) {
+        return {
+          ok: false as const,
+          status: 400,
+          error: `Достигнут лимит покупок в магазине (${usedBefore}/${shopPurchaseLimit}). Дождитесь обновления лимита в админ-панели.`,
+          shopPurchasesUsed: usedBefore,
+          shopPurchaseLimit,
+        };
+      }
+      if (isCardSoldOut(targetCard, store.limitedMinted)) {
+        return {
+          ok: false as const,
+          status: 400,
+          error: `Тираж карты «${targetCard.name}» полностью исчерпан.`,
+          shopPurchasesUsed: usedBefore,
+          shopPurchaseLimit,
+        };
+      }
+
+      const wallet = ensureWebWallet(store, rawPlayerId, rawPlayerName, now);
+      const safeClientCredits =
+        Number.isFinite(rawClientCredits) && rawClientCredits >= 0
+          ? Math.min(100_000_000, Math.floor(rawClientCredits))
+          : 0;
+      const safeClientStars =
+        Number.isFinite(rawClientStars) && rawClientStars >= 0
+          ? Math.min(1_000_000, Math.floor(rawClientStars))
+          : 0;
+
+      if (currency === 'stars') {
+        const availableStars = Math.max(wallet.starsCurrency ?? 0, safeClientStars);
+        if (availableStars < offer.costStars) {
+          return {
+            ok: false as const,
+            status: 400,
+            error: `Недостаточно звёзд. Нужно ${offer.costStars} зв., у вас ${availableStars} зв.`,
+            shopPurchasesUsed: usedBefore,
+            shopPurchaseLimit,
+          };
+        }
+        wallet.starsCurrency = Math.max(0, availableStars - offer.costStars);
+      } else {
+        const availableCredits = Math.max(wallet.credits, safeClientCredits);
+        if (availableCredits < offer.costCredits) {
+          return {
+            ok: false as const,
+            status: 400,
+            error: `Недостаточно кредитов. Нужно ${offer.costCredits.toLocaleString('ru-RU')} кр., у вас ${availableCredits.toLocaleString('ru-RU')} кр.`,
+            shopPurchasesUsed: usedBefore,
+            shopPurchaseLimit,
+          };
+        }
+        wallet.credits = Math.max(0, availableCredits - offer.costCredits);
+      }
+
+      wallet.ownedCounts[targetCard.id] = (wallet.ownedCounts[targetCard.id] ?? 0) + 1;
+      let serialNumber: number | undefined;
+      if (targetCard.isNft || typeof targetCard.maxSupply === 'number') {
+        serialNumber = Math.max(0, Math.floor(store.limitedMinted[targetCard.id] ?? 0)) + 1;
+        store.limitedMinted[targetCard.id] = serialNumber;
+        wallet.ownedSerials = addSerial(wallet.ownedSerials, targetCard.id, serialNumber);
+      }
+      wallet.updatedAt = now;
+
+      const usedAfter = usedBefore + 1;
+      if (!store.shopPurchases) store.shopPurchases = {};
+      store.shopPurchases[rawPlayerId] = {
+        epoch: shopResetEpoch,
+        count: usedAfter,
+      };
+
+      return {
+        ok: true as const,
+        card: targetCard,
+        serialNumber,
+        credits: wallet.credits,
+        starsCurrency: wallet.starsCurrency ?? 0,
+        ownedCounts: { ...wallet.ownedCounts },
+        ownedSerials: { ...wallet.ownedSerials },
+        shopPurchasesUsed: usedAfter,
+        shopPurchaseLimit,
+        limitedMinted: { ...store.limitedMinted },
+      };
     });
 
-    if (!outcome.ok) {
-      res.status(400).json({ error: outcome.text });
+    if (!webOutcome.ok) {
+      res.status(webOutcome.status).json({
+        error: webOutcome.error,
+        shopPurchasesUsed: webOutcome.shopPurchasesUsed,
+        shopPurchaseLimit: webOutcome.shopPurchaseLimit,
+      });
       return;
     }
 
     res.json({
       ok: true,
-      message: outcome.text,
-      card: outcome.card,
-      credits: outcome.user.credits,
-      starsCurrency: outcome.user.starsCurrency ?? 0,
-      ownedCounts: outcome.user.ownedCounts,
+      card: webOutcome.card,
+      serialNumber: webOutcome.serialNumber,
+      credits: webOutcome.credits,
+      starsCurrency: webOutcome.starsCurrency,
+      ownedCounts: webOutcome.ownedCounts,
+      ownedSerials: webOutcome.ownedSerials,
+      shopPurchasesUsed: webOutcome.shopPurchasesUsed,
+      shopPurchaseLimit: webOutcome.shopPurchaseLimit,
+      limitedMinted: webOutcome.limitedMinted,
+      message: `Куплено: ${webOutcome.card.name}! Покупок в магазине: ${webOutcome.shopPurchasesUsed}/${webOutcome.shopPurchaseLimit}.`,
     });
   });
 
@@ -6669,6 +7029,16 @@ async function createServer() {
       lastPollAt: botRuntime.lastPollAt ?? store.lastPollAt,
     };
 
+    const shopOffers = getEffectiveShopOffers(store, allCards);
+    const shopPurchaseLimit = getStoreShopPurchaseLimit(store);
+    const shopResetEpoch = getStoreShopResetEpoch(store);
+    let shopPurchasesInEpoch = 0;
+    for (const counter of Object.values(store.shopPurchases ?? {})) {
+      if (counter && counter.epoch === shopResetEpoch && counter.count > 0) {
+        shopPurchasesInEpoch += counter.count;
+      }
+    }
+
     res.json({
       bot: {
         configured: Boolean(getBotToken()),
@@ -6682,6 +7052,11 @@ async function createServer() {
       cardDropOverrides: store.cardDropOverrides ?? {},
       limitedMinted: store.limitedMinted ?? {},
       promoCodes: [...store.promoCodes].sort((a, b) => b.createdAt - a.createdAt),
+      shopOffers,
+      customShopOffers: store.customShopOffers ?? [],
+      shopPurchaseLimit,
+      shopResetEpoch,
+      shopPurchasesInEpoch,
     });
   });
 
@@ -6969,6 +7344,179 @@ async function createServer() {
     res.json({ ok: true, card: outcome.card, cardDropOverrides: outcome.cardDropOverrides });
   });
 
+  // Admin Action: configure shop purchase limit (up to 10) and/or reset purchase counters for all players
+  app.post('/api/admin/shop/limit', async (req, res) => {
+    const { auth } = await isAdminRequest(req);
+    if (!auth.isAdmin) {
+      res.status(403).json({ error: 'Доступ запрещён.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const wantsReset = body.resetPurchases === true;
+    const hasLimit = 'limit' in body && body.limit !== undefined && body.limit !== null;
+    let parsedLimit: number | undefined;
+    if (hasLimit) {
+      parsedLimit = Number(body.limit);
+      if (
+        !Number.isInteger(parsedLimit) ||
+        parsedLimit < MIN_SHOP_PURCHASE_LIMIT ||
+        parsedLimit > MAX_SHOP_PURCHASE_LIMIT
+      ) {
+        res.status(400).json({
+          error: `Лимит покупок в магазине должен быть целым числом от ${MIN_SHOP_PURCHASE_LIMIT} до ${MAX_SHOP_PURCHASE_LIMIT}.`,
+        });
+        return;
+      }
+    }
+
+    if (!wantsReset && parsedLimit === undefined) {
+      res.status(400).json({ error: 'Укажите новый лимит (1–10) или выберите обновление лимита.' });
+      return;
+    }
+
+    const result = await mutateStore((store) => {
+      if (parsedLimit !== undefined) {
+        store.shopPurchaseLimit = normalizeShopPurchaseLimit(parsedLimit);
+      }
+      if (wantsReset) {
+        const nextEpoch = getStoreShopResetEpoch(store) + 1;
+        store.shopResetEpoch = nextEpoch;
+        store.shopPurchases = {};
+        for (const user of Object.values(store.users)) {
+          if (user) {
+            user.shopPurchasesCount = 0;
+            user.shopResetEpoch = nextEpoch;
+          }
+        }
+      }
+      const shopResetEpoch = getStoreShopResetEpoch(store);
+      let shopPurchasesInEpoch = 0;
+      for (const counter of Object.values(store.shopPurchases ?? {})) {
+        if (counter && counter.epoch === shopResetEpoch) {
+          shopPurchasesInEpoch += counter.count;
+        }
+      }
+      return {
+        shopPurchaseLimit: getStoreShopPurchaseLimit(store),
+        shopResetEpoch,
+        shopPurchasesInEpoch,
+      };
+    });
+
+    res.json({ ok: true, ...result });
+  });
+
+  // Admin Action: add or update a card offer in the shop
+  app.post('/api/admin/shop/offers', async (req, res) => {
+    const { auth } = await isAdminRequest(req);
+    if (!auth.isAdmin) {
+      res.status(403).json({ error: 'Доступ запрещён.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const cardId = typeof body.cardId === 'string' ? body.cardId.trim() : '';
+    const costStars = Number(body.costStars);
+    const costCredits = Number(body.costCredits);
+
+    if (!cardId || !/^[a-zA-Z0-9_-]{2,64}$/.test(cardId)) {
+      res.status(400).json({ error: 'Некорректный ID карточки.' });
+      return;
+    }
+    if (!Number.isInteger(costStars) || costStars < 1 || costStars > 100_000) {
+      res.status(400).json({ error: 'Цена в звёздах должна быть целым числом от 1 до 100 000.' });
+      return;
+    }
+    if (!Number.isInteger(costCredits) || costCredits < 100 || costCredits > 100_000_000) {
+      res.status(400).json({
+        error: 'Цена в кредитах должна быть целым числом от 100 до 100 000 000.',
+      });
+      return;
+    }
+
+    const outcome = await mutateStore((store) => {
+      const allCards = getCatalogCards(store);
+      const card = allCards.find((c) => c.id === cardId);
+      if (!card) {
+        return { ok: false as const, status: 404, error: 'Карточка не найдена в каталоге.' };
+      }
+
+      const nextCustom = [...(store.customShopOffers ?? [])];
+      const existingIdx = nextCustom.findIndex((o) => o.cardId === cardId);
+      const entry: ShopOfferConfig = {
+        cardId,
+        costStars,
+        costCredits,
+        isCustomShopOffer: !SHOP_OFFERS.some((b) => b.cardId === cardId),
+        addedAt: existingIdx >= 0 ? nextCustom[existingIdx].addedAt : Date.now(),
+      };
+      if (existingIdx >= 0) {
+        nextCustom[existingIdx] = entry;
+      } else {
+        nextCustom.push(entry);
+      }
+      store.customShopOffers = nextCustom;
+      return {
+        ok: true as const,
+        card,
+        shopOffers: getEffectiveShopOffers(store, allCards),
+        customShopOffers: nextCustom,
+      };
+    });
+
+    if (!outcome.ok) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      card: outcome.card,
+      shopOffers: outcome.shopOffers,
+      customShopOffers: outcome.customShopOffers,
+    });
+  });
+
+  // Admin Action: remove a custom-added card (or price override) from the shop
+  app.delete('/api/admin/shop/offers/:cardId', async (req, res) => {
+    const { auth } = await isAdminRequest(req);
+    if (!auth.isAdmin) {
+      res.status(403).json({ error: 'Доступ запрещён.' });
+      return;
+    }
+
+    const cardId = String(req.params.cardId || '').trim();
+    const outcome = await mutateStore((store) => {
+      const current = store.customShopOffers ?? [];
+      if (!current.some((o) => o.cardId === cardId)) {
+        return {
+          ok: false as const,
+          status: 400,
+          error: 'Можно удалить только карту или цену, добавленную через админ-панель.',
+        };
+      }
+      store.customShopOffers = current.filter((o) => o.cardId !== cardId);
+      const allCards = getCatalogCards(store);
+      return {
+        ok: true as const,
+        shopOffers: getEffectiveShopOffers(store, allCards),
+        customShopOffers: store.customShopOffers,
+      };
+    });
+
+    if (!outcome.ok) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      shopOffers: outcome.shopOffers,
+      customShopOffers: outcome.customShopOffers,
+    });
+  });
+
   // Admin Action: full progress wipe (preserves lastUpdateId so old Telegram updates never replay)
   app.post('/api/admin/reset', async (req, res) => {
     const { auth } = await isAdminRequest(req);
@@ -6982,6 +7530,10 @@ async function createServer() {
       store.users = {};
       store.customCards = [];
       store.cardDropOverrides = {};
+      store.customShopOffers = [];
+      store.shopPurchaseLimit = DEFAULT_SHOP_PURCHASE_LIMIT;
+      store.shopResetEpoch = 0;
+      store.shopPurchases = {};
       store.limitedMinted = {};
       store.marketListings = [];
       store.tradeOffers = [];

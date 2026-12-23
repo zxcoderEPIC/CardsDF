@@ -12,6 +12,7 @@ import {
   RotateCcw,
   Search,
   ShieldCheck,
+  ShoppingBag,
   Shuffle,
   SlidersHorizontal,
   Star,
@@ -24,8 +25,15 @@ import type {
   CardDropOverride,
   PromoCodeRecord,
   PromoRewardType,
+  ShopOfferConfig,
 } from '../types/gacha';
-import type { BotUserRecord } from '../logic/telegramBotEngine';
+import {
+  DEFAULT_SHOP_PURCHASE_LIMIT,
+  MAX_SHOP_PURCHASE_LIMIT,
+  MIN_SHOP_PURCHASE_LIMIT,
+  SHOP_OFFERS,
+  type BotUserRecord,
+} from '../logic/telegramBotEngine';
 import { RARITY_WEIGHTS } from '../logic/gachaEngine';
 import { formatSerialBadge } from '../logic/marketEngine';
 import { formatPromoReward } from '../logic/promoEngine';
@@ -57,6 +65,11 @@ interface AdminOverviewResponse {
   cardDropOverrides?: Record<string, CardDropOverride>;
   limitedMinted?: Record<string, number>;
   promoCodes?: PromoCodeRecord[];
+  shopOffers?: ShopOfferConfig[];
+  customShopOffers?: ShopOfferConfig[];
+  shopPurchaseLimit?: number;
+  shopResetEpoch?: number;
+  shopPurchasesInEpoch?: number;
 }
 
 interface AdminPanelProps {
@@ -65,6 +78,7 @@ interface AdminPanelProps {
   localStars: number;
   onGrantLocalCurrency: (currency: 'credits' | 'stars', amount: number) => void;
   onCardGranted?: () => void;
+  onShopUpdated?: () => void;
   onCatalogUpdated?: (nextOverrides?: Record<string, CardDropOverride>) => void;
   onFullResetComplete?: (resetEpoch: number) => void;
 }
@@ -114,6 +128,7 @@ export function AdminPanel({
   localStars,
   onGrantLocalCurrency,
   onCardGranted,
+  onShopUpdated,
   onCatalogUpdated,
   onFullResetComplete,
 }: AdminPanelProps) {
@@ -172,6 +187,18 @@ export function AdminPanel({
   >({});
   const [savingCardDropId, setSavingCardDropId] = useState<string | null>(null);
   const [cardDropFeedback, setCardDropFeedback] = useState<{
+    type: 'ok' | 'err';
+    text: string;
+  } | null>(null);
+
+  // Shop limit & catalog management state
+  const [shopLimitInput, setShopLimitInput] = useState<string>(String(DEFAULT_SHOP_PURCHASE_LIMIT));
+  const [shopLimitBusy, setShopLimitBusy] = useState(false);
+  const [shopAddCardId, setShopAddCardId] = useState<string>('');
+  const [shopAddStars, setShopAddStars] = useState<string>('15');
+  const [shopAddCredits, setShopAddCredits] = useState<string>('50000');
+  const [shopOfferBusy, setShopOfferBusy] = useState(false);
+  const [shopAdminFeedback, setShopAdminFeedback] = useState<{
     type: 'ok' | 'err';
     text: string;
   } | null>(null);
@@ -364,7 +391,12 @@ export function AdminPanel({
       const preferredNft = sortedCards.find((c) => c.isNft);
       setGrantCardId((preferredNft ?? sortedCards[0]).id);
     }
-  }, [promoCardId, grantCardId, sortedCards]);
+    if (!shopAddCardId && sortedCards.length > 0) {
+      const activeIds = new Set((overview?.shopOffers ?? SHOP_OFFERS).map((o) => o.cardId));
+      const nextCandidate = sortedCards.find((c) => !activeIds.has(c.id)) ?? sortedCards[0];
+      setShopAddCardId(nextCandidate.id);
+    }
+  }, [promoCardId, grantCardId, shopAddCardId, sortedCards, overview?.shopOffers]);
 
   const cardById = useMemo(() => {
     const map = new Map<string, CardDefinition>();
@@ -389,6 +421,9 @@ export function AdminPanel({
       }
       const data = (await res.json()) as AdminOverviewResponse;
       setOverview(data);
+      if (typeof data.shopPurchaseLimit === 'number') {
+        setShopLimitInput(String(data.shopPurchaseLimit));
+      }
       if (data.users.length > 0) {
         setGrantTargetUserId((prev) =>
           prev && data.users.some((u) => u.telegramId === prev)
@@ -402,6 +437,147 @@ export function AdminPanel({
       setLoadingOverview(false);
     }
   }, []);
+
+  const handleUpdateShopLimit = async (resetPurchases: boolean) => {
+    const parsedLimit = Number(shopLimitInput.trim());
+    if (
+      !Number.isInteger(parsedLimit) ||
+      parsedLimit < MIN_SHOP_PURCHASE_LIMIT ||
+      parsedLimit > MAX_SHOP_PURCHASE_LIMIT
+    ) {
+      setShopAdminFeedback({
+        type: 'err',
+        text: `Лимит покупок в магазине должен быть от ${MIN_SHOP_PURCHASE_LIMIT} до ${MAX_SHOP_PURCHASE_LIMIT}.`,
+      });
+      return;
+    }
+
+    setShopLimitBusy(true);
+    setShopAdminFeedback(null);
+    try {
+      const res = await fetch('/api/admin/shop/limit', {
+        method: 'POST',
+        headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ limit: parsedLimit, resetPurchases }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        shopPurchaseLimit?: number;
+        shopResetEpoch?: number;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setShopAdminFeedback({
+          type: 'err',
+          text: data.error || 'Не удалось обновить лимит покупок.',
+        });
+        return;
+      }
+
+      setShopAdminFeedback({
+        type: 'ok',
+        text: resetPurchases
+          ? `Лимит покупок обновлён (${data.shopPurchaseLimit ?? parsedLimit} шт.) — все игроки снова могут покупать в магазине.`
+          : `Лимит покупок в магазине изменён на ${data.shopPurchaseLimit ?? parsedLimit} шт.`,
+      });
+      onShopUpdated?.();
+      await loadOverview();
+    } catch {
+      setShopAdminFeedback({ type: 'err', text: 'Сервер недоступен.' });
+    } finally {
+      setShopLimitBusy(false);
+    }
+  };
+
+  const handleSaveShopOffer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!shopAddCardId) return;
+    const costStars = Number(shopAddStars.trim());
+    const costCredits = Number(shopAddCredits.trim());
+    if (!Number.isInteger(costStars) || costStars < 1 || costStars > 100_000) {
+      setShopAdminFeedback({
+        type: 'err',
+        text: 'Укажите цену в звёздах от 1 до 100 000.',
+      });
+      return;
+    }
+    if (!Number.isInteger(costCredits) || costCredits < 100 || costCredits > 100_000_000) {
+      setShopAdminFeedback({
+        type: 'err',
+        text: 'Укажите цену в кредитах от 100 до 100 000 000.',
+      });
+      return;
+    }
+
+    setShopOfferBusy(true);
+    setShopAdminFeedback(null);
+    try {
+      const res = await fetch('/api/admin/shop/offers', {
+        method: 'POST',
+        headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          cardId: shopAddCardId,
+          costStars,
+          costCredits,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        card?: CardDefinition;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setShopAdminFeedback({
+          type: 'err',
+          text: data.error || 'Не удалось добавить карту в магазин.',
+        });
+        return;
+      }
+
+      setShopAdminFeedback({
+        type: 'ok',
+        text: `Карта «${data.card?.name ?? shopAddCardId}» добавлена/обновлена в магазине (⭐ ${costStars} / ${costCredits.toLocaleString('ru-RU')} кр.).`,
+      });
+      onShopUpdated?.();
+      await loadOverview();
+    } catch {
+      setShopAdminFeedback({ type: 'err', text: 'Сервер недоступен.' });
+    } finally {
+      setShopOfferBusy(false);
+    }
+  };
+
+  const handleRemoveShopOffer = async (cardId: string, cardName: string) => {
+    setShopOfferBusy(true);
+    setShopAdminFeedback(null);
+    try {
+      const res = await fetch(`/api/admin/shop/offers/${encodeURIComponent(cardId)}`, {
+        method: 'DELETE',
+        headers: buildAuthHeaders(),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setShopAdminFeedback({
+          type: 'err',
+          text: data.error || 'Не удалось убрать карту из магазина.',
+        });
+        return;
+      }
+      setShopAdminFeedback({
+        type: 'ok',
+        text: `Пользовательская позиция «${cardName}» убрана из магазина.`,
+      });
+      onShopUpdated?.();
+      await loadOverview();
+    } catch {
+      setShopAdminFeedback({ type: 'err', text: 'Сервер недоступен.' });
+    } finally {
+      setShopOfferBusy(false);
+    }
+  };
 
   useEffect(() => {
     void loadOverview();
@@ -1075,6 +1251,239 @@ export function AdminPanel({
               {grantCardFeedback.text}
             </div>
           )}
+        </form>
+      </section>
+
+      {/* Shop Manager: purchase limit up to 10 & custom shop cards */}
+      <section className="df-panel p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#635d38] pb-3.5">
+          <div className="flex items-center gap-2">
+            <ShoppingBag className="w-5 h-5 text-[#f2cb46]" />
+            <div>
+              <h2 className="text-sm font-extrabold text-[#f2cb46] df-text-shadow">
+                Управление магазином и лимитом покупок (до 10)
+              </h2>
+              <p className="text-[11px] text-[#bdb696] mt-0.5">
+                Задавайте лимит покупок на игрока до 10 шт., обновляйте цикл покупок и добавляйте любые карты в магазин
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-[11px] font-tactical-mono">
+            <span className="bg-[#181c12] border border-[#635d38] px-2.5 py-1 text-[#ffd84d]">
+              Лимит: <strong>{overview?.shopPurchaseLimit ?? DEFAULT_SHOP_PURCHASE_LIMIT} / 10</strong>
+            </span>
+            <span className="bg-[#181c12] border border-[#635d38] px-2.5 py-1 text-[#9be87a]">
+              Покупок в цикле: <strong>{overview?.shopPurchasesInEpoch ?? 0}</strong>
+            </span>
+            <span className="bg-[#181c12] border border-[#635d38] px-2.5 py-1 text-[#e6e0c5]">
+              Цикл №<strong>{(overview?.shopResetEpoch ?? 0) + 1}</strong>
+            </span>
+          </div>
+        </div>
+
+        {/* Limit Config + Refresh All Players Button */}
+        <div className="df-panel-dark p-4 space-y-3">
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div className="flex flex-wrap items-end gap-2.5">
+              <div>
+                <label
+                  htmlFor="admin-shop-limit"
+                  className="block text-xs font-bold text-[#e6e0c5] mb-1"
+                >
+                  Лимит покупок в магазине (1–10)
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    id="admin-shop-limit"
+                    type="number"
+                    min={MIN_SHOP_PURCHASE_LIMIT}
+                    max={MAX_SHOP_PURCHASE_LIMIT}
+                    value={shopLimitInput}
+                    onChange={(e) => setShopLimitInput(e.target.value)}
+                    className="w-24 bg-[#181c12] border border-[#635d38] px-3 py-2 text-xs font-tactical-mono text-[#f4f1e1] focus:outline-none focus:border-[#f2cb46]"
+                  />
+                  {[1, 3, 5, 10].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setShopLimitInput(String(preset))}
+                      className={`df-btn px-2.5 py-2 text-xs font-tactical-mono cursor-pointer ${
+                        shopLimitInput === String(preset) ? 'df-btn-amber' : 'text-[#e6e0c5]'
+                      }`}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={shopLimitBusy}
+                onClick={() => void handleUpdateShopLimit(false)}
+                className="df-btn px-3.5 py-2 text-xs font-bold text-[#f2cb46] cursor-pointer disabled:opacity-50"
+              >
+                Сохранить лимит
+              </button>
+            </div>
+
+            <button
+              type="button"
+              disabled={shopLimitBusy}
+              onClick={() => void handleUpdateShopLimit(true)}
+              className="df-btn df-btn-green px-4 py-2 text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${shopLimitBusy ? 'animate-spin' : ''}`} />
+              <span>Обновить лимит для всех игроков</span>
+            </button>
+          </div>
+          <p className="text-[11px] text-[#bdb696]">
+            «Обновить лимит для всех игроков» сбрасывает счётчики купленных карт в магазине на сайте и в Telegram-боте, открывая всем новый лимит до {shopLimitInput || '10'} покупок.
+          </p>
+        </div>
+
+        {/* Add Card to Shop Form */}
+        <form onSubmit={(e) => void handleSaveShopOffer(e)} className="df-panel-dark p-4 space-y-3">
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+            <div className="md:col-span-5">
+              <label
+                htmlFor="admin-shop-card"
+                className="block text-xs font-bold text-[#e6e0c5] mb-1"
+              >
+                Карта для добавления / обновления цены в магазине
+              </label>
+              <select
+                id="admin-shop-card"
+                value={shopAddCardId}
+                onChange={(e) => setShopAddCardId(e.target.value)}
+                className="w-full bg-[#181c12] border border-[#635d38] px-3 py-2 text-xs text-[#f4f1e1] focus:outline-none focus:border-[#f2cb46]"
+              >
+                {sortedCards.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.stars}★ {c.name} ({c.collection})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="md:col-span-2">
+              <label
+                htmlFor="admin-shop-stars"
+                className="block text-xs font-bold text-[#e6e0c5] mb-1"
+              >
+                Цена в ⭐
+              </label>
+              <input
+                id="admin-shop-stars"
+                type="number"
+                min={1}
+                max={100000}
+                value={shopAddStars}
+                onChange={(e) => setShopAddStars(e.target.value)}
+                className="w-full bg-[#181c12] border border-[#635d38] px-3 py-2 text-xs font-tactical-mono text-[#ffd84d] focus:outline-none focus:border-[#f2cb46]"
+              />
+            </div>
+
+            <div className="md:col-span-2">
+              <label
+                htmlFor="admin-shop-credits"
+                className="block text-xs font-bold text-[#e6e0c5] mb-1"
+              >
+                Цена в кр.
+              </label>
+              <input
+                id="admin-shop-credits"
+                type="number"
+                min={100}
+                max={100000000}
+                value={shopAddCredits}
+                onChange={(e) => setShopAddCredits(e.target.value)}
+                className="w-full bg-[#181c12] border border-[#635d38] px-3 py-2 text-xs font-tactical-mono text-[#9be87a] focus:outline-none focus:border-[#f2cb46]"
+              />
+            </div>
+
+            <div className="md:col-span-3">
+              <button
+                type="submit"
+                disabled={shopOfferBusy || !shopAddCardId}
+                className="w-full df-btn df-btn-amber px-4 py-2 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+              >
+                <Plus className="w-4 h-4 shrink-0" />
+                <span>{shopOfferBusy ? 'Сохранение...' : 'Добавить в магазин'}</span>
+              </button>
+            </div>
+          </div>
+
+          {shopAdminFeedback && (
+            <div
+              className={`text-xs font-bold ${
+                shopAdminFeedback.type === 'ok' ? 'text-[#9be87a]' : 'text-rose-300'
+              }`}
+            >
+              {shopAdminFeedback.text}
+            </div>
+          )}
+
+          {/* Current Shop Offers List */}
+          <div className="pt-2 border-t border-[#4b472c] space-y-2">
+            <div className="text-xs font-bold text-[#e6e0c5]">
+              Текущие товары магазина ({(overview?.shopOffers ?? SHOP_OFFERS).length}):
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+              {(overview?.shopOffers ?? SHOP_OFFERS).map((offer) => {
+                const card = cardById.get(offer.cardId);
+                const hasCustomOverride = (overview?.customShopOffers ?? []).some(
+                  (c) => c.cardId === offer.cardId
+                );
+                const isBuiltIn = SHOP_OFFERS.some((b) => b.cardId === offer.cardId);
+                return (
+                  <div
+                    key={offer.cardId}
+                    className="bg-[#181c12] border border-[#4b472c] px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-bold text-[#ffd84d]">
+                          {card ? `${card.stars}★` : '★'}
+                        </span>
+                        <span className="font-bold text-[#f4f1e1] truncate">
+                          {card?.name ?? offer.cardId}
+                        </span>
+                        {hasCustomOverride && (
+                          <span className="text-[10px] font-bold px-1.5 py-0.5 border border-[#9be87a]/60 text-[#9be87a]">
+                            {isBuiltIn ? 'Цена изменена' : 'Добавлена'}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] font-tactical-mono text-[#bdb696] mt-0.5">
+                        ⭐ {offer.costStars} зв. · 💰 {offer.costCredits.toLocaleString('ru-RU')} кр.
+                      </div>
+                    </div>
+
+                    {hasCustomOverride && (
+                      <button
+                        type="button"
+                        disabled={shopOfferBusy}
+                        onClick={() =>
+                          void handleRemoveShopOffer(offer.cardId, card?.name ?? offer.cardId)
+                        }
+                        title={
+                          isBuiltIn
+                            ? 'Сбросить цену к стандартной'
+                            : 'Убрать карту из магазина'
+                        }
+                        className="df-btn px-2 py-1 text-[11px] text-rose-300 flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>{isBuiltIn ? 'Сброс' : 'Убрать'}</span>
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
         </form>
       </section>
 

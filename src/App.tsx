@@ -2,12 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { STARTER_CARDS } from './catalog/starterCards';
 import { addSerial, removeOneSerial } from './logic/marketEngine';
 import { applyCardDropOverrides } from './logic/gachaEngine';
+import { DEFAULT_SHOP_PURCHASE_LIMIT, SHOP_OFFERS } from './logic/telegramBotEngine';
 import type {
   AppTab,
   CardDefinition,
   CardDropOverride,
   MarketListing,
   PlayerProgress,
+  ShopOfferConfig,
 } from './types/gacha';
 import { tacticalAudio } from './utils/audio';
 import {
@@ -53,6 +55,9 @@ interface AuthMeResponse {
   playerId: string | null;
   displayName: string | null;
   resetEpoch?: number;
+  shopPurchaseLimit?: number;
+  shopResetEpoch?: number;
+  shopPurchasesUsed?: number;
   tgUser?: {
     telegramId: string;
     username: string;
@@ -89,6 +94,9 @@ export default function App() {
   const [marketLoading, setMarketLoading] = useState(false);
   const [shopBusy, setShopBusy] = useState(false);
   const [shopFeedback, setShopFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [shopOffers, setShopOffers] = useState<ShopOfferConfig[]>(SHOP_OFFERS);
+  const [shopPurchaseLimit, setShopPurchaseLimit] = useState<number>(DEFAULT_SHOP_PURCHASE_LIMIT);
+  const [shopPurchasesUsed, setShopPurchasesUsed] = useState<number>(0);
   const [playerName, setPlayerName] = useState<string>(() => loadWebPlayerName());
   const webPlayerId = useMemo(() => getOrCreateWebPlayerId(), []);
 
@@ -124,13 +132,19 @@ export default function App() {
 
   const refreshAuth = useCallback(async () => {
     try {
-      const res = await fetch('/api/auth/me', {
+      const res = await fetch(`/api/auth/me?playerId=${encodeURIComponent(webPlayerId)}`, {
         headers: buildAuthHeaders(),
       });
       if (!res.ok) return;
       const data = (await res.json()) as AuthMeResponse;
       setIsAdmin(Boolean(data.isAdmin));
       setIsTelegramUser(Boolean(data.isTelegramUser));
+      if (typeof data.shopPurchaseLimit === 'number') {
+        setShopPurchaseLimit(data.shopPurchaseLimit);
+      }
+      if (typeof data.shopPurchasesUsed === 'number') {
+        setShopPurchasesUsed(data.shopPurchasesUsed);
+      }
       if (data.isTelegramUser && data.playerId && data.tgUser) {
         setTgPlayerId(data.playerId);
         setTgDisplayName(data.displayName || data.tgUser.firstName);
@@ -149,7 +163,7 @@ export default function App() {
     } catch {
       // Offline fallback: admin remains hidden
     }
-  }, []);
+  }, [webPlayerId]);
 
   // Init Telegram WebApp and check auth on mount
   useEffect(() => {
@@ -256,15 +270,21 @@ export default function App() {
     });
   }, [onlineLobby, isTelegramUser, refreshAuth, webPlayerId]);
 
-  // Sync custom cards & drop overrides from server (includes cards created in bot/web and admin limits)
+  // Sync custom cards, drop overrides & shop configuration from server
   const refreshCards = useCallback(async () => {
     try {
-      const res = await fetch('/api/cards');
+      const res = await fetch(`/api/cards?playerId=${encodeURIComponent(effectivePlayerId)}`, {
+        headers: buildAuthHeaders(),
+      });
       if (!res.ok) return;
       const data = (await res.json()) as {
         customCards?: CardDefinition[];
         cardDropOverrides?: Record<string, CardDropOverride>;
         resetEpoch?: number;
+        shopOffers?: ShopOfferConfig[];
+        shopPurchaseLimit?: number;
+        shopPurchasesUsed?: number;
+        limitedMinted?: Record<string, number>;
       };
       const serverCards = Array.isArray(data.customCards) ? data.customCards : [];
       const serverOverrides =
@@ -275,6 +295,18 @@ export default function App() {
       saveCustomCards(serverCards);
       setCardDropOverrides(serverOverrides);
       saveCardDropOverrides(serverOverrides);
+      if (Array.isArray(data.shopOffers) && data.shopOffers.length > 0) {
+        setShopOffers(data.shopOffers);
+      }
+      if (typeof data.shopPurchaseLimit === 'number') {
+        setShopPurchaseLimit(data.shopPurchaseLimit);
+      }
+      if (typeof data.shopPurchasesUsed === 'number') {
+        setShopPurchasesUsed(data.shopPurchasesUsed);
+      }
+      if (data.limitedMinted && typeof data.limitedMinted === 'object') {
+        setLimitedMinted(data.limitedMinted);
+      }
       if (typeof data.resetEpoch === 'number' && data.resetEpoch > loadResetEpoch()) {
         saveResetEpoch(data.resetEpoch);
         setProgress({ ...DEFAULT_PROGRESS });
@@ -293,7 +325,7 @@ export default function App() {
     } catch {
       // Fallback to localStorage cached catalog
     }
-  }, [refreshAuth]);
+  }, [effectivePlayerId, refreshAuth]);
 
   useEffect(() => {
     void refreshCards();
@@ -592,30 +624,52 @@ export default function App() {
   const handleBuyShopCard = async (
     card: CardDefinition,
     currency: 'credits' | 'stars',
-    costCredits: number,
-    costStars: number
+    _costCredits: number,
+    _costStars: number
   ) => {
     setShopFeedback(null);
-    if (isTelegramUser) {
-      setShopBusy(true);
-      try {
-        const res = await fetch('/api/shop/buy', {
-          method: 'POST',
-          headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ cardId: card.id, currency }),
-        });
-        const data = (await res.json()) as {
-          ok?: boolean;
-          error?: string;
-          credits?: number;
-          starsCurrency?: number;
-          ownedCounts?: Record<string, number>;
-        };
-        if (!res.ok || !data.ok) {
-          setShopFeedback({ type: 'err', text: data.error || 'Не удалось купить карту.' });
-          return;
-        }
-        tacticalAudio.playCardReveal(card.stars);
+    setShopBusy(true);
+    try {
+      const res = await fetch('/api/shop/buy', {
+        method: 'POST',
+        headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          cardId: card.id,
+          currency,
+          playerId: effectivePlayerId,
+          playerName: effectivePlayerName,
+          clientCredits: effectiveCredits,
+          clientStars: effectiveStars,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        serialNumber?: number;
+        credits?: number;
+        starsCurrency?: number;
+        ownedCounts?: Record<string, number>;
+        ownedSerials?: Record<string, number[]>;
+        shopPurchasesUsed?: number;
+        shopPurchaseLimit?: number;
+        limitedMinted?: Record<string, number>;
+      };
+      if (typeof data.shopPurchasesUsed === 'number') {
+        setShopPurchasesUsed(data.shopPurchasesUsed);
+      }
+      if (typeof data.shopPurchaseLimit === 'number') {
+        setShopPurchaseLimit(data.shopPurchaseLimit);
+      }
+      if (data.limitedMinted && typeof data.limitedMinted === 'object') {
+        setLimitedMinted(data.limitedMinted);
+      }
+      if (!res.ok || !data.ok) {
+        setShopFeedback({ type: 'err', text: data.error || 'Не удалось купить карту.' });
+        return;
+      }
+
+      tacticalAudio.playCardReveal(card.stars);
+      if (isTelegramUser) {
         setTgWallet((prev) =>
           prev
             ? {
@@ -627,66 +681,52 @@ export default function App() {
                   ...prev.ownedCounts,
                   [card.id]: (prev.ownedCounts[card.id] ?? 0) + 1,
                 },
+                ownedSerials:
+                  data.ownedSerials ??
+                  (typeof data.serialNumber === 'number'
+                    ? addSerial(prev.ownedSerials, card.id, data.serialNumber)
+                    : prev.ownedSerials),
               }
             : prev
         );
         void refreshAuth();
-        setShopFeedback({
-          type: 'ok',
-          text: `Куплено: ${card.name} (${'★'.repeat(card.stars)})! Карта добавлена в ваш профиль.`,
-        });
-      } catch {
-        setShopFeedback({ type: 'err', text: 'Сервер недоступен.' });
-      } finally {
-        setShopBusy(false);
+      } else {
+        setProgress((prev) => ({
+          ...prev,
+          credits: typeof data.credits === 'number' ? data.credits : prev.credits,
+          starsCurrency:
+            typeof data.starsCurrency === 'number' ? data.starsCurrency : prev.starsCurrency,
+          ownedCounts: data.ownedCounts ?? {
+            ...prev.ownedCounts,
+            [card.id]: (prev.ownedCounts[card.id] ?? 0) + 1,
+          },
+          ownedSerials:
+            data.ownedSerials ??
+            (typeof data.serialNumber === 'number'
+              ? addSerial(prev.ownedSerials, card.id, data.serialNumber)
+              : prev.ownedSerials),
+        }));
+        if (typeof data.credits === 'number') {
+          onlineLobby.setWebWalletCredits(data.credits);
+        }
+        void onlineLobby.refreshLobby();
       }
-      return;
-    }
 
-    if (currency === 'stars') {
-      if (effectiveStars < costStars) {
-        setShopFeedback({
-          type: 'err',
-          text: `Недостаточно звёзд. Нужно ${costStars} зв., у вас ${effectiveStars} зв.`,
-        });
-        return;
-      }
-      tacticalAudio.playCardReveal(card.stars);
-      setProgress((prev) => ({
-        ...prev,
-        starsCurrency: Math.max(0, (prev.starsCurrency ?? 0) - costStars),
-        ownedCounts: {
-          ...prev.ownedCounts,
-          [card.id]: (prev.ownedCounts[card.id] ?? 0) + 1,
-        },
-      }));
+      const usedLabel =
+        typeof data.shopPurchasesUsed === 'number' && typeof data.shopPurchaseLimit === 'number'
+          ? ` Лимит: ${data.shopPurchasesUsed}/${data.shopPurchaseLimit}.`
+          : '';
+      const serialLabel =
+        typeof data.serialNumber === 'number' ? ` #${data.serialNumber}` : '';
       setShopFeedback({
         type: 'ok',
-        text: `Куплено за ${costStars} зв.: ${card.name}!`,
+        text: `Куплено: ${card.name}${serialLabel} (${'★'.repeat(card.stars)})!${usedLabel}`,
       });
-      return;
+    } catch {
+      setShopFeedback({ type: 'err', text: 'Сервер недоступен.' });
+    } finally {
+      setShopBusy(false);
     }
-
-    if (effectiveCredits < costCredits) {
-      setShopFeedback({
-        type: 'err',
-        text: `Недостаточно кредитов. Нужно ${costCredits.toLocaleString('ru-RU')} кр., у вас ${effectiveCredits.toLocaleString('ru-RU')} кр.`,
-      });
-      return;
-    }
-    tacticalAudio.playCardReveal(card.stars);
-    setProgress((prev) => ({
-      ...prev,
-      credits: Math.max(0, prev.credits - costCredits),
-      ownedCounts: {
-        ...prev.ownedCounts,
-        [card.id]: (prev.ownedCounts[card.id] ?? 0) + 1,
-      },
-    }));
-    setShopFeedback({
-      type: 'ok',
-      text: `Куплено за ${costCredits.toLocaleString('ru-RU')} кр.: ${card.name}!`,
-    });
   };
 
   const handleAdminUnlocked = (token: string) => {
@@ -831,6 +871,9 @@ export default function App() {
           {activeTab === 'shop' && (
             <ShopView
               allCards={allCards}
+              shopOffers={shopOffers}
+              shopPurchaseLimit={shopPurchaseLimit}
+              shopPurchasesUsed={shopPurchasesUsed}
               credits={effectiveCredits}
               starsCurrency={effectiveStars}
               ownedCounts={effectiveOwnedCounts}
@@ -976,6 +1019,10 @@ export default function App() {
                 void refreshMarket();
                 void refreshCards();
               }}
+              onShopUpdated={() => {
+                void refreshCards();
+                void refreshAuth();
+              }}
               onCatalogUpdated={(nextOverrides) => {
                 if (nextOverrides) {
                   setCardDropOverrides(nextOverrides);
@@ -993,6 +1040,9 @@ export default function App() {
                 saveCustomCards([]);
                 setCardDropOverrides({});
                 saveCardDropOverrides({});
+                setShopOffers(SHOP_OFFERS);
+                setShopPurchaseLimit(DEFAULT_SHOP_PURCHASE_LIMIT);
+                setShopPurchasesUsed(0);
                 setMarketListings([]);
                 setRecentSales([]);
                 setPendingPayout(0);
