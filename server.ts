@@ -7528,6 +7528,7 @@ async function createServer() {
     const newResetEpoch = Date.now();
     await mutateStore((store) => {
       store.users = {};
+      store.webWallets = {};
       store.customCards = [];
       store.cardDropOverrides = {};
       store.customShopOffers = [];
@@ -7551,6 +7552,7 @@ async function createServer() {
     recentGroupWelcomes.clear();
     consumedPullNonces.clear();
     adminPromptSessions.clear();
+    void broadcastOnlineSync();
 
     res.json({ ok: true, resetEpoch: newResetEpoch });
   });

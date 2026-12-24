@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Ban,
   Bot,
   CheckCircle2,
@@ -199,6 +200,14 @@ export function AdminPanel({
   const [shopAddCredits, setShopAddCredits] = useState<string>('50000');
   const [shopOfferBusy, setShopOfferBusy] = useState(false);
   const [shopAdminFeedback, setShopAdminFeedback] = useState<{
+    type: 'ok' | 'err';
+    text: string;
+  } | null>(null);
+
+  // Full wipe reset state
+  const [confirmingFullReset, setConfirmingFullReset] = useState(false);
+  const [fullResetBusy, setFullResetBusy] = useState(false);
+  const [fullResetFeedback, setFullResetFeedback] = useState<{
     type: 'ok' | 'err';
     text: string;
   } | null>(null);
@@ -827,6 +836,43 @@ export function AdminPanel({
     URL.revokeObjectURL(url);
   };
 
+  const handleConfirmFullReset = async () => {
+    setFullResetBusy(true);
+    setFullResetFeedback(null);
+    try {
+      const res = await fetch('/api/admin/reset', {
+        method: 'POST',
+        headers: buildAuthHeaders(),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        resetEpoch?: number;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setFullResetFeedback({
+          type: 'err',
+          text: data.error || 'Не удалось выполнить сброс прогресса.',
+        });
+        return;
+      }
+
+      setConfirmingFullReset(false);
+      setExpandedUserId(null);
+      setDraftCardLimits({});
+      setFullResetFeedback({
+        type: 'ok',
+        text: 'Весь прогресс на сайте и в Telegram-боте полностью сброшен.',
+      });
+      onFullResetComplete?.(data.resetEpoch ?? Date.now());
+      await loadOverview();
+    } catch {
+      setFullResetFeedback({ type: 'err', text: 'Сервер недоступен.' });
+    } finally {
+      setFullResetBusy(false);
+    }
+  };
+
   const filteredUsers = useMemo(() => {
     if (!overview) return [];
     const q = searchQuery.trim().toLowerCase();
@@ -884,8 +930,67 @@ export function AdminPanel({
               <Download className="w-3.5 h-3.5" />
               <span>Скачать JSON</span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setFullResetFeedback(null);
+                setConfirmingFullReset((prev) => !prev);
+              }}
+              disabled={fullResetBusy}
+              className="df-btn px-3 py-2 text-xs font-bold flex items-center gap-1.5 border-rose-500/70 text-rose-300 hover:bg-rose-950/50 cursor-pointer disabled:opacity-50"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Сбросить прогресс</span>
+            </button>
           </div>
         </div>
+
+        {confirmingFullReset && (
+          <div className="mb-4 bg-[#261416] border-2 border-rose-500/80 p-4 space-y-3">
+            <div className="flex items-start gap-2.5 text-rose-200">
+              <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+              <div className="space-y-1 text-xs">
+                <div className="font-extrabold text-sm text-rose-300">
+                  Подтвердите полный сброс всего прогресса
+                </div>
+                <p className="text-rose-200/90 leading-relaxed">
+                  Это безвозвратно очистит всех игроков (включая /start и веб-кошельки), коллекции карт, балансы кр./⭐, рынок, трейды, промокоды, добавленные карты, ограничения дропа, статистику казино и настройки магазина.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={fullResetBusy}
+                onClick={() => void handleConfirmFullReset()}
+                className="df-btn px-4 py-2 text-xs font-extrabold bg-rose-700 hover:bg-rose-600 border-rose-400 text-white cursor-pointer disabled:opacity-50"
+              >
+                {fullResetBusy ? 'Сброс...' : 'Да, сбросить весь прогресс'}
+              </button>
+              <button
+                type="button"
+                disabled={fullResetBusy}
+                onClick={() => setConfirmingFullReset(false)}
+                className="df-btn px-3.5 py-2 text-xs font-bold text-[#e6e0c5] cursor-pointer disabled:opacity-50"
+              >
+                Отмена
+              </button>
+            </div>
+          </div>
+        )}
+
+        {fullResetFeedback && (
+          <div
+            className={`mb-4 df-panel-dark p-3 text-xs font-bold ${
+              fullResetFeedback.type === 'ok'
+                ? 'border-[#9be87a] text-[#9be87a]'
+                : 'border-rose-500 text-rose-300'
+            }`}
+          >
+            {fullResetFeedback.text}
+          </div>
+        )}
 
         {/* KPI Summary */}
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
