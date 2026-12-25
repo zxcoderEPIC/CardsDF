@@ -29,6 +29,14 @@ export interface CardDropOverride {
   dropWeightOverride?: number | null;
 }
 
+export interface ShopOfferConfig {
+  cardId: string;
+  costStars: number;
+  costCredits: number;
+  isCustomShopOffer?: boolean;
+  addedAt?: number;
+}
+
 export interface PullOutcomeItem {
   card: CardDefinition;
   isNew: boolean;
@@ -52,8 +60,7 @@ export type AppTab =
   | 'shop'
   | 'market'
   | 'trades'
-  | 'twentyone'
-  | 'packbattle'
+  | 'casino'
   | 'leaderboard'
   | 'promo'
   | 'quests'

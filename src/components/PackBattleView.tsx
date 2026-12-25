@@ -61,7 +61,7 @@ function FortuneWheel({
   };
 
   return (
-    <div className="df-panel-dark p-4 sm:p-5 border-2 border-[#c8b252] flex flex-col items-center gap-3">
+    <div className="df-panel-dark p-4 sm:p-5 border-2 border-[#c8b252] flex flex-col items-center gap-3 animate-view-enter">
       <div className="text-center">
         <div className="font-pixel text-xs sm:text-sm text-[#ffd84d] flex items-center justify-center gap-2">
           <Disc className="w-4 h-4 shrink-0" />
@@ -72,7 +72,11 @@ function FortuneWheel({
         </p>
       </div>
 
-      <div className="relative w-[260px] h-[260px] sm:w-[280px] sm:h-[280px] flex items-center justify-center">
+      <div
+        className={`relative w-[260px] h-[260px] sm:w-[280px] sm:h-[280px] flex items-center justify-center transition-transform duration-300 ${
+          settled ? 'scale-[1.03]' : ''
+        }`}
+      >
         {/* Top Fixed Pointer at 12 o'clock */}
         <div
           className="absolute -top-2 left-1/2 -translate-x-1/2 z-20 drop-shadow-[0_2px_2px_rgba(0,0,0,0.9)]"
@@ -145,7 +149,7 @@ function FortuneWheel({
       </div>
 
       {settled && (
-        <div className="font-tactical-mono text-xs sm:text-sm font-bold text-[#ffd84d]">
+        <div className="font-tactical-mono text-xs sm:text-sm font-bold text-[#ffd84d] animate-feedback-pop">
           Колесо указало на: {room.winnerName}!
         </div>
       )}
@@ -179,8 +183,67 @@ export function PackBattleView({
   const [revealCompleted, setRevealCompleted] = useState(false);
 
   const animatedRoomIdRef = useRef<string | null>(null);
-  const syncedFinishedIdsRef = useRef<Set<string>>(new Set());
+  const mountedAtRef = useRef<number>(Date.now());
+  const activeLiveRoomIdRef = useRef<string | null>(null);
   const timersRef = useRef<number[]>([]);
+
+  const loadIdSet = useCallback((prefix: string, pid: string): Set<string> => {
+    try {
+      const raw = window.localStorage.getItem(`${prefix}:${pid}`);
+      if (!raw) return new Set();
+      const parsed = JSON.parse(raw) as unknown;
+      return Array.isArray(parsed)
+        ? new Set(parsed.filter((x): x is string => typeof x === 'string'))
+        : new Set();
+    } catch {
+      return new Set();
+    }
+  }, []);
+
+  const persistIdSet = useCallback((prefix: string, pid: string, ids: Set<string>) => {
+    try {
+      window.localStorage.setItem(`${prefix}:${pid}`, JSON.stringify(Array.from(ids).slice(-120)));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, []);
+
+  const seenFinishedIdsRef = useRef<Set<string>>(loadIdSet('df_seen_pack_battles_v1', playerId));
+  const syncedFinishedIdsRef = useRef<Set<string>>(loadIdSet('df_synced_pack_battles_v1', playerId));
+
+  useEffect(() => {
+    seenFinishedIdsRef.current = loadIdSet('df_seen_pack_battles_v1', playerId);
+    syncedFinishedIdsRef.current = loadIdSet('df_synced_pack_battles_v1', playerId);
+    mountedAtRef.current = Date.now();
+    activeLiveRoomIdRef.current = null;
+    setSelectedRoomId(null);
+  }, [loadIdSet, playerId]);
+
+  const markRoomSeen = useCallback(
+    (roomId: string) => {
+      if (!roomId || seenFinishedIdsRef.current.has(roomId)) return;
+      seenFinishedIdsRef.current.add(roomId);
+      persistIdSet('df_seen_pack_battles_v1', playerId, seenFinishedIdsRef.current);
+    },
+    [persistIdSet, playerId]
+  );
+
+  const markAllFinishedRoomsSeen = useCallback(() => {
+    let changed = false;
+    for (const r of onlineLobby.packBattleRooms) {
+      if (
+        r.status === 'finished' &&
+        r.players.some((p) => p.playerId === playerId) &&
+        !seenFinishedIdsRef.current.has(r.roomId)
+      ) {
+        seenFinishedIdsRef.current.add(r.roomId);
+        changed = true;
+      }
+    }
+    if (changed) {
+      persistIdSet('df_seen_pack_battles_v1', playerId, seenFinishedIdsRef.current);
+    }
+  }, [onlineLobby.packBattleRooms, persistIdSet, playerId]);
 
   const clearTimers = useCallback(() => {
     for (const id of timersRef.current) {
@@ -192,7 +255,7 @@ export function PackBattleView({
   useEffect(() => clearTimers, [clearTimers]);
 
   const arenaCredits = !isTelegramUser
-    ? (onlineLobby.webWallet?.credits ?? 600)
+    ? (onlineLobby.webWallet?.credits ?? credits)
     : credits;
 
   const entryCost = getPackBattleEntryCost(openCount);
@@ -213,18 +276,66 @@ export function PackBattleView({
     return null;
   }, [onlineLobby.packBattleRooms, playerId, selectedRoomId]);
 
-  // If a room I participated in transitions to 'finished', auto-open its showcase
   useEffect(() => {
-    const finishedJoined = onlineLobby.packBattleRooms.find(
-      (r) =>
-        r.status === 'finished' &&
-        !syncedFinishedIdsRef.current.has(r.roomId) &&
-        r.players.some((p) => p.playerId === playerId)
-    );
-    if (finishedJoined) {
-      setSelectedRoomId(finishedJoined.roomId);
+    if (activeRoom && activeRoom.status === 'waiting') {
+      activeLiveRoomIdRef.current = activeRoom.roomId;
     }
-  }, [onlineLobby.packBattleRooms, playerId]);
+  }, [activeRoom]);
+
+  // If a room I participated in transitions to 'finished', auto-open ONLY the newest unseen room
+  useEffect(() => {
+    const rooms = onlineLobby.packBattleRooms;
+    const seatedWaiting = rooms.find(
+      (r) => r.status === 'waiting' && r.players.some((p) => p.playerId === playerId)
+    );
+    if (seatedWaiting) return;
+
+    // Never auto-open stale battles that finished before entering Pack Battles
+    let staleMarked = false;
+    for (const r of rooms) {
+      if (
+        r.status === 'finished' &&
+        r.players.some((p) => p.playerId === playerId) &&
+        r.roomId !== activeLiveRoomIdRef.current &&
+        typeof r.finishedAt === 'number' &&
+        r.finishedAt < mountedAtRef.current - 5_000 &&
+        !seenFinishedIdsRef.current.has(r.roomId)
+      ) {
+        seenFinishedIdsRef.current.add(r.roomId);
+        staleMarked = true;
+      }
+    }
+    if (staleMarked) {
+      persistIdSet('df_seen_pack_battles_v1', playerId, seenFinishedIdsRef.current);
+    }
+
+    // If user is already viewing a finished room, don't swap it out from under them
+    if (selectedRoomId && rooms.some((r) => r.roomId === selectedRoomId && r.status === 'finished')) {
+      markRoomSeen(selectedRoomId);
+      return;
+    }
+
+    const candidates = rooms
+      .filter(
+        (r) =>
+          r.status === 'finished' &&
+          !seenFinishedIdsRef.current.has(r.roomId) &&
+          r.players.some((p) => p.playerId === playerId)
+      )
+      .sort((a, b) => (b.finishedAt ?? b.createdAt) - (a.finishedAt ?? a.createdAt));
+
+    const newestFinished = candidates[0];
+    if (newestFinished) {
+      for (const older of candidates.slice(1)) {
+        markRoomSeen(older.roomId);
+      }
+      markRoomSeen(newestFinished.roomId);
+      if (activeLiveRoomIdRef.current === newestFinished.roomId) {
+        activeLiveRoomIdRef.current = null;
+      }
+      setSelectedRoomId(newestFinished.roomId);
+    }
+  }, [markRoomSeen, onlineLobby.packBattleRooms, persistIdSet, playerId, selectedRoomId]);
 
   // Trigger round-by-round reveal + wheel animation when viewing a finished room
   useEffect(() => {
@@ -238,6 +349,7 @@ export function PackBattleView({
       return;
     }
 
+    markRoomSeen(activeRoom.roomId);
     if (animatedRoomIdRef.current === activeRoom.roomId) return;
     animatedRoomIdRef.current = activeRoom.roomId;
     clearTimers();
@@ -256,6 +368,7 @@ export function PackBattleView({
       }
       if (!syncedFinishedIdsRef.current.has(activeRoom.roomId)) {
         syncedFinishedIdsRef.current.add(activeRoom.roomId);
+        persistIdSet('df_synced_pack_battles_v1', playerId, syncedFinishedIdsRef.current);
         onSyncAfterBattle(activeRoom.winnerId === playerId ? activeRoom : null);
       }
     };
@@ -303,12 +416,13 @@ export function PackBattleView({
       }, cardsDoneAt);
       timersRef.current.push(doneId);
     }
-  }, [activeRoom, clearTimers, onSyncAfterBattle, playerId]);
+  }, [activeRoom, clearTimers, markRoomSeen, onSyncAfterBattle, persistIdSet, playerId]);
 
   const handleCreateRoom = async () => {
     if (busy) return;
     setBusy(true);
     setError(null);
+    markAllFinishedRoomsSeen();
     try {
       const res = await fetch('/api/online/pack-battle/rooms', {
         method: 'POST',
@@ -336,6 +450,7 @@ export function PackBattleView({
       if (typeof data.creditsDelta === 'number' && data.creditsDelta !== 0) {
         onCreditsChange(data.creditsDelta, data.creditsAfter);
       }
+      activeLiveRoomIdRef.current = data.room.roomId;
       setSelectedRoomId(data.room.roomId);
       await onlineLobby.refreshLobby();
       if (isTelegramUser) onSyncAfterBattle(null);
@@ -350,6 +465,7 @@ export function PackBattleView({
     if (busy) return;
     setBusy(true);
     setError(null);
+    markAllFinishedRoomsSeen();
     try {
       const res = await fetch(`/api/online/pack-battle/rooms/${encodeURIComponent(roomId)}/join`, {
         method: 'POST',
@@ -375,6 +491,7 @@ export function PackBattleView({
       if (typeof data.creditsDelta === 'number' && data.creditsDelta !== 0) {
         onCreditsChange(data.creditsDelta, data.creditsAfter);
       }
+      activeLiveRoomIdRef.current = data.room.roomId;
       setSelectedRoomId(data.room.roomId);
       await onlineLobby.refreshLobby();
       if (isTelegramUser) onSyncAfterBattle(null);
@@ -559,6 +676,8 @@ export function PackBattleView({
                 type="button"
                 onClick={() => {
                   tacticalAudio.playClick();
+                  markRoomSeen(activeRoom.roomId);
+                  activeLiveRoomIdRef.current = null;
                   setSelectedRoomId(null);
                 }}
                 className="df-btn min-h-[44px] px-4 py-2 text-xs sm:text-sm font-bold cursor-pointer"
@@ -604,7 +723,7 @@ export function PackBattleView({
             <div className="space-y-5">
               {/* Winner Banner once animation settles */}
               {revealCompleted && (
-                <div className="df-panel-dark p-4 border-2 border-[#ffd84d] flex flex-wrap items-center justify-between gap-3 animate-card-reveal">
+                <div className="df-panel-dark p-4 border-2 border-[#ffd84d] flex flex-wrap items-center justify-between gap-3 animate-feedback-pop">
                   <div className="flex items-center gap-3">
                     <Crown className="w-6 h-6 text-[#ffd84d] shrink-0" />
                     <div>
@@ -821,7 +940,7 @@ export function PackBattleView({
                   return (
                     <div
                       key={room.roomId}
-                      className="df-panel-dark p-3.5 flex flex-wrap items-center justify-between gap-3"
+                      className="df-panel-dark p-3.5 flex flex-wrap items-center justify-between gap-3 transition-[transform,border-color] duration-150 hover:border-[#c8b252] hover:-translate-y-0.5"
                     >
                       <div className="space-y-1 min-w-0">
                         <div className="font-bold text-sm text-[#f4f1e1] flex items-center gap-2">
@@ -869,7 +988,7 @@ export function PackBattleView({
                         tacticalAudio.playClick();
                         setSelectedRoomId(room.roomId);
                       }}
-                      className="w-full df-panel-dark p-2.5 flex items-center justify-between gap-2 text-left hover:border-[#c8b252] cursor-pointer transition-colors"
+                      className="w-full df-panel-dark p-2.5 flex items-center justify-between gap-2 text-left hover:border-[#c8b252] hover:-translate-y-0.5 cursor-pointer transition-[transform,border-color] duration-150"
                     >
                       <div className="text-xs text-[#e6e0c5] truncate">
                         <strong className="text-[#ffd84d]">#{room.roomId}</strong> · ×{room.openCount} ·

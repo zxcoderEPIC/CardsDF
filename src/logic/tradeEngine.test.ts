@@ -293,3 +293,47 @@ test('executeTradeInventorySwap transfers 6★ Epic NFT serial to web guest and 
   assert.deepEqual(swapped.nextTo.ownedSerials[epicNft.id], [2]);
 });
 
+test('validateAndResolveTradeSide and swap handle limited cards owned without legacy serial numbers', () => {
+  const cappedCards = STARTER_CARDS.map((c) =>
+    c.id === bobCard.id ? { ...c, maxSupply: 25 } : c
+  );
+  const { alice, bob } = makeInventories();
+
+  const resolvedReq = validateAndResolveTradeSide({
+    rawCredits: 0,
+    rawCardId: bobCard.id,
+    allCards: cappedCards,
+    inventory: bob,
+    ownerLabel: 'target',
+  });
+  assert.equal(resolvedReq.ok, true);
+  if (!resolvedReq.ok) return;
+  assert.equal(resolvedReq.side.card?.serialNumber, undefined);
+
+  const trade: TradeOffer = {
+    id: 'tr-unserialed-cap',
+    shortCode: 203,
+    fromPlayerId: alice.playerId,
+    fromDisplayName: alice.displayName,
+    toPlayerId: bob.playerId,
+    toDisplayName: bob.displayName,
+    offer: { credits: 300 },
+    request: resolvedReq.side,
+    status: 'pending',
+    createdAt: 1_700_000_000_000,
+  };
+
+  const swapped = executeTradeInventorySwap({
+    trade,
+    fromInventory: alice,
+    toInventory: bob,
+    allCards: cappedCards,
+  });
+  assert.equal(swapped.ok, true);
+  if (!swapped.ok) return;
+  assert.equal(swapped.nextFrom.ownedCounts[bobCard.id], 1);
+  assert.equal(swapped.nextTo.ownedCounts[bobCard.id] ?? 0, 0);
+  assert.equal(swapped.nextFrom.credits, 4700);
+  assert.equal(swapped.nextTo.credits, 12300);
+});
+

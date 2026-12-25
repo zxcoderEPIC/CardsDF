@@ -33,7 +33,10 @@ import {
   SHOP_OFFERS,
   getDailyRewardStatus,
   getPendingFarmPreview,
+  getUserShopPurchasesUsed,
+  normalizeShopPurchaseLimit,
   type BotUserRecord,
+  type ShopOfferDefinition,
 } from '../src/logic/telegramBotEngine.ts';
 import { INITIAL_RATING, getRatingRankInfo } from '../src/logic/twentyOneEngine.ts';
 import { formatTradeSideSummary } from '../src/logic/tradeEngine.ts';
@@ -561,6 +564,7 @@ export function buildMultiPullRich(params: {
       : `${user.pityCounter}/${PITY_THRESHOLD}`;
 
   const summaryRows: RichTableCell[][] = [
+    [cell('Открыто карт'), cell(rtBold(`${result.items.length} из ${result.items.length}`), { align: 'right' })],
     [cell('Баланс'), cell(rtBold(balanceMath), { align: 'right' })],
     [cell('Новых / Дублей'), cell(`${newCount} / ${result.items.length - newCount} (+${result.refundedCredits} кр.)`, { align: 'right' })],
     [cell('Доход / Гарант'), cell(`${fmtIncome(nextIncome)} · 🎯 ${pityNote}`, { align: 'right' })],
@@ -608,7 +612,7 @@ export function buildMultiPullRich(params: {
 
     displayDropRows = [
       [
-        cell('×', { header: true, align: 'center' }),
+        cell('Шт.', { header: true, align: 'center' }),
         cell('Карта', { header: true }),
         cell('★', { header: true, align: 'center' }),
         cell('Итог', { header: true, align: 'right' }),
@@ -619,9 +623,12 @@ export function buildMultiPullRich(params: {
         g.serials.length > 0
           ? ` ${g.serials.map((s) => formatSerialBadge(s, g.card.maxSupply)).join(',')}`
           : '';
+      const dupesInGroup = g.count - g.newCount;
       const outcome =
         g.newCount > 0
-          ? `НОВАЯ +${getCardIncomePerSecond(g.card)}/с`
+          ? dupesInGroup > 0
+            ? `НОВАЯ +${g.refund} кр.`
+            : `НОВАЯ +${getCardIncomePerSecond(g.card)}/с`
           : `+${g.refund} кр.`;
       displayDropRows.push([
         cell(`×${g.count}`, { align: 'center' }),
@@ -656,6 +663,17 @@ export function buildMultiPullRich(params: {
   blocks.push(
     table(displayDropRows, { bordered: true, compact: true }),
     table(summaryRows, { bordered: true, compact: true }),
+  );
+  if (isLargeBatch) {
+    blocks.push(
+      details(
+        `📋 Все ${result.items.length} открытых карт (#1–#${result.items.length})`,
+        [table(dropRows, { bordered: true, compact: true })],
+        false
+      )
+    );
+  }
+  blocks.push(
     btnRow(
       ...inspectCandidates.map((c, idx) =>
         btn(`${idx + 1}. ${c.name.slice(0, 12)}`, { cb: `inspect:${c.id}` })
@@ -955,15 +973,40 @@ export function buildShopRich(params: {
   allCards?: CardDefinition[];
   selectedCardId?: string;
   photoMedia?: string;
+  shopOffers?: ShopOfferDefinition[];
+  shopPurchaseLimit?: number;
+  shopResetEpoch?: number;
+  shopPurchasesUsed?: number;
 }): InputRichMessage {
-  const { user, epikCard, allCards, selectedCardId, photoMedia } = params;
+  const {
+    user,
+    epikCard,
+    allCards,
+    selectedCardId,
+    photoMedia,
+    shopOffers,
+    shopPurchaseLimit,
+    shopResetEpoch = 0,
+    shopPurchasesUsed,
+  } = params;
+  const activeOfferList =
+    shopOffers && shopOffers.length > 0 ? shopOffers : SHOP_OFFERS;
+  const effectiveLimit = normalizeShopPurchaseLimit(shopPurchaseLimit);
+  const usedPurchases =
+    typeof shopPurchasesUsed === 'number' && Number.isFinite(shopPurchasesUsed)
+      ? Math.max(0, Math.floor(shopPurchasesUsed))
+      : getUserShopPurchasesUsed(user, shopResetEpoch);
+  const remainingPurchases = Math.max(0, effectiveLimit - usedPurchases);
+
   const offers = allCards
-    ? SHOP_OFFERS.map((offer) => ({
-        offer,
-        card: allCards.find((c) => c.id === offer.cardId),
-      })).filter((x): x is { offer: (typeof SHOP_OFFERS)[number]; card: CardDefinition } =>
-        Boolean(x.card)
-      )
+    ? activeOfferList
+        .map((offer) => ({
+          offer,
+          card: allCards.find((c) => c.id === offer.cardId),
+        }))
+        .filter((x): x is { offer: ShopOfferDefinition; card: CardDefinition } =>
+          Boolean(x.card)
+        )
     : epikCard
     ? [
         {
@@ -995,7 +1038,7 @@ export function buildShopRich(params: {
   const blocks: RichBlock[] = [
     heading(`🛍 Магазин: ${selectedCard.name}`, 2),
     para(
-      `Карты из магазина не выпадают в обычных открытиях · Баланс: ${fmtCredits(user.credits)} · ${fmtStars(user.starsCurrency ?? 0)}`
+      `Лимит покупок: ${usedPurchases}/${effectiveLimit} (осталось ${remainingPurchases}) · Баланс: ${fmtCredits(user.credits)} · ${fmtStars(user.starsCurrency ?? 0)}`
     ),
   ];
 
@@ -1025,6 +1068,13 @@ export function buildShopRich(params: {
             { align: 'right' }
           ),
         ],
+        [
+          cell('Лимит магазина'),
+          cell(
+            rtBold(`${usedPurchases} / ${effectiveLimit} покупок`),
+            { align: 'right' }
+          ),
+        ],
       ],
       { bordered: true, compact: true }
     )
@@ -1034,17 +1084,28 @@ export function buildShopRich(params: {
     blocks.push(para([rtBold('✨ Способность: '), selectedCard.ability]));
   }
 
-  if (offers.length > 1) {
+  if (remainingPurchases <= 0) {
     blocks.push(
-      btnRow(
-        ...offers.map(({ card }) =>
-          btn(card.id === selectedCard.id ? `✅ ${card.name}` : card.name, {
-            cb: `shop_view:${card.id}`,
-            ...(card.id === selectedCard.id ? { style: 'primary' as const } : {}),
-          })
-        )
+      para(
+        `⛔ Лимит покупок в магазине (${effectiveLimit}) исчерпан — дождись обновления в админ-панели.`
       )
     );
+  }
+
+  if (offers.length > 1) {
+    for (let i = 0; i < offers.length; i += 3) {
+      const slice = offers.slice(i, i + 3);
+      blocks.push(
+        btnRow(
+          ...slice.map(({ card }) =>
+            btn(card.id === selectedCard.id ? `✅ ${card.name}` : card.name, {
+              cb: `shop_view:${card.id}`,
+              ...(card.id === selectedCard.id ? { style: 'primary' as const } : {}),
+            })
+          )
+        )
+      );
+    }
   }
 
   blocks.push(
@@ -1703,7 +1764,7 @@ export function buildTradeOfferDmRich(params: {
     ),
     btnRow(
       btn('🤝 Все трейды', { cb: 'nav:trades' }),
-      ...(publicAppUrl ? [btn('🌐 Mini App', { url: publicAppUrl })] : [])
+      ...(publicAppUrl ? [btn('🌐 Mini App', { webAppUrl: publicAppUrl })] : [])
     ),
   ];
 

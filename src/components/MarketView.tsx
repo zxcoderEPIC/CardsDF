@@ -286,7 +286,7 @@ export function MarketView({
 
         {feedback && (
           <div
-            className={`px-3.5 py-2.5 text-xs font-bold border ${
+            className={`px-3.5 py-2.5 text-xs font-bold border animate-feedback-pop ${
               feedback.type === 'ok'
                 ? 'bg-emerald-950/70 border-emerald-500 text-emerald-200'
                 : 'bg-rose-950/70 border-rose-500 text-rose-200'
@@ -299,7 +299,7 @@ export function MarketView({
 
       {/* Browse active listings */}
       {section === 'browse' && (
-        <div className="space-y-4">
+        <div className="space-y-4 animate-view-enter">
           <div className="df-panel p-3.5 flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2">
               {([0, 4, 5, 6, 7] as const).map((s) => (
@@ -340,7 +340,7 @@ export function MarketView({
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-              {filteredListings.map((listing) => {
+              {filteredListings.map((listing, idx) => {
                 const card = cardById.get(listing.cardId);
                 const isMine = listing.sellerId === playerId;
                 const canAfford = credits >= listing.price;
@@ -352,7 +352,8 @@ export function MarketView({
                 return (
                   <div
                     key={listing.id}
-                    className="df-panel p-4 flex flex-col justify-between gap-3"
+                    style={{ animationDelay: `${Math.min(idx, 8) * 35}ms` }}
+                    className="df-panel p-4 flex flex-col justify-between gap-3 animate-card-reveal transition-colors duration-150 hover:border-[#c8b252]"
                   >
                     <div className="space-y-2.5">
                       <div className="flex items-center justify-between text-xs font-tactical-mono">
@@ -429,7 +430,7 @@ export function MarketView({
 
       {/* Sell own 4★+ card */}
       {section === 'sell' && (
-        <div className="df-panel p-5 max-w-3xl">
+        <div className="df-panel p-5 max-w-3xl animate-view-enter">
           {eligibleOwnedCards.length === 0 ? (
             <div className="py-8 text-center space-y-2">
               <Tag className="w-8 h-8 text-[#bdb696] mx-auto" />
@@ -551,7 +552,7 @@ export function MarketView({
 
       {/* Recent sales history */}
       {section === 'history' && (
-        <div className="df-panel p-4">
+        <div className="df-panel p-4 animate-view-enter">
           {recentSales.length === 0 ? (
             <p className="text-xs text-[#d2ccb0] text-center py-6">
               Продаж на рынке пока не было.

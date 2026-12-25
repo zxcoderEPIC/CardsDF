@@ -945,3 +945,92 @@ test('slash commands are not hijacked by phrase substrings and /trade shows acti
   assert.match(JSON.stringify(multiDoc.blocks), /и ещё 3 уник\. карт/);
 });
 
+test('shop enforces up to 10 purchase limit, resets on epoch bump, and supports admin-added cards', async () => {
+  const {
+    DEFAULT_SHOP_PURCHASE_LIMIT,
+    SHOP_EPIK_CARD_ID,
+    normalizeShopPurchaseLimit,
+    resolveShopOffers,
+  } = await import('./telegramBotEngine.ts');
+  const { buildShopRich } = await import('../../server/telegramRich.ts');
+
+  assert.equal(DEFAULT_SHOP_PURCHASE_LIMIT, 10);
+  assert.equal(normalizeShopPurchaseLimit(25), 10);
+  assert.equal(normalizeShopPurchaseLimit(0), 1);
+  assert.equal(normalizeShopPurchaseLimit(4), 4);
+
+  const customCard = STARTER_CARDS.find((c) => c.id !== SHOP_EPIK_CARD_ID && c.stars >= 3)!;
+  const offers = resolveShopOffers([
+    {
+      cardId: customCard.id,
+      costStars: 12,
+      costCredits: 25000,
+      isCustomShopOffer: true,
+    },
+  ]);
+  assert.ok(offers.some((o) => o.cardId === customCard.id && o.costCredits === 25000));
+
+  let user = processBotTextMessage({
+    identity: { telegramId: '9955', username: 'shoplimiter', firstName: 'Лимит' },
+    rawText: '/start',
+    allCards: STARTER_CARDS,
+  }).user;
+  user = { ...user, credits: 10_000_000, starsCurrency: 500 };
+
+  for (let i = 1; i <= 10; i++) {
+    const res = processBotShopPurchase({
+      existingUser: user,
+      identity: { telegramId: '9955' },
+      currency: 'credits',
+      cardId: customCard.id,
+      allCards: STARTER_CARDS,
+      shopOffers: offers,
+      shopPurchaseLimit: 10,
+      shopResetEpoch: 0,
+    });
+    assert.equal(res.ok, true, `Purchase #${i} should succeed`);
+    assert.equal(res.shopPurchasesUsed, i);
+    user = res.user;
+  }
+
+  // 11th purchase must be blocked
+  const blocked = processBotShopPurchase({
+    existingUser: user,
+    identity: { telegramId: '9955' },
+    currency: 'stars',
+    cardId: customCard.id,
+    allCards: STARTER_CARDS,
+    shopOffers: offers,
+    shopPurchaseLimit: 10,
+    shopResetEpoch: 0,
+  });
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.text, /10\/10/);
+
+  // Bumping shopResetEpoch unlocks fresh purchases
+  const afterRefresh = processBotShopPurchase({
+    existingUser: blocked.user,
+    identity: { telegramId: '9955' },
+    currency: 'stars',
+    cardId: customCard.id,
+    allCards: STARTER_CARDS,
+    shopOffers: offers,
+    shopPurchaseLimit: 10,
+    shopResetEpoch: 1,
+  });
+  assert.equal(afterRefresh.ok, true);
+  assert.equal(afterRefresh.shopPurchasesUsed, 1);
+
+  const shopDoc = buildShopRich({
+    user: afterRefresh.user,
+    allCards: STARTER_CARDS,
+    selectedCardId: customCard.id,
+    shopOffers: offers,
+    shopPurchaseLimit: 10,
+    shopResetEpoch: 1,
+    shopPurchasesUsed: 1,
+  });
+  const serialized = JSON.stringify(shopDoc.blocks);
+  assert.match(serialized, new RegExp(customCard.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.match(serialized, /1\/10/);
+});

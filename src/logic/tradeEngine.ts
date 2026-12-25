@@ -140,19 +140,9 @@ export function validateAndResolveTradeSide(params: {
   }
 
   const serialList = inventory.ownedSerials[card.id] ?? [];
-  const isSerialTracked = typeof card.maxSupply === 'number' || serialList.length > 0;
   let resolvedSerial: number | undefined;
 
-  if (isSerialTracked) {
-    if (serialList.length === 0) {
-      return {
-        ok: false,
-        error:
-          ownerLabel === 'yours'
-            ? `У вас нет доступного серийного номера карты «${card.name}».`
-            : `У игрока ${inventory.displayName} нет доступного номера карты «${card.name}».`,
-      };
-    }
+  if (serialList.length > 0) {
     if (rawSerialNumber !== undefined && Number.isInteger(rawSerialNumber)) {
       if (!serialList.includes(rawSerialNumber)) {
         return {
@@ -164,6 +154,11 @@ export function validateAndResolveTradeSide(params: {
     } else {
       resolvedSerial = serialList[0];
     }
+  } else if (rawSerialNumber !== undefined && Number.isInteger(rawSerialNumber)) {
+    return {
+      ok: false,
+      error: `Номер #${rawSerialNumber} карты «${card.name}» недоступен у ${ownerLabel === 'yours' ? 'вас' : inventory.displayName}.`,
+    };
   }
 
   const tradeCard: TradeCardItem = {
@@ -188,7 +183,7 @@ export function verifyTradeSideAgainstInventory(params: {
   allCards: CardDefinition[];
   roleLabel: string;
 }): { ok: true } | { ok: false; error: string } {
-  const { side, inventory, allCards, roleLabel } = params;
+  const { side, inventory, roleLabel } = params;
   if (side.credits > 0 && inventory.credits < side.credits) {
     return {
       ok: false,
@@ -203,7 +198,6 @@ export function verifyTradeSideAgainstInventory(params: {
         error: `${roleLabel}: карточка «${side.card.cardName}» больше не в наличии.`,
       };
     }
-    const cardDef = allCards.find((c) => c.id === side.card!.cardId);
     const serialList = inventory.ownedSerials[side.card.cardId] ?? [];
     if (typeof side.card.serialNumber === 'number') {
       if (!serialList.includes(side.card.serialNumber)) {
@@ -212,11 +206,6 @@ export function verifyTradeSideAgainstInventory(params: {
           error: `${roleLabel}: экземпляр «${side.card.cardName}» #${side.card.serialNumber} больше недоступен.`,
         };
       }
-    } else if (typeof cardDef?.maxSupply === 'number' && serialList.length === 0) {
-      return {
-        ok: false,
-        error: `${roleLabel}: отсутствует номер лимитированной карты «${side.card.cardName}».`,
-      };
     }
   }
   return { ok: true };

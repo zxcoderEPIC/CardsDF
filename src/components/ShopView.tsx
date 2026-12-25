@@ -1,12 +1,19 @@
 import { useEffect, useState } from 'react';
 import { Check, Coins, Eye, Lock, ShoppingBag, Star } from 'lucide-react';
-import type { CardDefinition } from '../types/gacha';
+import type { CardDefinition, ShopOfferConfig } from '../types/gacha';
 import { getCardIncomePerSecond } from '../logic/gachaEngine';
-import { SHOP_OFFERS } from '../logic/telegramBotEngine';
+import {
+  DEFAULT_SHOP_PURCHASE_LIMIT,
+  SHOP_OFFERS,
+  normalizeShopPurchaseLimit,
+} from '../logic/telegramBotEngine';
 import { CardVisual } from './CardVisual';
 
 interface ShopViewProps {
   allCards: CardDefinition[];
+  shopOffers?: ShopOfferConfig[];
+  shopPurchaseLimit?: number;
+  shopPurchasesUsed?: number;
   credits: number;
   starsCurrency: number;
   ownedCounts: Record<string, number>;
@@ -25,6 +32,9 @@ const SHOP_BANNER_IMAGE = '/assets/aistudio/IMG_20261218_173001_801_0deceeb8.jpg
 
 export function ShopView({
   allCards,
+  shopOffers,
+  shopPurchaseLimit = DEFAULT_SHOP_PURCHASE_LIMIT,
+  shopPurchasesUsed = 0,
   credits,
   starsCurrency,
   ownedCounts,
@@ -33,12 +43,21 @@ export function ShopView({
   onBuyCard,
   onInspectCard,
 }: ShopViewProps) {
-  const offers = SHOP_OFFERS.map((offer) => ({
-    offer,
-    card: allCards.find((c) => c.id === offer.cardId),
-  })).filter((item): item is { offer: (typeof SHOP_OFFERS)[number]; card: CardDefinition } =>
-    Boolean(item.card)
-  );
+  const activeOfferList =
+    shopOffers && shopOffers.length > 0 ? shopOffers : SHOP_OFFERS;
+  const effectiveLimit = normalizeShopPurchaseLimit(shopPurchaseLimit);
+  const usedPurchases = Math.max(0, Math.floor(shopPurchasesUsed));
+  const remainingPurchases = Math.max(0, effectiveLimit - usedPurchases);
+  const limitExhausted = remainingPurchases <= 0;
+
+  const offers = activeOfferList
+    .map((offer) => ({
+      offer,
+      card: allCards.find((c) => c.id === offer.cardId),
+    }))
+    .filter((item): item is { offer: ShopOfferConfig; card: CardDefinition } =>
+      Boolean(item.card)
+    );
 
   const [selectedCardId, setSelectedCardId] = useState<string>(() => offers[0]?.card.id ?? '');
 
@@ -71,12 +90,24 @@ export function ShopView({
                 </h1>
               </div>
               <p className="text-xs sm:text-sm text-[#e6e0c5] mt-1.5 max-w-lg">
-                Выберите любую карту ниже — эксклюзивы нельзя выбить в обычных открытиях, только купить за Звёзды или Кредиты.
+                Выберите любую карту ниже — покупайте карты за Звёзды или Кредиты. Лимит покупок до обновления в админ-панели: до {effectiveLimit} шт.
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-3 font-tactical-mono text-xs sm:text-sm">
+          <div className="flex flex-wrap items-center gap-2.5 font-tactical-mono text-xs sm:text-sm">
+            <div
+              className={`df-panel-dark px-3.5 py-2 flex items-center gap-2 border ${
+                limitExhausted
+                  ? 'border-rose-500/70 text-rose-300'
+                  : 'border-[#635d38] text-[#9be87a]'
+              }`}
+            >
+              <ShoppingBag className="w-4 h-4 shrink-0" />
+              <span className="font-bold">
+                Лимит: {usedPurchases}/{effectiveLimit}
+              </span>
+            </div>
             <div className="df-panel-dark px-3.5 py-2 flex items-center gap-2 text-[#ffd84d] border border-[#635d38]">
               <Star className="w-4 h-4 fill-[#ffd84d] text-[#ffd84d]" />
               <span className="font-bold">{starsCurrency} зв.</span>
@@ -89,9 +120,15 @@ export function ShopView({
         </div>
       </div>
 
+      {limitExhausted && (
+        <div className="df-panel-dark p-3.5 text-xs sm:text-sm border border-rose-500/70 text-rose-200">
+          ⛔ Лимит покупок в магазине ({usedPurchases}/{effectiveLimit}) исчерпан. Покупки снова откроются после обновления лимита в админ-панели.
+        </div>
+      )}
+
       {feedback && (
         <div
-          className={`df-panel-dark p-3 text-xs sm:text-sm border ${
+          className={`df-panel-dark p-3 text-xs sm:text-sm border animate-feedback-pop ${
             feedback.type === 'ok'
               ? 'border-[#63b252] text-[#9be87a]'
               : 'border-[#e05252] text-[#ff9b9b]'
@@ -111,7 +148,7 @@ export function ShopView({
                 Выберите карту ({offers.length})
               </h2>
               <span className="text-[11px] font-tactical-mono text-[#bdb696]">
-                Нажмите для просмотра и покупки
+                Осталось покупок: {remainingPurchases}
               </span>
             </div>
 
@@ -125,10 +162,10 @@ export function ShopView({
                     type="button"
                     onClick={() => setSelectedCardId(card.id)}
                     aria-pressed={isSelected}
-                    className={`w-full text-left p-3 border-2 transition-colors flex items-center gap-3 cursor-pointer ${
+                    className={`w-full text-left p-3 border-2 transition-[transform,border-color,background-color] duration-150 flex items-center gap-3 cursor-pointer ${
                       isSelected
                         ? 'bg-[#2a311e] border-[#f2cb46] shadow-[0_3px_0_#10130b]'
-                        : 'bg-[#191d13] border-[#595434] hover:border-[#9e9357]'
+                        : 'bg-[#191d13] border-[#595434] hover:border-[#9e9357] hover:translate-x-0.5'
                     }`}
                   >
                     <div className="w-16 h-20 shrink-0 border border-[#635d38] bg-[#0f120b] overflow-hidden">
@@ -176,10 +213,17 @@ export function ShopView({
                 <span className="text-xs font-bold text-[#ffd84d] uppercase font-tactical-mono">
                   Выбранная карта
                 </span>
-                <span className="inline-flex items-center gap-1 text-[11px] font-tactical-mono text-[#fb7185]">
-                  <Lock className="w-3 h-3" />
-                  <span>Эксклюзив магазина</span>
-                </span>
+                {activeEntry.card.isHiddenInGacha ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-tactical-mono text-[#fb7185]">
+                    <Lock className="w-3 h-3" />
+                    <span>Эксклюзив магазина</span>
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-tactical-mono text-[#9be87a]">
+                    <ShoppingBag className="w-3 h-3" />
+                    <span>Товар магазина</span>
+                  </span>
+                )}
               </div>
               <span className="text-xs font-tactical-mono font-bold text-[#9be87a]">
                 У вас в наличии: {ownedCounts[activeEntry.card.id] ?? 0} шт.
@@ -191,11 +235,12 @@ export function ShopView({
                 <div
                   key={activeEntry.card.id}
                   onClick={() => onInspectCard(activeEntry.card)}
-                  className="w-56 max-w-full cursor-pointer transition-transform hover:scale-[1.02]"
+                  className="w-56 max-w-full cursor-pointer animate-card-reveal"
                 >
                   <CardVisual
                     card={activeEntry.card}
                     ownedCount={ownedCounts[activeEntry.card.id] ?? 0}
+                    onClick={() => onInspectCard(activeEntry.card)}
                   />
                 </div>
                 <button
@@ -236,6 +281,16 @@ export function ShopView({
                       +{getCardIncomePerSecond(activeEntry.card)} кр./с
                     </dd>
                   </div>
+                  <div className="flex items-center justify-between border-b border-[#4b472c] pb-1.5">
+                    <dt className="text-[#bdb696]">Лимит покупок</dt>
+                    <dd
+                      className={`font-bold ${
+                        limitExhausted ? 'text-rose-300' : 'text-[#ffd84d]'
+                      }`}
+                    >
+                      {usedPurchases} / {effectiveLimit} (осталось {remainingPurchases})
+                    </dd>
+                  </div>
                   {activeEntry.card.ability && (
                     <div className="flex items-start justify-between gap-3 border-b border-[#4b472c] pb-1.5">
                       <dt className="text-[#bdb696] shrink-0">Способность</dt>
@@ -247,35 +302,41 @@ export function ShopView({
                 <div className="space-y-2.5 pt-1">
                   <button
                     type="button"
-                    disabled={starsCurrency < activeEntry.offer.costStars || busy}
+                    disabled={starsCurrency < activeEntry.offer.costStars || busy || limitExhausted}
                     onClick={() =>
                       onBuyCard(activeEntry.card, 'stars', 0, activeEntry.offer.costStars)
                     }
-                    className={`w-full df-btn min-h-[44px] py-2.5 px-4 text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer ${
-                      starsCurrency >= activeEntry.offer.costStars && !busy
-                        ? 'df-btn-amber'
+                    className={`w-full df-btn min-h-[44px] py-2.5 px-4 text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 ${
+                      starsCurrency >= activeEntry.offer.costStars && !busy && !limitExhausted
+                        ? 'df-btn-amber cursor-pointer'
                         : 'opacity-60 cursor-not-allowed'
                     }`}
                   >
                     <Star className="w-4 h-4 fill-current shrink-0" />
-                    <span>Купить за {activeEntry.offer.costStars} звёзд</span>
+                    <span>
+                      {limitExhausted
+                        ? `Лимит покупок (${effectiveLimit}) исчерпан`
+                        : `Купить за ${activeEntry.offer.costStars} звёзд`}
+                    </span>
                   </button>
 
                   <button
                     type="button"
-                    disabled={credits < activeEntry.offer.costCredits || busy}
+                    disabled={credits < activeEntry.offer.costCredits || busy || limitExhausted}
                     onClick={() =>
                       onBuyCard(activeEntry.card, 'credits', activeEntry.offer.costCredits, 0)
                     }
-                    className={`w-full df-btn min-h-[44px] py-2.5 px-4 text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer ${
-                      credits >= activeEntry.offer.costCredits && !busy
-                        ? 'df-btn-green'
+                    className={`w-full df-btn min-h-[44px] py-2.5 px-4 text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 ${
+                      credits >= activeEntry.offer.costCredits && !busy && !limitExhausted
+                        ? 'df-btn-green cursor-pointer'
                         : 'opacity-60 cursor-not-allowed'
                     }`}
                   >
                     <Coins className="w-4 h-4 shrink-0" />
                     <span>
-                      Купить за {activeEntry.offer.costCredits.toLocaleString('ru-RU')} кр.
+                      {limitExhausted
+                        ? `Лимит покупок (${effectiveLimit}) исчерпан`
+                        : `Купить за ${activeEntry.offer.costCredits.toLocaleString('ru-RU')} кр.`}
                     </span>
                   </button>
                 </div>

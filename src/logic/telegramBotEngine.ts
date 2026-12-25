@@ -1,4 +1,10 @@
-import type { CardDefinition, MarketListing, PromoCodeRecord, TradeOffer } from '../types/gacha.ts';
+import type {
+  CardDefinition,
+  MarketListing,
+  PromoCodeRecord,
+  ShopOfferConfig,
+  TradeOffer,
+} from '../types/gacha.ts';
 import {
   PITY_THRESHOLD,
   PULL_COST_FIVE,
@@ -60,6 +66,8 @@ export interface BotUserRecord {
   twentyOneDraws?: number;
   twentyOneStreak?: number;
   twentyOneBestStreak?: number;
+  shopPurchasesCount?: number;
+  shopResetEpoch?: number;
 }
 
 export interface TelegramIdentity {
@@ -84,10 +92,16 @@ export const SHOP_ETA_TI_CARD_ID = 'starter-eta-ti-no-pizdec';
 export const SHOP_ETA_TI_COST_STARS = Math.round(50 * 1.4); // 70
 export const SHOP_ETA_TI_COST_CREDITS = Math.round(150000 * 1.4); // 210000
 
-export interface ShopOfferDefinition {
+export const MIN_SHOP_PURCHASE_LIMIT = 1;
+export const MAX_SHOP_PURCHASE_LIMIT = 10;
+export const DEFAULT_SHOP_PURCHASE_LIMIT = 10;
+
+export interface ShopOfferDefinition extends ShopOfferConfig {
   cardId: string;
   costStars: number;
   costCredits: number;
+  isCustomShopOffer?: boolean;
+  addedAt?: number;
 }
 
 export const SHOP_OFFERS: ShopOfferDefinition[] = [
@@ -107,6 +121,58 @@ export const SHOP_OFFERS: ShopOfferDefinition[] = [
     costCredits: SHOP_ETA_TI_COST_CREDITS,
   },
 ];
+
+export function normalizeShopPurchaseLimit(limit?: number): number {
+  if (typeof limit !== 'number' || !Number.isFinite(limit)) {
+    return DEFAULT_SHOP_PURCHASE_LIMIT;
+  }
+  return Math.max(
+    MIN_SHOP_PURCHASE_LIMIT,
+    Math.min(MAX_SHOP_PURCHASE_LIMIT, Math.floor(limit))
+  );
+}
+
+export function resolveShopOffers(customOffers?: ShopOfferConfig[]): ShopOfferDefinition[] {
+  const byCardId = new Map<string, ShopOfferDefinition>();
+  for (const base of SHOP_OFFERS) {
+    byCardId.set(base.cardId, { ...base, isCustomShopOffer: false });
+  }
+  if (Array.isArray(customOffers)) {
+    for (const raw of customOffers) {
+      if (!raw || typeof raw.cardId !== 'string' || !raw.cardId.trim()) continue;
+      const cardId = raw.cardId.trim();
+      const costStars = Math.max(1, Math.min(100_000, Math.floor(Number(raw.costStars) || 1)));
+      const costCredits = Math.max(
+        100,
+        Math.min(100_000_000, Math.floor(Number(raw.costCredits) || 100))
+      );
+      const isDefault = SHOP_OFFERS.some((b) => b.cardId === cardId);
+      byCardId.set(cardId, {
+        cardId,
+        costStars,
+        costCredits,
+        isCustomShopOffer: !isDefault,
+        addedAt: typeof raw.addedAt === 'number' ? raw.addedAt : undefined,
+      });
+    }
+  }
+  return [...byCardId.values()];
+}
+
+export function getUserShopPurchasesUsed(
+  user: Pick<BotUserRecord, 'shopPurchasesCount' | 'shopResetEpoch'> | undefined,
+  shopResetEpoch: number = 0
+): number {
+  if (!user) return 0;
+  const userShopEpoch =
+    typeof user.shopResetEpoch === 'number' && Number.isFinite(user.shopResetEpoch)
+      ? user.shopResetEpoch
+      : 0;
+  if (userShopEpoch !== shopResetEpoch) return 0;
+  return typeof user.shopPurchasesCount === 'number' && Number.isFinite(user.shopPurchasesCount)
+    ? Math.max(0, Math.floor(user.shopPurchasesCount))
+    : 0;
+}
 
 export const DAILY_BASE_CREDITS = 300;
 export const DAILY_STREAK_STEP = 50;
@@ -893,7 +959,8 @@ export function processBotTextMessage(params: {
       updatedLimitedMinted: workingMinted,
       ...(featuredPhotoCard ? { photoCard: featuredPhotoCard } : {}),
       text:
-        `🎁 Открытие ×${count} (-${result.spentCredits} кр.):\n\n` +
+        `🎁 Открытие ×${count} (-${result.spentCredits} кр.):\n` +
+        `📦 Выпало карт: ${result.items.length} из ${count}\n\n` +
         `${dropSummaryBlock}\n\n` +
         `💳 Кредиты: ${user.credits} кр. (было ${creditsBefore} − ${result.spentCredits}${refundNote}) | ⭐ Звёзды: ${user.starsCurrency ?? 0}\n` +
         `⚡ Доход: +${nextIncome} кр./с\n` +
@@ -1065,6 +1132,7 @@ export function processBotTextMessage(params: {
       ]);
     }
 
+    const usedShop = getUserShopPurchasesUsed(user, 0);
     return {
       isNewStart,
       user,
@@ -1073,7 +1141,8 @@ export function processBotTextMessage(params: {
       photoCard: epikCard,
       text:
         `🛍 Магазин DroneflamesBruh\n\n` +
-        `Эксклюзивы (не выпадают в гаче):\n\n` +
+        `🛒 Лимит покупок: ${usedShop} / ${DEFAULT_SHOP_PURCHASE_LIMIT}\n` +
+        `Карты магазина:\n\n` +
         `${cardSections.join('\n\n')}\n\n` +
         `Твой баланс: ${user.credits} кр. | ⭐ ${user.starsCurrency ?? 0} зв.`,
     };
@@ -1606,15 +1675,31 @@ export function processBotShopPurchase(params: {
   allCards: CardDefinition[];
   now?: number;
   resetEpoch?: number;
-}): { ok: boolean; text: string; user: BotUserRecord; card?: CardDefinition } {
+  shopOffers?: ShopOfferDefinition[];
+  shopPurchaseLimit?: number;
+  shopResetEpoch?: number;
+  limitedMinted?: Record<string, number>;
+}): {
+  ok: boolean;
+  text: string;
+  user: BotUserRecord;
+  card?: CardDefinition;
+  serialNumber?: number;
+  shopPurchasesUsed: number;
+  shopPurchaseLimit: number;
+} {
   const {
     existingUser,
     identity,
     currency,
-    cardId = SHOP_EPIK_CARD_ID,
+    cardId,
     allCards,
     now = Date.now(),
     resetEpoch,
+    shopOffers,
+    shopPurchaseLimit,
+    shopResetEpoch = 0,
+    limitedMinted = {},
   } = params;
   const rawBaseUser: BotUserRecord = existingUser
     ? {
@@ -1626,18 +1711,69 @@ export function processBotShopPurchase(params: {
     : createNewBotUser(identity, now, resetEpoch ?? 0);
   const baseUser = sanitizeUserResetEpoch(rawBaseUser, now, resetEpoch);
 
-  const offer = SHOP_OFFERS.find((o) => o.cardId === cardId) ?? SHOP_OFFERS[0];
+  const effectiveLimit = normalizeShopPurchaseLimit(shopPurchaseLimit);
+  const safeShopEpoch =
+    typeof shopResetEpoch === 'number' && Number.isFinite(shopResetEpoch) && shopResetEpoch >= 0
+      ? shopResetEpoch
+      : 0;
+  const usedBefore = getUserShopPurchasesUsed(baseUser, safeShopEpoch);
+
+  const activeOffers =
+    shopOffers && shopOffers.length > 0 ? shopOffers : SHOP_OFFERS;
+  const requestedCardId = typeof cardId === 'string' && cardId.trim() ? cardId.trim() : undefined;
+  const offer = requestedCardId
+    ? activeOffers.find((o) => o.cardId === requestedCardId)
+    : activeOffers[0];
+
+  if (!offer) {
+    return {
+      ok: false,
+      user: { ...baseUser, lastActiveAt: now },
+      shopPurchasesUsed: usedBefore,
+      shopPurchaseLimit: effectiveLimit,
+      text: '❌ Эта карта сейчас не продаётся в магазине.',
+    };
+  }
+
   const targetCard =
     allCards.find((c) => c.id === offer.cardId) ??
     (offer.cardId === SHOP_EPIK_CARD_ID
       ? allCards.find((c) => c.name.trim().toLowerCase() === 'епик')
-      : allCards.find((c) => c.name.trim().toLowerCase() === 'telecrystal'));
+      : offer.cardId === SHOP_TELECRYSTAL_CARD_ID
+      ? allCards.find((c) => c.name.trim().toLowerCase() === 'telecrystal')
+      : undefined);
 
   if (!targetCard) {
     return {
       ok: false,
       user: { ...baseUser, lastActiveAt: now },
+      shopPurchasesUsed: usedBefore,
+      shopPurchaseLimit: effectiveLimit,
       text: '❌ Товар временно недоступен.',
+    };
+  }
+
+  if (usedBefore >= effectiveLimit) {
+    return {
+      ok: false,
+      user: { ...baseUser, lastActiveAt: now },
+      card: targetCard,
+      shopPurchasesUsed: usedBefore,
+      shopPurchaseLimit: effectiveLimit,
+      text:
+        `⛔ Достигнут лимит покупок в магазине (${usedBefore}/${effectiveLimit}).\n` +
+        `Дождись обновления лимита в админ-панели.`,
+    };
+  }
+
+  if (isCardSoldOut(targetCard, limitedMinted)) {
+    return {
+      ok: false,
+      user: { ...baseUser, lastActiveAt: now },
+      card: targetCard,
+      shopPurchasesUsed: usedBefore,
+      shopPurchaseLimit: effectiveLimit,
+      text: `⛔ Тираж карты «${targetCard.name}» полностью исчерпан.`,
     };
   }
 
@@ -1649,6 +1785,8 @@ export function processBotShopPurchase(params: {
       ok: false,
       user: { ...baseUser, lastActiveAt: now },
       card: targetCard,
+      shopPurchasesUsed: usedBefore,
+      shopPurchaseLimit: effectiveLimit,
       text:
         `⚠️ Недостаточно звёзд для покупки «${targetCard.name}».\n` +
         `Нужно: ${offer.costStars} зв., у тебя: ${currentStars} зв.`,
@@ -1660,6 +1798,8 @@ export function processBotShopPurchase(params: {
       ok: false,
       user: { ...baseUser, lastActiveAt: now },
       card: targetCard,
+      shopPurchasesUsed: usedBefore,
+      shopPurchaseLimit: effectiveLimit,
       text:
         `⚠️ Недостаточно кредитов для покупки «${targetCard.name}».\n` +
         `Нужно: ${offer.costCredits.toLocaleString('ru-RU')} кр., у тебя: ${currentCredits} кр.`,
@@ -1673,6 +1813,14 @@ export function processBotShopPurchase(params: {
     [targetCard.id]: (checkpointed.ownedCounts[targetCard.id] ?? 0) + 1,
   };
 
+  let serialNumber: number | undefined;
+  let nextOwnedSerials = checkpointed.ownedSerials ?? {};
+  if (targetCard.isNft || typeof targetCard.maxSupply === 'number') {
+    serialNumber = Math.max(0, Math.floor(limitedMinted[targetCard.id] ?? 0)) + 1;
+    nextOwnedSerials = addSerial(nextOwnedSerials, targetCard.id, serialNumber);
+  }
+
+  const usedAfter = usedBefore + 1;
   const updatedUser: BotUserRecord = {
     ...checkpointed,
     lastActiveAt: now,
@@ -1682,7 +1830,10 @@ export function processBotShopPurchase(params: {
     credits:
       currency === 'credits' ? Math.max(0, currentCredits - offer.costCredits) : currentCredits,
     ownedCounts: nextOwned,
+    ownedSerials: nextOwnedSerials,
     lastFarmClaimAt: prevIncome === 0 ? now : checkpointed.lastFarmClaimAt,
+    shopPurchasesCount: usedAfter,
+    shopResetEpoch: safeShopEpoch,
   };
 
   const nextIncome = calculateTotalIncomePerSecond(allCards, updatedUser.ownedCounts);
@@ -1691,14 +1842,22 @@ export function processBotShopPurchase(params: {
       ? `⭐ ${offer.costStars} звёзд`
       : `💰 ${offer.costCredits.toLocaleString('ru-RU')} кр.`;
   const qty = updatedUser.ownedCounts[targetCard.id] ?? 1;
+  const serialBadge =
+    typeof serialNumber === 'number'
+      ? ` ${formatSerialBadge(serialNumber, targetCard.maxSupply)}`
+      : '';
 
   return {
     ok: true,
     user: updatedUser,
     card: targetCard,
+    serialNumber,
+    shopPurchasesUsed: usedAfter,
+    shopPurchaseLimit: effectiveLimit,
     text:
-      `✅ Покупка успешна! Получена карта «${targetCard.name}» (${'★'.repeat(targetCard.stars)})\n` +
+      `✅ Покупка успешна! Получена карта «${targetCard.name}»${serialBadge} (${'★'.repeat(targetCard.stars)})\n` +
       `Оплачено: ${paidText}\n` +
+      `🛒 Покупок в магазине: ${usedAfter}/${effectiveLimit}\n` +
       `🎒 У тебя в наличии: ${qty} шт.\n` +
       `⚡ Доход: +${nextIncome} кр./с\n` +
       `💳 Кредиты: ${updatedUser.credits} кр. | ⭐ Звёзды: ${updatedUser.starsCurrency ?? 0}`,

@@ -482,9 +482,10 @@ export function TwentyOneView({
         <div className="border-y border-[#c8b252]/40 py-3 px-2 flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
             <span
+              key={isFinished ? `fin-${match?.matchId}` : botRevealing ? 'bot' : isPlaying ? 'play' : 'idle'}
               className={`font-pixel text-xs sm:text-sm ${
                 isFinished
-                  ? outcomeDisplay.colorClass
+                  ? `${outcomeDisplay.colorClass} animate-feedback-pop`
                   : botRevealing
                   ? 'text-[#f2cb46]'
                   : isPlaying
@@ -567,6 +568,7 @@ export function TwentyOneView({
               return (
                 <div
                   key={`player-${match?.matchId}-${card.id}-${idx}`}
+                  style={{ animationDelay: `${Math.min(idx, 5) * 65}ms` }}
                   className="relative w-[96px] sm:w-[122px] shrink-0 animate-card-reveal"
                 >
                   <CardVisual
@@ -655,7 +657,7 @@ export function TwentyOneView({
         </button>
 
         {showCardGuide && (
-          <div className="mt-4 pt-3 border-t border-[#635d38] space-y-3 text-xs text-[#d2ccb0]">
+          <div className="mt-4 pt-3 border-t border-[#635d38] space-y-3 text-xs text-[#d2ccb0] animate-view-enter">
             <p className="leading-relaxed">
               Цель — набрать сумму ближе к <strong className="text-[#f4f1e1]">21</strong>, чем у
               бота-дилера, не перебрав. Все <strong className="text-[#ffd84d]">5★ и 6★ карты</strong>{' '}

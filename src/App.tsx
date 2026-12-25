@@ -2,12 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { STARTER_CARDS } from './catalog/starterCards';
 import { addSerial, removeOneSerial } from './logic/marketEngine';
 import { applyCardDropOverrides } from './logic/gachaEngine';
+import { DEFAULT_SHOP_PURCHASE_LIMIT, SHOP_OFFERS } from './logic/telegramBotEngine';
 import type {
   AppTab,
   CardDefinition,
   CardDropOverride,
   MarketListing,
   PlayerProgress,
+  ShopOfferConfig,
 } from './types/gacha';
 import { tacticalAudio } from './utils/audio';
 import {
@@ -40,8 +42,7 @@ import { PromoView, type RedeemedPromoReward, type SyncedTelegramWallet } from '
 import { ShopView } from './components/ShopView';
 import { TopCommandBar } from './components/TopCommandBar';
 import { TradeView } from './components/TradeView';
-import { TwentyOneView } from './components/TwentyOneView';
-import { PackBattleView } from './components/PackBattleView';
+import { CasinoView } from './components/CasinoView';
 import { ProgressionView, requestProgression } from './components/ProgressionView';
 import { useOnlineLobbySync } from './utils/onlineSocket';
 import type { PackBattleRoom } from './logic/packBattleEngine';
@@ -54,6 +55,9 @@ interface AuthMeResponse {
   playerId: string | null;
   displayName: string | null;
   resetEpoch?: number;
+  shopPurchaseLimit?: number;
+  shopResetEpoch?: number;
+  shopPurchasesUsed?: number;
   tgUser?: {
     telegramId: string;
     username: string;
@@ -90,6 +94,9 @@ export default function App() {
   const [marketLoading, setMarketLoading] = useState(false);
   const [shopBusy, setShopBusy] = useState(false);
   const [shopFeedback, setShopFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [shopOffers, setShopOffers] = useState<ShopOfferConfig[]>(SHOP_OFFERS);
+  const [shopPurchaseLimit, setShopPurchaseLimit] = useState<number>(DEFAULT_SHOP_PURCHASE_LIMIT);
+  const [shopPurchasesUsed, setShopPurchasesUsed] = useState<number>(0);
   const [playerName, setPlayerName] = useState<string>(() => loadWebPlayerName());
   const webPlayerId = useMemo(() => getOrCreateWebPlayerId(), []);
 
@@ -125,13 +132,19 @@ export default function App() {
 
   const refreshAuth = useCallback(async () => {
     try {
-      const res = await fetch('/api/auth/me', {
+      const res = await fetch(`/api/auth/me?playerId=${encodeURIComponent(webPlayerId)}`, {
         headers: buildAuthHeaders(),
       });
       if (!res.ok) return;
       const data = (await res.json()) as AuthMeResponse;
       setIsAdmin(Boolean(data.isAdmin));
       setIsTelegramUser(Boolean(data.isTelegramUser));
+      if (typeof data.shopPurchaseLimit === 'number') {
+        setShopPurchaseLimit(data.shopPurchaseLimit);
+      }
+      if (typeof data.shopPurchasesUsed === 'number') {
+        setShopPurchasesUsed(data.shopPurchasesUsed);
+      }
       if (data.isTelegramUser && data.playerId && data.tgUser) {
         setTgPlayerId(data.playerId);
         setTgDisplayName(data.displayName || data.tgUser.firstName);
@@ -150,7 +163,7 @@ export default function App() {
     } catch {
       // Offline fallback: admin remains hidden
     }
-  }, []);
+  }, [webPlayerId]);
 
   // Init Telegram WebApp and check auth on mount
   useEffect(() => {
@@ -175,30 +188,103 @@ export default function App() {
     }
   }, [activeTab, isAdmin]);
 
-  // Refresh Telegram wallet automatically when another player accepts a live trade
+  // Refresh Telegram or web wallet automatically when another player accepts a live trade
   const seenAcceptedTradesRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    let sawNewAccepted = false;
-    for (const t of onlineLobby.trades.history) {
-      if (t.status === 'accepted' && !seenAcceptedTradesRef.current.has(t.id)) {
-        seenAcceptedTradesRef.current.add(t.id);
-        sawNewAccepted = true;
-      }
-    }
-    if (sawNewAccepted && isTelegramUser) {
-      void refreshAuth();
-    }
-  }, [onlineLobby.trades.history, isTelegramUser, refreshAuth]);
+    const newAccepted = onlineLobby.trades.history.filter(
+      (t) => t.status === 'accepted' && !seenAcceptedTradesRef.current.has(t.id)
+    );
+    if (newAccepted.length === 0) return;
 
-  // Sync custom cards & drop overrides from server (includes cards created in bot/web and admin limits)
+    for (const t of newAccepted) {
+      seenAcceptedTradesRef.current.add(t.id);
+    }
+
+    if (isTelegramUser) {
+      void refreshAuth();
+      return;
+    }
+
+    void onlineLobby.refreshLobby();
+
+    const STORAGE_KEY = 'df_synced_web_trades_v1';
+    let syncedIds: string[] = [];
+    try {
+      const raw = window.localStorage.getItem(STORAGE_KEY);
+      const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+      if (Array.isArray(parsed)) {
+        syncedIds = parsed.filter((id): id is string => typeof id === 'string');
+      }
+    } catch {
+      syncedIds = [];
+    }
+    const syncedSet = new Set(syncedIds);
+    const toApply = newAccepted.filter(
+      (t) =>
+        !syncedSet.has(t.id) &&
+        (t.fromPlayerId === webPlayerId || t.toPlayerId === webPlayerId)
+    );
+    if (toApply.length === 0) return;
+
+    for (const t of toApply) {
+      syncedSet.add(t.id);
+    }
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify([...syncedSet].slice(-120)));
+    } catch {
+      // Ignore storage quota errors
+    }
+
+    setProgress((prev) => {
+      let creditsDelta = 0;
+      const nextOwned = { ...prev.ownedCounts };
+      let nextSerials = { ...(prev.ownedSerials ?? {}) };
+
+      for (const t of toApply) {
+        const isSender = t.fromPlayerId === webPlayerId;
+        const given = isSender ? t.offer : t.request;
+        const received = isSender ? t.request : t.offer;
+
+        creditsDelta += (received.credits ?? 0) - (given.credits ?? 0);
+
+        if (given.card) {
+          const cid = given.card.cardId;
+          const rem = Math.max(0, (nextOwned[cid] ?? 0) - 1);
+          if (rem > 0) nextOwned[cid] = rem;
+          else delete nextOwned[cid];
+          nextSerials = removeOneSerial(nextSerials, cid, given.card.serialNumber);
+        }
+        if (received.card) {
+          const cid = received.card.cardId;
+          nextOwned[cid] = (nextOwned[cid] ?? 0) + 1;
+          nextSerials = addSerial(nextSerials, cid, received.card.serialNumber);
+        }
+      }
+
+      return {
+        ...prev,
+        credits: Math.max(0, prev.credits + creditsDelta),
+        ownedCounts: nextOwned,
+        ownedSerials: nextSerials,
+      };
+    });
+  }, [onlineLobby, isTelegramUser, refreshAuth, webPlayerId]);
+
+  // Sync custom cards, drop overrides & shop configuration from server
   const refreshCards = useCallback(async () => {
     try {
-      const res = await fetch('/api/cards');
+      const res = await fetch(`/api/cards?playerId=${encodeURIComponent(effectivePlayerId)}`, {
+        headers: buildAuthHeaders(),
+      });
       if (!res.ok) return;
       const data = (await res.json()) as {
         customCards?: CardDefinition[];
         cardDropOverrides?: Record<string, CardDropOverride>;
         resetEpoch?: number;
+        shopOffers?: ShopOfferConfig[];
+        shopPurchaseLimit?: number;
+        shopPurchasesUsed?: number;
+        limitedMinted?: Record<string, number>;
       };
       const serverCards = Array.isArray(data.customCards) ? data.customCards : [];
       const serverOverrides =
@@ -209,17 +295,37 @@ export default function App() {
       saveCustomCards(serverCards);
       setCardDropOverrides(serverOverrides);
       saveCardDropOverrides(serverOverrides);
+      if (Array.isArray(data.shopOffers) && data.shopOffers.length > 0) {
+        setShopOffers(data.shopOffers);
+      }
+      if (typeof data.shopPurchaseLimit === 'number') {
+        setShopPurchaseLimit(data.shopPurchaseLimit);
+      }
+      if (typeof data.shopPurchasesUsed === 'number') {
+        setShopPurchasesUsed(data.shopPurchasesUsed);
+      }
+      if (data.limitedMinted && typeof data.limitedMinted === 'object') {
+        setLimitedMinted(data.limitedMinted);
+      }
       if (typeof data.resetEpoch === 'number' && data.resetEpoch > loadResetEpoch()) {
         saveResetEpoch(data.resetEpoch);
         setProgress({ ...DEFAULT_PROGRESS });
         savePlayerProgress({ ...DEFAULT_PROGRESS });
         setTgWallet(null);
+        seenAcceptedTradesRef.current.clear();
+        try {
+          window.localStorage.removeItem('df_synced_web_trades_v1');
+          window.localStorage.removeItem('df_claimed_web_battles_v1');
+        } catch {
+          // Ignore storage error
+        }
         void refreshAuth();
+        void onlineLobby.refreshLobby();
       }
     } catch {
       // Fallback to localStorage cached catalog
     }
-  }, [refreshAuth]);
+  }, [effectivePlayerId, refreshAuth]);
 
   useEffect(() => {
     void refreshCards();
@@ -350,6 +456,15 @@ export default function App() {
       starsCurrency:
         currency === 'stars' ? (prev.starsCurrency ?? 0) + safeAmount : (prev.starsCurrency ?? 0),
     }));
+    if (currency === 'credits' && isAdmin) {
+      void fetch('/api/admin/web-wallet/grant', {
+        method: 'POST',
+        headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ playerId: webPlayerId, currency: 'credits', amount: safeAmount }),
+      })
+        .then((r) => (r.ok ? onlineLobby.refreshLobby() : undefined))
+        .catch(() => undefined);
+    }
   };
 
   const handleChangePlayerName = (name: string) => {
@@ -373,6 +488,7 @@ export default function App() {
         tacticalAudio.playSupply();
         setProgress((prev) => ({ ...prev, credits: prev.credits + claimed }));
         setPendingPayout(0);
+        void onlineLobby.refreshLobby();
       }
     } catch {
       // Ignore error
@@ -420,6 +536,7 @@ export default function App() {
         });
       }
       await refreshMarket();
+      if (!isTelegramUser) void onlineLobby.refreshLobby();
       return { ok: true };
     } catch {
       return { ok: false, error: 'Сервер недоступен.' };
@@ -463,6 +580,7 @@ export default function App() {
         }));
       }
       await refreshMarket();
+      if (!isTelegramUser) void onlineLobby.refreshLobby();
       return { ok: true };
     } catch {
       return { ok: false, error: 'Сервер недоступен.' };
@@ -496,6 +614,7 @@ export default function App() {
         }));
       }
       await refreshMarket();
+      if (!isTelegramUser) void onlineLobby.refreshLobby();
       return { ok: true };
     } catch {
       return { ok: false, error: 'Сервер недоступен.' };
@@ -505,30 +624,52 @@ export default function App() {
   const handleBuyShopCard = async (
     card: CardDefinition,
     currency: 'credits' | 'stars',
-    costCredits: number,
-    costStars: number
+    _costCredits: number,
+    _costStars: number
   ) => {
     setShopFeedback(null);
-    if (isTelegramUser) {
-      setShopBusy(true);
-      try {
-        const res = await fetch('/api/shop/buy', {
-          method: 'POST',
-          headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ cardId: card.id, currency }),
-        });
-        const data = (await res.json()) as {
-          ok?: boolean;
-          error?: string;
-          credits?: number;
-          starsCurrency?: number;
-          ownedCounts?: Record<string, number>;
-        };
-        if (!res.ok || !data.ok) {
-          setShopFeedback({ type: 'err', text: data.error || 'Не удалось купить карту.' });
-          return;
-        }
-        tacticalAudio.playCardReveal(card.stars);
+    setShopBusy(true);
+    try {
+      const res = await fetch('/api/shop/buy', {
+        method: 'POST',
+        headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          cardId: card.id,
+          currency,
+          playerId: effectivePlayerId,
+          playerName: effectivePlayerName,
+          clientCredits: effectiveCredits,
+          clientStars: effectiveStars,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        serialNumber?: number;
+        credits?: number;
+        starsCurrency?: number;
+        ownedCounts?: Record<string, number>;
+        ownedSerials?: Record<string, number[]>;
+        shopPurchasesUsed?: number;
+        shopPurchaseLimit?: number;
+        limitedMinted?: Record<string, number>;
+      };
+      if (typeof data.shopPurchasesUsed === 'number') {
+        setShopPurchasesUsed(data.shopPurchasesUsed);
+      }
+      if (typeof data.shopPurchaseLimit === 'number') {
+        setShopPurchaseLimit(data.shopPurchaseLimit);
+      }
+      if (data.limitedMinted && typeof data.limitedMinted === 'object') {
+        setLimitedMinted(data.limitedMinted);
+      }
+      if (!res.ok || !data.ok) {
+        setShopFeedback({ type: 'err', text: data.error || 'Не удалось купить карту.' });
+        return;
+      }
+
+      tacticalAudio.playCardReveal(card.stars);
+      if (isTelegramUser) {
         setTgWallet((prev) =>
           prev
             ? {
@@ -540,66 +681,52 @@ export default function App() {
                   ...prev.ownedCounts,
                   [card.id]: (prev.ownedCounts[card.id] ?? 0) + 1,
                 },
+                ownedSerials:
+                  data.ownedSerials ??
+                  (typeof data.serialNumber === 'number'
+                    ? addSerial(prev.ownedSerials, card.id, data.serialNumber)
+                    : prev.ownedSerials),
               }
             : prev
         );
         void refreshAuth();
-        setShopFeedback({
-          type: 'ok',
-          text: `Куплено: ${card.name} (${'★'.repeat(card.stars)})! Карта добавлена в ваш профиль.`,
-        });
-      } catch {
-        setShopFeedback({ type: 'err', text: 'Сервер недоступен.' });
-      } finally {
-        setShopBusy(false);
+      } else {
+        setProgress((prev) => ({
+          ...prev,
+          credits: typeof data.credits === 'number' ? data.credits : prev.credits,
+          starsCurrency:
+            typeof data.starsCurrency === 'number' ? data.starsCurrency : prev.starsCurrency,
+          ownedCounts: data.ownedCounts ?? {
+            ...prev.ownedCounts,
+            [card.id]: (prev.ownedCounts[card.id] ?? 0) + 1,
+          },
+          ownedSerials:
+            data.ownedSerials ??
+            (typeof data.serialNumber === 'number'
+              ? addSerial(prev.ownedSerials, card.id, data.serialNumber)
+              : prev.ownedSerials),
+        }));
+        if (typeof data.credits === 'number') {
+          onlineLobby.setWebWalletCredits(data.credits);
+        }
+        void onlineLobby.refreshLobby();
       }
-      return;
-    }
 
-    if (currency === 'stars') {
-      if (effectiveStars < costStars) {
-        setShopFeedback({
-          type: 'err',
-          text: `Недостаточно звёзд. Нужно ${costStars} зв., у вас ${effectiveStars} зв.`,
-        });
-        return;
-      }
-      tacticalAudio.playCardReveal(card.stars);
-      setProgress((prev) => ({
-        ...prev,
-        starsCurrency: Math.max(0, (prev.starsCurrency ?? 0) - costStars),
-        ownedCounts: {
-          ...prev.ownedCounts,
-          [card.id]: (prev.ownedCounts[card.id] ?? 0) + 1,
-        },
-      }));
+      const usedLabel =
+        typeof data.shopPurchasesUsed === 'number' && typeof data.shopPurchaseLimit === 'number'
+          ? ` Лимит: ${data.shopPurchasesUsed}/${data.shopPurchaseLimit}.`
+          : '';
+      const serialLabel =
+        typeof data.serialNumber === 'number' ? ` #${data.serialNumber}` : '';
       setShopFeedback({
         type: 'ok',
-        text: `Куплено за ${costStars} зв.: ${card.name}!`,
+        text: `Куплено: ${card.name}${serialLabel} (${'★'.repeat(card.stars)})!${usedLabel}`,
       });
-      return;
+    } catch {
+      setShopFeedback({ type: 'err', text: 'Сервер недоступен.' });
+    } finally {
+      setShopBusy(false);
     }
-
-    if (effectiveCredits < costCredits) {
-      setShopFeedback({
-        type: 'err',
-        text: `Недостаточно кредитов. Нужно ${costCredits.toLocaleString('ru-RU')} кр., у вас ${effectiveCredits.toLocaleString('ru-RU')} кр.`,
-      });
-      return;
-    }
-    tacticalAudio.playCardReveal(card.stars);
-    setProgress((prev) => ({
-      ...prev,
-      credits: Math.max(0, prev.credits - costCredits),
-      ownedCounts: {
-        ...prev.ownedCounts,
-        [card.id]: (prev.ownedCounts[card.id] ?? 0) + 1,
-      },
-    }));
-    setShopFeedback({
-      type: 'ok',
-      text: `Куплено за ${costCredits.toLocaleString('ru-RU')} кр.: ${card.name}!`,
-    });
   };
 
   const handleAdminUnlocked = (token: string) => {
@@ -648,6 +775,9 @@ export default function App() {
             : prev.ownedSerials,
       }));
     }
+    if (!isTelegramUser) {
+      void onlineLobby.refreshLobby();
+    }
   };
 
   return (
@@ -669,6 +799,7 @@ export default function App() {
         />
 
         <main className="flex-1">
+          <div key={activeTab} className="animate-view-enter">
           {activeTab === 'market' && (
             <MarketView
               allCards={allCards}
@@ -706,7 +837,7 @@ export default function App() {
               credits={
                 isTelegramUser
                   ? effectiveCredits
-                  : (onlineLobby.webWallet?.credits ?? 0)
+                  : (onlineLobby.webWallet?.credits ?? 600)
               }
               ownedCounts={
                 isTelegramUser
@@ -740,6 +871,9 @@ export default function App() {
           {activeTab === 'shop' && (
             <ShopView
               allCards={allCards}
+              shopOffers={shopOffers}
+              shopPurchaseLimit={shopPurchaseLimit}
+              shopPurchasesUsed={shopPurchasesUsed}
               credits={effectiveCredits}
               starsCurrency={effectiveStars}
               ownedCounts={effectiveOwnedCounts}
@@ -753,11 +887,18 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'twentyone' && (
-            <TwentyOneView
+          {activeTab === 'casino' && (
+            <CasinoView
               allCards={allCards}
               playerId={effectivePlayerId}
               playerName={effectivePlayerName}
+              isTelegramUser={isTelegramUser}
+              credits={
+                isTelegramUser
+                  ? effectiveCredits
+                  : (onlineLobby.webWallet?.credits ?? effectiveCredits)
+              }
+              onlineLobby={onlineLobby}
               onInspectCard={(card) => {
                 tacticalAudio.playClick();
                 setInspectedCard(card);
@@ -767,7 +908,18 @@ export default function App() {
                 setLeaderboardMetric('rating');
                 setActiveTab('leaderboard');
               }}
-              onCreditsEarned={(reward, creditsAfter) => {
+              onCreditsChange={(_delta, creditsAfter) => {
+                if (isTelegramUser) {
+                  if (typeof creditsAfter === 'number') {
+                    setTgWallet((prev) => (prev ? { ...prev, credits: creditsAfter } : prev));
+                  }
+                  void refreshAuth();
+                } else if (typeof creditsAfter === 'number') {
+                  onlineLobby.setWebWalletCredits(creditsAfter);
+                  setProgress((prev) => ({ ...prev, credits: creditsAfter }));
+                }
+              }}
+              onTwentyOneCreditsEarned={(reward, creditsAfter) => {
                 if (tgWallet) {
                   setTgWallet((prev) =>
                     prev
@@ -783,59 +935,57 @@ export default function App() {
                 } else {
                   setProgress((prev) => ({
                     ...prev,
-                    credits: prev.credits + reward,
+                    credits:
+                      typeof creditsAfter === 'number' ? creditsAfter : prev.credits + reward,
                   }));
-                }
-              }}
-            />
-          )}
-
-          {activeTab === 'packbattle' && (
-            <PackBattleView
-              allCards={allCards}
-              playerId={effectivePlayerId}
-              playerName={effectivePlayerName}
-              isTelegramUser={isTelegramUser}
-              credits={effectiveCredits}
-              onlineLobby={onlineLobby}
-              onInspectCard={(card) => {
-                tacticalAudio.playClick();
-                setInspectedCard(card);
-              }}
-              onCreditsChange={(_delta, creditsAfter) => {
-                if (isTelegramUser) {
-                  if (typeof creditsAfter === 'number') {
-                    setTgWallet((prev) => (prev ? { ...prev, credits: creditsAfter } : prev));
-                  }
-                  void refreshAuth();
-                } else if (typeof creditsAfter === 'number') {
-                  onlineLobby.setWebWalletCredits(creditsAfter);
+                  void onlineLobby.refreshLobby();
                 }
               }}
               onSyncAfterBattle={(wonRoom: PackBattleRoom | null) => {
                 if (isTelegramUser) {
                   void refreshAuth();
                 } else if (wonRoom && wonRoom.winnerId === effectivePlayerId) {
-                  const allDrops = wonRoom.results.flatMap((r) => r.drops);
-                  setProgress((prev) => {
-                    const nextOwnedCounts = { ...prev.ownedCounts };
-                    let nextOwnedSerials = prev.ownedSerials ?? {};
-                    for (const drop of allDrops) {
-                      nextOwnedCounts[drop.cardId] = (nextOwnedCounts[drop.cardId] ?? 0) + 1;
-                      if (typeof drop.serialNumber === 'number') {
-                        nextOwnedSerials = addSerial(
-                          nextOwnedSerials,
-                          drop.cardId,
-                          drop.serialNumber
-                        );
-                      }
+                  const CLAIMED_KEY = 'df_claimed_web_battles_v1';
+                  let claimedIds: string[] = [];
+                  try {
+                    const raw = window.localStorage.getItem(CLAIMED_KEY);
+                    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+                    if (Array.isArray(parsed)) {
+                      claimedIds = parsed.filter((id): id is string => typeof id === 'string');
                     }
-                    return {
-                      ...prev,
-                      ownedCounts: nextOwnedCounts,
-                      ownedSerials: nextOwnedSerials,
-                    };
-                  });
+                  } catch {
+                    claimedIds = [];
+                  }
+                  if (!claimedIds.includes(wonRoom.roomId)) {
+                    try {
+                      window.localStorage.setItem(
+                        CLAIMED_KEY,
+                        JSON.stringify([...claimedIds, wonRoom.roomId].slice(-120))
+                      );
+                    } catch {
+                      // Ignore storage error
+                    }
+                    const allDrops = wonRoom.results.flatMap((r) => r.drops);
+                    setProgress((prev) => {
+                      const nextOwnedCounts = { ...prev.ownedCounts };
+                      let nextOwnedSerials = prev.ownedSerials ?? {};
+                      for (const drop of allDrops) {
+                        nextOwnedCounts[drop.cardId] = (nextOwnedCounts[drop.cardId] ?? 0) + 1;
+                        if (typeof drop.serialNumber === 'number') {
+                          nextOwnedSerials = addSerial(
+                            nextOwnedSerials,
+                            drop.cardId,
+                            drop.serialNumber
+                          );
+                        }
+                      }
+                      return {
+                        ...prev,
+                        ownedCounts: nextOwnedCounts,
+                        ownedSerials: nextOwnedSerials,
+                      };
+                    });
+                  }
                 }
                 void onlineLobby.refreshLobby();
               }}
@@ -869,6 +1019,10 @@ export default function App() {
                 void refreshMarket();
                 void refreshCards();
               }}
+              onShopUpdated={() => {
+                void refreshCards();
+                void refreshAuth();
+              }}
               onCatalogUpdated={(nextOverrides) => {
                 if (nextOverrides) {
                   setCardDropOverrides(nextOverrides);
@@ -886,15 +1040,27 @@ export default function App() {
                 saveCustomCards([]);
                 setCardDropOverrides({});
                 saveCardDropOverrides({});
+                setShopOffers(SHOP_OFFERS);
+                setShopPurchaseLimit(DEFAULT_SHOP_PURCHASE_LIMIT);
+                setShopPurchasesUsed(0);
                 setMarketListings([]);
                 setRecentSales([]);
                 setPendingPayout(0);
                 setLimitedMinted({});
+                seenAcceptedTradesRef.current.clear();
+                try {
+                  window.localStorage.removeItem('df_synced_web_trades_v1');
+                  window.localStorage.removeItem('df_claimed_web_battles_v1');
+                } catch {
+                  // Ignore storage error
+                }
                 void refreshAuth();
                 void refreshMarket();
+                void onlineLobby.refreshLobby();
               }}
             />
           )}
+          </div>
         </main>
 
         <CardInspectorModal
